@@ -181,12 +181,19 @@ enum AmbientEntry {
 pub struct ForgeCredentialBridge {
 	authority: OnceLock<Arc<dyn CredentialAuthority>>,
 	ambient:   Mutex<BTreeMap<String, AmbientEntry>>,
+	helpers:   bool,
 }
 
 impl ForgeCredentialBridge {
 	/// Creates an unbound credential projection.
 	pub const fn new() -> Self {
-		Self { authority: OnceLock::new(), ambient: Mutex::new(BTreeMap::new()) }
+		Self { authority: OnceLock::new(), ambient: Mutex::new(BTreeMap::new()), helpers: true }
+	}
+
+	/// The projection of a confined session: it never asks git's credential
+	/// helpers, which are programs outside the exec sandbox.
+	pub const fn without_helpers() -> Self {
+		Self { authority: OnceLock::new(), ambient: Mutex::new(BTreeMap::new()), helpers: false }
 	}
 
 	/// Leases the credential for one forge host's REST API.
@@ -222,6 +229,7 @@ impl ForgeCredentialBridge {
 		}
 		let lease = match ambient_token(&host, |name| std::env::var(name).ok()) {
 			Some((variable, token)) => Some(ambient_lease(&host, variable, token)),
+			None if !self.helpers => None,
 			None => omp_vcs::git::credential_fill(cwd, &host, None)
 				.await
 				.ok()

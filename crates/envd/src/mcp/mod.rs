@@ -828,7 +828,7 @@ impl McpConfigPaths {
 	}
 }
 
-fn load_resolved_config(
+pub(crate) fn load_resolved_config(
 	paths: McpConfigPaths,
 	project_config: ProjectMcpPolicy,
 ) -> Result<config::ResolvedConfig, McpServiceError> {

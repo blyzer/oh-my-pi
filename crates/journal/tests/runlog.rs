@@ -104,6 +104,7 @@ fn dispatch(attempt: u32) -> RunRecord {
 			key:    IdempotencyKey::parse(&"a".repeat(64)).expect("key"),
 		}],
 		confinement: Some(Confinement::OmpConfined),
+		unconfined_programs: vec![Str::new_static("direnv")],
 	})
 }
 
@@ -617,13 +618,14 @@ fn a_record_is_kept_by_the_log_only_after_its_write_succeeds() {
 	assert_eq!(log.records(), [RunRecord::Start(start("digest"))].as_slice());
 
 	let dispatch = RunRecord::Dispatch(PhaseDispatch {
-		phase:       Str::new_static("plan"),
-		attempt:     1,
-		inputs:      Vec::new(),
-		executor:    Str::new_static("native"),
-		posture:     Str::new_static(""),
-		effects:     Vec::new(),
-		confinement: None,
+		phase:               Str::new_static("plan"),
+		attempt:             1,
+		inputs:              Vec::new(),
+		executor:            Str::new_static("native"),
+		posture:             Str::new_static(""),
+		effects:             Vec::new(),
+		confinement:         None,
+		unconfined_programs: Vec::new(),
 	});
 	log.append(&dispatch).expect("append a dispatch");
 	// A write the journal refuses: data over its hard cap. The crate has no

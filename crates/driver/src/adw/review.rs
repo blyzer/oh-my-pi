@@ -187,6 +187,7 @@ mod tests {
 			posture: Str::new_static(""),
 			effects: Vec::new(),
 			confinement: None,
+			unconfined_programs: Vec::new(),
 		})
 	}
 

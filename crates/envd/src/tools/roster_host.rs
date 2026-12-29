@@ -132,9 +132,14 @@ impl<'a> SessionHost<'a> {
 		#[cfg(feature = "cap-ci")] ci_devices: crate::forge_adapter::LiveCiDeviceClient,
 		#[cfg(feature = "cap-media")] image_config: media_devices::ImageConfig,
 		#[cfg(feature = "cap-media")] speech_config: SpeechConfig,
+		confined: bool,
 	) -> Self {
 		let search_bridge = Arc::new(SearchBridgeHost::new(search));
-		let github_credentials = Arc::new(ForgeCredentialBridge::new());
+		let github_credentials = Arc::new(if confined {
+			ForgeCredentialBridge::without_helpers()
+		} else {
+			ForgeCredentialBridge::new()
+		});
 		let ask_presenter = omp_tools::ask::PresenterSlot::new(
 			ask_presenter.unwrap_or_else(|| Arc::new(omp_tools::ask::HeadlessPresenter)),
 		);
@@ -554,7 +559,8 @@ impl<'a> EnvironmentHost<'a> {
 		}
 	}
 
-	pub(super) fn ensure_resources(&mut self) -> Result<(), EnvdError> {
+	/// `confined`: whether `vault://` must not start the Obsidian program.
+	pub(super) fn ensure_resources(&mut self, confined: bool) -> Result<(), EnvdError> {
 		let user_config_root = omp_core::dirs::user_config_root()?;
 		#[cfg(feature = "cap-ssh")]
 		let ssh = omp_ssh::SshService::new(
@@ -569,7 +575,7 @@ impl<'a> EnvironmentHost<'a> {
 			self.workspace_trust,
 		)
 		.map_err(state_error)?
-		.with_obsidian_enabled(omp_tools::settings::SV_VAULT_ENABLED.get(self.con));
+		.with_obsidian_enabled(!confined && omp_tools::settings::SV_VAULT_ENABLED.get(self.con));
 		self
 			.documents
 			.set_resource_mutations(ResourceMutationServices {
@@ -1234,6 +1240,7 @@ mod forge_bind_tests {
 			crate::media_devices::ImageConfig::default(),
 			#[cfg(feature = "cap-media")]
 			crate::media_tts::SpeechConfig::default(),
+			false,
 		);
 
 		let router = host.forge_router();

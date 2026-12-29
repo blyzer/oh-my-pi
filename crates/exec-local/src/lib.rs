@@ -337,7 +337,10 @@ fn failure_notes(
 	if let Some(reported) = reported {
 		notes.push_str("\nsandbox: the program reported that it was refused `");
 		notes.push_str(reported);
-		notes.push_str("`; the sandbox recorded nothing, so this can be wrong");
+		notes.push_str(
+			"`; the sandbox recorded nothing, so this can be wrong. If it is right, another attempt \
+			 or a change to the project does not help: the same write is refused again",
+		);
 	}
 	for diag in &status.diags {
 		notes.push('\n');

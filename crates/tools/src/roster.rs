@@ -294,6 +294,7 @@ pub type RosterExtension = fn(&mut Registry) -> Result<(), RegistryError>;
 pub struct SelectedRoster {
 	mask:      u64,
 	extension: Option<RosterExtension>,
+	confined:  bool,
 }
 
 const fn roster_row(
@@ -785,6 +786,18 @@ const FULL_MASK: u64 = if ROSTER_LEN == 64 {
 	(1_u64 << ROSTER_LEN) - 1
 };
 
+const CONFINED_MASK: u64 = {
+	let mut mask = 0;
+	let mut index = 0;
+	while index < ROSTER_LEN {
+		if stays_in_sandbox(ROSTER[index].family) {
+			mask |= 1_u64 << index;
+		}
+		index += 1;
+	}
+	mask
+};
+
 const IDENTITY_COUNT: usize = {
 	let mut count = 0;
 	let mut index = 0;
@@ -831,7 +844,22 @@ impl SelectedRoster {
 	/// Every production row and no extension.
 	#[must_use]
 	pub const fn production() -> Self {
-		Self { mask: FULL_MASK, extension: None }
+		Self { mask: FULL_MASK, extension: None, confined: false }
+	}
+
+	/// Only the rows that start no program outside omp's exec sandbox
+	/// ([`stays_in_sandbox`]). An environment composed with this roster also
+	/// starts no such program by itself ([`Self::is_confined`]).
+	#[must_use]
+	pub const fn confined() -> Self {
+		Self { mask: CONFINED_MASK, extension: None, confined: true }
+	}
+
+	/// Whether the composition must keep every program in omp's exec sandbox:
+	/// no MCP, language or debug server, no direnv, no credential helper.
+	#[must_use]
+	pub const fn is_confined(self) -> bool {
+		self.confined
 	}
 
 	/// Registers `extension` after the session-locus rows.
@@ -906,6 +934,54 @@ pub const fn phase_of(family: Family) -> InstallPhase {
 		| Family::Eval
 		| Family::PyEval => InstallPhase::Environment,
 		Family::Bash => InstallPhase::Shell,
+	}
+}
+
+/// Whether a tool starts no program outside omp's exec sandbox, itself or
+/// through a session it opens.
+///
+/// A new family does not compile before it answers here.
+#[must_use]
+pub const fn stays_in_sandbox(family: Family) -> bool {
+	match family {
+		Family::ImageGen
+		| Family::ReportIssue
+		| Family::WebSearch
+		| Family::Todo
+		| Family::Ask
+		| Family::Think
+		| Family::Goal
+		| Family::Yield
+		| Family::Checkpoint
+		| Family::Rewind
+		| Family::Hub
+		| Family::Retain
+		| Family::Recall
+		| Family::Reflect
+		| Family::MemoryEdit
+		| Family::ManageSkill
+		| Family::Learn
+		| Family::Read
+		| Family::Edit
+		| Family::Write
+		| Family::Grep
+		| Family::Glob
+		| Family::AstGrep
+		| Family::AstEdit
+		| Family::Bash => true,
+		// `forge` and `ci` ask git's credential helpers; `security_scan` runs
+		// git; an eval cell can open a session with every tool, as `task` does.
+		Family::Tts
+		| Family::Forge
+		| Family::Ci
+		| Family::Task
+		| Family::Browser
+		| Family::Computer
+		| Family::SecurityScan
+		| Family::Lsp
+		| Family::Debug
+		| Family::Eval
+		| Family::PyEval => false,
 	}
 }
 
@@ -1872,6 +1948,19 @@ mod tests {
 			.map(|row| row.name)
 			.collect::<Vec<_>>();
 		assert_eq!(composer, ["task", "hub"]);
+		let confined = SelectedRoster::confined()
+			.iter()
+			.map(|row| row.family)
+			.collect::<Vec<_>>();
+		assert_eq!(
+			confined,
+			ROSTER
+				.iter()
+				.map(|row| row.family)
+				.filter(|family| stays_in_sandbox(*family))
+				.collect::<Vec<_>>()
+		);
+		assert!(confined.contains(&Family::Bash) && !confined.contains(&Family::Lsp));
 		assert!(SelectedRoster::production().extension().is_none());
 	}
 }

@@ -451,6 +451,10 @@ fn attempt_line(attempt: &Attempt) -> String {
 			match dispatch.confinement {
 				Some(confinement) => {
 					let _ = write!(line, "; {confinement}");
+					if !dispatch.unconfined_programs.is_empty() {
+						let programs = dispatch.unconfined_programs.join(", ");
+						let _ = write!(line, " (not confined: {programs})");
+					}
 				},
 				None => line.push_str("; unverified (confinement not recorded)"),
 			}
@@ -611,6 +615,7 @@ mod tests {
 			posture: Str::new("workspace-write"),
 			effects: Vec::<EffectKey>::new(),
 			confinement: Some(Confinement::OmpConfined),
+			unconfined_programs: Vec::new(),
 		})
 	}
 

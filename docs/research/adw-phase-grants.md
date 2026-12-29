@@ -1,6 +1,7 @@
 # Declared capabilities for workflow phases
 
-Status: 2026-12-29. "External agents" is built; everything else is a proposal. It follows the owner's decision of the
+Status: 2026-12-29. "External agents", "Agent phases" and "A write that the kernel denies" are built; everything
+else is a proposal. It follows the owner's decision of the
 same day:
 
 > Sandbox all command and agent phases immediately. Introduce declarative, typed, phase-scoped capability
@@ -27,13 +28,14 @@ same way, but not refused by default: only the user's own `sv_exec_policy` or `-
 
 | State | Meaning | Satisfies isolation |
 |---|---|---|
-| `omp-confined` | omp ran it in its own sandbox | yes |
+| `omp-confined` | omp ran it in its own sandbox, and started nothing beside it | yes |
+| `partly-confined` | an agent's commands ran in the sandbox; the programs named in the record could run outside | no |
 | `independently-confined` | another boundary that omp itself verified | no |
 | `unconfined` | omp ran it here; the user turned the sandbox off | no |
 | `unverified-external` | an external agent or the remote runner | no |
 
-- `unconfined` is a fourth state beside the three of the decision, because a phase that omp runs without a sandbox is
-  neither confined nor external.
+- `unconfined` and `partly-confined` are additions to the three states of the decision: such a phase is neither
+  confined nor external.
 - No phase gets `independently-confined` today. A setting that an agent accepts, such as Codex's sandbox mode, is a
   claim. A probe that omp runs inside the agent's sandbox, or a runner's signed statement that omp checks against a
   known key, could count. Neither exists.
@@ -50,6 +52,43 @@ before the first phase, and the start of the agent checks it again. A grant file
 **What it does not stop.** The row is an ordinary file of the user. A program that already runs outside omp's sandbox
 as that user can write it, and so can an external agent once it was authorized. The digest covers the program file, not
 the libraries or scripts it loads.
+
+## Agent phases (built)
+
+The sandbox holds what an agent's `bash` runs. An ordinary agent session also starts programs of the user beside it,
+and none of them has a sandbox:
+
+| Program | Started by | In a phase that requires isolation |
+|---|---|---|
+| MCP servers of the user, a plugin or a trusted project | the child session, when it opens | not connected |
+| Language servers | the project's daemon, when `edit` or `lsp` first opens a matching file | not started |
+| Debug adapters | the `debug` tool | tool absent |
+| direnv | the shell, when an `.envrc` exists | off |
+| Browser, Obsidian, git credential helpers, `git` of `security_scan` | a tool or `read` of a URL | tool absent, or refused |
+| Whatever a child session starts | `task`, and `agent()` in a Python cell | tools absent |
+
+Not in the list, because they stay in the sandbox or do not exist on this path: extension hosts and plugin hooks
+(sandboxed), commit hooks (an agent commits through `bash`; omp's own commit is for `/git` and the user only), and
+vendor command-line tools (an external agent, see above). A credential command that the user configured for a model
+provider, such as an AWS `credential_process`, runs for omp's own login and not for the phase. It is not recorded.
+
+**With a requirement** (`requires.write` below `unconfined`, or `requires.network` below `unrestricted`) the phase gets
+a private environment inside the omp process: only the tools of `SelectedRoster::confined`, and no connection to the
+project's daemon or its language servers. Its state is `omp-confined`. If the user has another omp session open in the
+project, the servers of that session still see the changed files; that is not part of the phase.
+
+**Without one** nothing changes for the phase. Its state is `partly-confined`, and the record lists every configured
+MCP server and each other helper that is installed (`envd/src/unconfined.rs`). The list says what could start, not what
+did. An interrupted attempt of such a phase no longer counts as free of effects, even with a read-only sandbox.
+
+## A write that the kernel denies (built)
+
+Only a record of the enforcer is a refusal. For an external program (`git commit`, a write to the home directory) the
+kernel denies the write and tells the program alone, on Linux and on macOS. omp has no record, so the phase fails like
+any other: `on_reject = "correct"` runs the upstream agent again, which costs a model turn and cannot repair it. The
+path policy does keep a record, but only of what omp's own shell opens, such as a redirection, and that is a refusal
+already. So the run prints a hint: what the program reported, that it can be wrong, and that another attempt does not
+help if it is right. Until the declaration below exists, leave such steps out of a workflow or halt on their rejection.
 
 ## What a phase needs and does not get
 
@@ -124,12 +163,11 @@ alone: write roots and hosts with the preflight; git; caches.
 | Repository commit hooks | no sandbox (`vcs/src/git/mutate.rs:559`) | run in the sandbox; a refusal stops the commit |
 | direnv | no sandbox on purpose; direnv's own allow list decides (`envd/src/direnv.rs:45`) | keep, and require workspace trust as well |
 | ACP agents and Codex in a workflow | refused without the user's authorization (above) | sandbox the process; `needs` in the agent's registration |
-| MCP servers, debug adapters | no sandbox | the same, for each server; the grant covers command and `needs` |
+| MCP servers, language servers, debug adapters | no sandbox; none in a phase that requires isolation | the same, for each server; the grant covers command and `needs` |
 | Vendor command-line tools | no sandbox; they hold their own login | keep outside, named in the user's configuration only, and shown as such |
 | `omp shell` | no sandbox; the user types the commands | keep: the user is the authority |
 
-Not traced yet: language servers, trusted extension hosts and extension commands. They need the
-same question before this list is complete.
+Not traced yet: extension commands. Extension hosts that a workflow loads are always sandboxed.
 
 ## Open choices
 

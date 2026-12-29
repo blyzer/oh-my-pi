@@ -604,6 +604,21 @@ impl ProductionConnector {
 	}
 }
 
+/// The connector of a session that must keep every program in omp's sandbox:
+/// it reaches no server, whichever way the server was mounted.
+pub(crate) struct ConfinedConnector;
+
+impl McpConnector for ConfinedConnector {
+	fn connect<'a>(
+		&'a self,
+		_spec: &'a MountSpec,
+		_roots: Arc<[Str]>,
+		_cancel: CancellationToken,
+	) -> Pin<Box<dyn Future<Output = Result<ConnectedClient, ManagerError>> + Send + 'a>> {
+		Box::pin(std::future::ready(Err(ManagerError::Confined)))
+	}
+}
+
 impl McpConnector for ProductionConnector {
 	fn connect<'a>(
 		&'a self,
@@ -3728,6 +3743,9 @@ pub enum ManagerError {
 	/// Declaration cannot construct the selected transport.
 	#[error("MCP declaration is invalid")]
 	InvalidConfig,
+	/// The session requires isolation, and an MCP server has none.
+	#[error("MCP servers run outside omp's sandbox, and this session requires isolation")]
+	Confined,
 	/// Server is no longer mounted.
 	#[error("MCP server is not mounted")]
 	ServerNotFound,

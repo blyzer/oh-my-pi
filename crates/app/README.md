@@ -55,7 +55,20 @@ uses stable, private `account-N` labels shared by counts and receipts, so
 different accounts cannot overwrite one another's JSON count keys.
 
 `omp adw run WORKFLOW` prints for every attempt what confined it, for example
-`[omp-confined]`. A phase whose `executor` names an external agent (Codex or an
+`[omp-confined]`. An agent or review phase gets that only when it sets
+`requires.write` or `requires.network`. It then runs without MCP servers,
+language servers, debug adapters, direnv, the browser, subagents and Python
+cells, because those run outside omp's sandbox. Without the requirement it keeps
+them and is reported as `[partly-confined; not confined: …]` with their names.
+In both cases its `bash` commands are sandboxed.
+
+A write that the sandbox denies to an ordinary program, such as `git commit` or
+a write to the home directory, fails like any other command. With
+`on_reject = "correct"` the run then pays for an agent that cannot repair it.
+Leave such steps out of the workflow, or let the phase halt the run
+(`on_reject = "halt"`).
+
+A phase whose `executor` names an external agent (Codex or an
 ACP agent) is refused before anything runs, because omp neither confines that
 program nor verifies the sandbox it claims.
 `omp trust --external WORKFLOW [PATH]` lets one workflow start its external
@@ -64,6 +77,13 @@ until the workflow file, the program's path or the program file changes; such a
 phase is reported as `[unverified-external]` and never satisfies `requires`.
 `omp trust --show` lists these answers, and
 `omp trust --revoke --external WORKFLOW` removes them.
+
+A CI job has no terminal, so nobody can give that answer there, and a workflow
+with an external agent stops before its first phase. There is no flag or
+environment variable for it. In CI, use a workflow whose phases have no
+`executor`, so that omp runs the agent itself. Run workflows with an external
+agent on a machine where a person has answered. A grant holds for the project
+path, workflow and program of that machine, so do not copy the file into CI.
 
 `omp trust [PATH]` records persistent workspace trust bound to the current
 project-input digest (the path defaults to the current directory).

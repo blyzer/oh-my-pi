@@ -121,7 +121,10 @@ fn print_exit(workflow: &str, exit: &RunExit<ProductionError>) {
 		// Absent for an attempt that never started, and for one from a journal
 		// that does not record it: that one is not known to have been confined.
 		let confinement = match (record.confinement, record.status) {
-			(Some(state), _) => sf!(" [{state}]"),
+			(Some(state), _) if record.unconfined_programs.is_empty() => sf!(" [{state}]"),
+			(Some(state), _) => {
+				sf!(" [{state}; not confined: {}]", record.unconfined_programs.join(", "))
+			},
 			(None, omp_driver::adw::PhaseStatus::Failed) => Str::default(),
 			(None, _) => Str::new_static(" [unverified]"),
 		};

@@ -476,16 +476,17 @@ fn settles(records: &[RunRecord], phase: &str) -> Vec<SettleStatus> {
 fn open_attempt(world: &World, effects: &[&str]) {
 	let mut log = world.create();
 	log.append(&RunRecord::Dispatch(PhaseDispatch {
-		phase:       Str::new_static("build"),
-		attempt:     1,
-		inputs:      Vec::new(),
-		executor:    Str::new_static("native"),
-		posture:     encode_posture(UNCONFINED),
-		effects:     effects
+		phase:               Str::new_static("build"),
+		attempt:             1,
+		inputs:              Vec::new(),
+		executor:            Str::new_static("native"),
+		posture:             encode_posture(UNCONFINED),
+		effects:             effects
 			.iter()
 			.map(|effect| EffectKey::derive(RUN, "build", 1, effect))
 			.collect(),
-		confinement: Some(Confinement::Unconfined),
+		confinement:         Some(Confinement::Unconfined),
+		unconfined_programs: Vec::new(),
 	}))
 	.expect("open dispatch");
 }

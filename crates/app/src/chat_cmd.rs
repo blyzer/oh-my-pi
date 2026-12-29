@@ -635,6 +635,7 @@ impl Launch {
 			fork: fork.as_ref().map(|value| PathBuf::from(value.as_str())),
 			sessions_dir: session_dir.clone(),
 			ephemeral: no_session,
+			confined: false,
 			no_tools,
 			tools: tools.map(|tools| tools.0),
 			no_pty,

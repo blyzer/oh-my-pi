@@ -1195,6 +1195,7 @@ fn register_session_base(
 		image_config,
 		#[cfg(feature = "cap-media")]
 		speech_config,
+		roster.is_confined(),
 	);
 	omp_tools::roster::install_session(&mut host, roster)?;
 	let output = host.output();
@@ -1783,7 +1784,7 @@ pub(crate) fn production_registry<
 		&roster,
 		omp_tools::roster::InstallPhase::EnvironmentEarly,
 	)?;
-	environment.ensure_resources()?;
+	environment.ensure_resources(roster.is_confined())?;
 	omp_tools::roster::construct_environment(
 		&mut environment,
 		&roster,

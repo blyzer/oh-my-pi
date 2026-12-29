@@ -54,6 +54,7 @@ pub mod fetch_host;
 #[cfg(any(feature = "cap-forge", feature = "cap-ci"))]
 mod forge_adapter;
 /// Isolated native verification process authority.
+pub mod unconfined;
 pub mod verification;
 #[cfg(feature = "cap-forge")]
 pub use forge_adapter::CheckoutForge;
@@ -968,6 +969,25 @@ impl ProjectEnvironment {
 		options: AttachOptions,
 		protected_write_paths: &[PathBuf],
 	) -> Result<Self, EnvdError> {
+		if options
+			.bridges
+			.selected_roster
+			.is_some_and(omp_tools::roster::SelectedRoster::is_confined)
+		{
+			// The daemon serves sessions that do use language servers, direnv and
+			// the like, so a confined session shares nothing with it.
+			return Self::start_local(
+				root,
+				state_dir,
+				options.con,
+				options.bridges,
+				options.py_eval,
+				&options.trusted_extensions,
+				&options.contributed_values,
+				protected_write_paths,
+			)
+			.await;
+		}
 		publish_launcher_build(state_dir)?;
 		let trust = options.bridges.content.workspace_trust;
 		let policy = daemon_policy::from_con_with_protected_write_paths(
@@ -1371,13 +1391,33 @@ impl ProjectEnvironment {
 		bridges: RegistryBridges,
 		py_eval: bool,
 	) -> Result<Self, EnvdError> {
+		Self::start_local(root, state_dir, con, bridges, py_eval, &[], &[], &[]).await
+	}
+
+	/// Starts an in-process environment that joins neither the project's daemon
+	/// nor its document authority.
+	async fn start_local(
+		root: &Path,
+		state_dir: &Path,
+		con: Arc<Ctx>,
+		bridges: RegistryBridges,
+		py_eval: bool,
+		trusted_extensions: &[ExtHostSpec],
+		contributed_values: &[ContributedCliValue],
+		protected_write_paths: &[PathBuf],
+	) -> Result<Self, EnvdError> {
 		let command_credentials = bridges.command_credentials.clone();
 		let dynamic_tool_factories = bridges.dynamic_tool_factories.clone();
-		let (worker_config, data_bindings) =
-			worker_config(state_dir, py_eval, &[], &[], host_settings::SV_INTERRUPT_GRACE.get(&con))?;
+		let (worker_config, data_bindings) = worker_config(
+			state_dir,
+			py_eval,
+			trusted_extensions,
+			contributed_values,
+			host_settings::SV_INTERRUPT_GRACE.get(&con),
+		)?;
 		let convars = Arc::new(exthost::ConvarControlFactory::new(Arc::clone(&con)));
 		let server = Arc::new(
-			EnvServer::open_local(
+			EnvServer::open_local_with_protected_write_paths(
 				root,
 				state_dir,
 				Registry::new(),
@@ -1385,6 +1425,7 @@ impl ProjectEnvironment {
 				&con,
 				convars,
 				bridges,
+				protected_write_paths,
 			)
 			.await?,
 		);

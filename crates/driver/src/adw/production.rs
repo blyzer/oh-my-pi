@@ -36,6 +36,7 @@ use omp_exec::{
 };
 use omp_exec_local::{Config as LocalConfig, LocalBackend};
 use omp_ext::{
+	claude_plugin::{ClaudeCodeHome, ClaudePlugins},
 	external_agent::WorkflowText,
 	trust::GrantsFileError,
 	workspace_trust::{TrustDecision, WorkspaceTrust},
@@ -288,16 +289,17 @@ impl ProductionAdwHost {
 	async fn run_child(
 		&self,
 		prompt: Str,
-		kind: PhaseKind,
+		phase: &Phase,
 		cancel: &CancellationToken,
 	) -> Result<(Str, Option<Str>), ProductionError> {
-		let (model, model_override) = self.model_phase_selector_for(kind);
+		let (model, model_override) = self.model_phase_selector_for(phase.kind);
 		let _restore =
 			(model_override && !self.model_override).then(|| RestoreModel::capture(&self.ctx));
 		let (mut kernel, mut session, _) =
 			compose_kernel(&self.data_dir, &self.root, model, Arc::clone(&self.ctx), KernelOptions {
 				gateway: self.gateway.clone(),
 				no_tools: self.gateway.is_some(),
+				confined: needs_isolation(phase.requires),
 				..child_kernel_options(&self.workspace_trust, model_override)
 			})
 			.await?;
@@ -794,7 +796,13 @@ impl AdwHost for ProductionAdwHost {
 				if spec.external_agent().is_some() {
 					return Ok(Confinement::UnverifiedExternal);
 				}
-				self.posture()?.write != WriteScope::Unconfined
+				let confined = self.posture()?.write != WriteScope::Unconfined;
+				if confined && !needs_isolation(phase.requires) {
+					// Such a phase keeps its MCP servers and the like, which run
+					// outside the sandbox (`run_child`).
+					return Ok(Confinement::PartlyConfined);
+				}
+				confined
 			},
 		};
 		Ok(if confined {
@@ -802,6 +810,32 @@ impl AdwHost for ProductionAdwHost {
 		} else {
 			Confinement::Unconfined
 		})
+	}
+
+	async fn unconfined_programs(&self) -> Result<Vec<Str>, Self::Error> {
+		let (data_dir, root) = (self.data_dir.clone(), self.root.clone());
+		let (ctx, trust) = (Arc::clone(&self.ctx), self.workspace_trust.trust());
+		let programs = tokio::task::spawn_blocking(move || {
+			let plugins =
+				ClaudePlugins::resolve(&data_dir, &root, ClaudeCodeHome::detect().as_ref(), trust);
+			let content = omp_envd::ActiveContentInputs {
+				agent_plugin_roots: crate::plugin_commands::agent_plugin_roots(&[], &plugins),
+				command_approvals: plugins.command_approvals.clone(),
+				claude_plugins: plugins
+					.plugins
+					.iter()
+					.filter(|plugin| plugin.claude_components().is_some())
+					.cloned()
+					.collect(),
+				workspace_trust: trust,
+				..omp_envd::ActiveContentInputs::default()
+			};
+			omp_envd::unconfined::programs(&root, &ctx, &content)
+		})
+		.await
+		.map_err(io::Error::other)?
+		.map_err(omp_envd::EnvdError::from)?;
+		Ok(programs)
 	}
 
 	fn posture(&self) -> Result<Posture, Self::Error> {
@@ -1019,7 +1053,7 @@ impl AdwHost for ProductionAdwHost {
 						}
 					},
 					// `native` names the same path (ADR 0052 D5).
-					None => self.run_child(prompt, phase.kind, cancel).await?,
+					None => self.run_child(prompt, phase, cancel).await?,
 				};
 				let judge_model = dispatched.clone();
 				match dispatched {

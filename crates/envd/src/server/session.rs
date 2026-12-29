@@ -239,11 +239,52 @@ impl EnvServer {
 		root: &Path,
 		state_dir: &Path,
 		registry: Registry,
+		ext_host_config: ExtHostConfig,
+		con: &Ctx,
+		convars: Arc<dyn ControlAuthorityFactory>,
+		bridges: RegistryBridges,
+	) -> Result<Self, EnvdError> {
+		Self::open_local_with_protected_write_paths(
+			root,
+			state_dir,
+			registry,
+			ext_host_config,
+			con,
+			convars,
+			bridges,
+			&[],
+		)
+		.await
+	}
+
+	/// Opens a local environment host with owner-supplied sandbox deny paths.
+	///
+	/// Under a confined roster (`SelectedRoster::is_confined`) the host starts
+	/// no program outside the exec sandbox, and leaves the process records of
+	/// the project's daemon alone.
+	pub(crate) async fn open_local_with_protected_write_paths(
+		root: &Path,
+		state_dir: &Path,
+		registry: Registry,
 		mut ext_host_config: ExtHostConfig,
 		con: &Ctx,
 		convars: Arc<dyn ControlAuthorityFactory>,
 		mut bridges: RegistryBridges,
+		protected_write_paths: &[PathBuf],
 	) -> Result<Self, EnvdError> {
+		let confined = bridges
+			.selected_roster
+			.is_some_and(omp_tools::roster::SelectedRoster::is_confined);
+		if confined
+			&& let Some(extension) = ext_host_config
+				.extensions
+				.iter()
+				.find(|extension| extension.key.tier().as_str() != "sandboxed")
+		{
+			return Err(EnvdError::UnconfinedExtension {
+				extension: extension.key.extension().clone(),
+			});
+		}
 		let scheme_generation = install_scheme_generation(&mut bridges, &mut ext_host_config);
 		let workspace = WorkspaceHost::open(root)?;
 		let mcp = McpService::open(state_dir.join("mcp-cache.sqlite3")).map_err(EnvdError::state)?;
@@ -253,7 +294,8 @@ impl EnvServer {
 				.with_claude_plugins(Arc::clone(&bridges.content.claude_plugins))
 				.with_command_approvals(bridges.content.command_approvals.clone()),
 		);
-		let lsp_settings = LspSettings::from_con(con);
+		let mut lsp_settings = LspSettings::from_con(con);
+		lsp_settings.enabled &= !confined;
 		let workspace_trust = bridges.content.workspace_trust;
 		let doc_config = crate::docserver::ServerConfig::new(root)
 			.map_err(EnvdError::document)?
@@ -296,19 +338,28 @@ impl EnvServer {
 			state_dir.join("sessions"),
 		)?;
 		ext_host_config.bind_result_store(blobs.clone());
-		let exec = ExecHost::new()
-			.with_process_store(ProcessStore::new(state_dir.join("processes").join("meta.json")))?
-			.with_forge_cache(Arc::clone(&forge_cache))
-			.with_output_store(blobs.store().clone());
+		let exec = if confined {
+			ExecHost::new()
+		} else {
+			ExecHost::new()
+				.with_process_store(ProcessStore::new(state_dir.join("processes").join("meta.json")))?
+		}
+		.with_forge_cache(Arc::clone(&forge_cache))
+		.with_output_store(blobs.store().clone());
 		let telemetry = Arc::new(
 			TelemetryIndex::open(&state_dir.join("telemetry"), &state_dir.join("telemetry.sqlite3"))
 				.map_err(EnvdError::state)?,
 		);
 		let local_root =
 			crate::tool_url::local::session_local_root(&state_dir.join("sessions"), &session_id);
+		let connector: Arc<dyn crate::mcp::manager::McpConnector> = if confined {
+			Arc::new(crate::mcp::manager::ConfinedConnector)
+		} else {
+			Arc::new(ProductionConnector::new(workspace.root().to_path_buf()))
+		};
 		let mcp_manager = McpManager::new(
 			Arc::clone(&mcp),
-			Arc::new(ProductionConnector::new(workspace.root().to_path_buf())),
+			connector,
 			Arc::from([hello.root_uri.clone()]),
 			local_root,
 		);
@@ -348,7 +399,11 @@ impl EnvServer {
 			&crate::tool_url::local::session_local_root(&state_dir.join("sessions"), &session_id),
 			blobs.store().clone(),
 		)?;
-		let (mut host_settings, shell_settings, sandbox_settings) = execution_settings(con, &[]);
+		let (mut host_settings, mut shell_settings, sandbox_settings) =
+			execution_settings(con, protected_write_paths);
+		if confined {
+			shell_settings.direnv = crate::exec_settings::DirenvMode::Off;
+		}
 		documents.extend_protected_writes(&sandbox_settings.protected_write_paths);
 		documents.extend_named_locations(crate::exec_sandbox::named_locations(
 			&sandbox_settings,

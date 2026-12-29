@@ -18,8 +18,7 @@ use std::error::Error as StdError;
 use omp_adw::{Outcome, PhaseName, Run, replay};
 use omp_core::Str;
 use omp_journal::runlog::{
-	Confinement, EffectKey, PhaseDispatch, PhaseSettle, PhaseUncertain, RunHalt, RunLog, RunRecord,
-	SettleStatus,
+	EffectKey, PhaseDispatch, PhaseSettle, PhaseUncertain, RunHalt, RunLog, RunRecord, SettleStatus,
 };
 use tokio_util::sync::CancellationToken;
 
@@ -124,7 +123,7 @@ pub async fn resume_with<H: AdwHost>(
 					&phase,
 					attempt,
 					result,
-					dispatch.and_then(|dispatch| dispatch.confinement),
+					dispatch,
 					recovery.failpoints,
 				)?);
 			},
@@ -285,7 +284,7 @@ fn settle_attempt<E: StdError + 'static>(
 	phase: &PhaseName,
 	attempt: u32,
 	result: PhaseResult,
-	confinement: Option<Confinement>,
+	dispatch: Option<&PhaseDispatch>,
 	failpoints: Option<&dyn Failpoints>,
 ) -> Result<Recovered, Error<E>> {
 	log.append(&RunRecord::Settle(PhaseSettle {
@@ -323,7 +322,10 @@ fn settle_attempt<E: StdError + 'static>(
 			},
 			decision: describe(&outcome),
 			feedback: result.feedback,
-			confinement,
+			confinement: dispatch.and_then(|dispatch| dispatch.confinement),
+			unconfined_programs: dispatch
+				.map(|dispatch| dispatch.unconfined_programs.clone())
+				.unwrap_or_default(),
 		},
 	})
 }

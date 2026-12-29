@@ -100,21 +100,24 @@ pub enum PhaseStatus {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct PhaseRecord {
 	/// The phase that ran.
-	pub phase:       Str,
+	pub phase:               Str,
 	/// The attempt ordinal this record describes.
-	pub attempt:     u32,
+	pub attempt:             u32,
 	/// The disposition of this attempt.
-	pub status:      PhaseStatus,
+	pub status:              PhaseStatus,
 	/// What the run decided in response, rendered for the operator.
-	pub decision:    Str,
+	pub decision:            Str,
 	/// What the host reported for this attempt (a code phase's captured
 	/// output, a reviewer's reason). Empty when the host stopped before
 	/// producing a result.
-	pub feedback:    Str,
+	pub feedback:            Str,
 	/// What confined the attempt. Absent when none was dispatched, and for an
 	/// attempt from a journal that does not record it: it is not known to have
 	/// been confined.
-	pub confinement: Option<Confinement>,
+	pub confinement:         Option<Confinement>,
+	/// The programs that the attempt could start outside omp's sandbox, under
+	/// [`Confinement::PartlyConfined`].
+	pub unconfined_programs: Vec<Str>,
 }
 
 /// The typed failure of one phase dispatch.
@@ -201,6 +204,12 @@ pub trait AdwHost: Sync {
 		let _ = (phase, spec);
 		// A host that does not say has nothing verified.
 		std::future::ready(Ok(Confinement::UnverifiedExternal))
+	}
+
+	/// The programs that a native agent phase without an isolation requirement
+	/// can start outside omp's sandbox.
+	fn unconfined_programs(&self) -> impl Future<Output = Result<Vec<Str>, Self::Error>> + Send {
+		std::future::ready(Ok(Vec::new()))
 	}
 
 	/// Why this host would not start `phase`. Asked for every phase of
@@ -571,6 +580,11 @@ async fn drive<H: AdwHost>(
 					let refused = crate::refusal::isolation(confinement, agent);
 					return cannot_run(&mut log, records, &phase, refused);
 				}
+				let unconfined_programs = if confinement == Confinement::PartlyConfined {
+					host.unconfined_programs().await.map_err(Error::Posture)?
+				} else {
+					Vec::new()
+				};
 				failpoint::crash::<H::Error>(failpoints, Failpoint::BeforeDispatchAppend)?;
 				let effects = effect_keys(log.as_deref(), definition, &phase.name, attempt);
 				append(&mut log, || {
@@ -592,6 +606,7 @@ async fn drive<H: AdwHost>(
 							.map_or_else(|| Str::new_static("unreported"), encode_posture),
 						effects,
 						confinement: Some(confinement),
+						unconfined_programs: unconfined_programs.clone(),
 					})
 				})?;
 				failpoint::crash::<H::Error>(failpoints, Failpoint::AfterDispatchAppend)?;
@@ -610,7 +625,7 @@ async fn drive<H: AdwHost>(
 						return Ok(cancelled(records));
 					},
 					Err(source) => {
-						let ran = Some(confinement);
+						let ran = Some((confinement, unconfined_programs));
 						return host_failed(&mut log, records, &phase, attempt, ran, source);
 					},
 				};
@@ -685,6 +700,7 @@ async fn drive<H: AdwHost>(
 					decision: describe(&outcome),
 					feedback,
 					confinement: Some(confinement),
+					unconfined_programs,
 				});
 			},
 			// Dispatch is serial, so nothing is ever in flight here; a wait
@@ -795,7 +811,7 @@ fn host_failed<E: StdError + 'static>(
 	mut records: Vec<PhaseRecord>,
 	phase: &Phase,
 	attempt: u32,
-	confinement: Option<Confinement>,
+	ran: Option<(Confinement, Vec<Str>)>,
 	source: E,
 ) -> Result<RunExit<E>, Error<E>> {
 	append(log, || {
@@ -807,6 +823,7 @@ fn host_failed<E: StdError + 'static>(
 			refusal: None,
 		})
 	})?;
+	let (confinement, unconfined_programs) = ran.unzip();
 	records.push(PhaseRecord {
 		phase: Str::new(phase.name.as_str()),
 		attempt,
@@ -814,6 +831,7 @@ fn host_failed<E: StdError + 'static>(
 		decision: Str::new_static("failed"),
 		feedback: Str::default(),
 		confinement,
+		unconfined_programs: unconfined_programs.unwrap_or_default(),
 	});
 	Ok(failed(records, phase.name.as_str(), attempt, source))
 }
@@ -1006,12 +1024,13 @@ mod tests {
 
 		assert_eq!(exit.code, 1);
 		assert_eq!(exit.records, vec![PhaseRecord {
-			phase:       Str::new_static("plan"),
-			attempt:     1,
-			status:      PhaseStatus::Failed,
-			decision:    Str::new_static("failed"),
-			feedback:    Str::default(),
-			confinement: Some(Confinement::UnverifiedExternal),
+			phase:               Str::new_static("plan"),
+			attempt:             1,
+			status:              PhaseStatus::Failed,
+			decision:            Str::new_static("failed"),
+			feedback:            Str::default(),
+			confinement:         Some(Confinement::UnverifiedExternal),
+			unconfined_programs: Vec::new(),
 		}]);
 		assert!(matches!(
 			exit.status,
@@ -1411,13 +1430,14 @@ mod tests {
 
 	fn dispatch(phase: &'static str, posture: Posture) -> RunRecord {
 		RunRecord::Dispatch(PhaseDispatch {
-			phase:       Str::new_static(phase),
-			attempt:     1,
-			inputs:      Vec::new(),
-			executor:    Str::new_static("native"),
-			posture:     encode_posture(posture),
-			effects:     Vec::new(),
-			confinement: Some(Confinement::OmpConfined),
+			phase:               Str::new_static(phase),
+			attempt:             1,
+			inputs:              Vec::new(),
+			executor:            Str::new_static("native"),
+			posture:             encode_posture(posture),
+			effects:             Vec::new(),
+			confinement:         Some(Confinement::OmpConfined),
+			unconfined_programs: Vec::new(),
 		})
 	}
 
@@ -1433,6 +1453,7 @@ mod tests {
 		for confinement in [
 			None,
 			Some(Confinement::Unconfined),
+			Some(Confinement::PartlyConfined),
 			Some(Confinement::IndependentlyConfined),
 			Some(Confinement::UnverifiedExternal),
 		] {

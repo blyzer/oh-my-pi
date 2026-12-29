@@ -151,6 +151,10 @@ pub struct KernelOptions {
 	pub sessions_dir:       Option<PathBuf>,
 	/// Create the journal in the system temporary directory.
 	pub ephemeral:          bool,
+	/// Start no program outside omp's sandbox: a private environment without
+	/// MCP, language and debug servers, direnv, and every tool that starts such
+	/// a program (`omp_tools::roster::SelectedRoster::confined`).
+	pub confined:           bool,
 	/// Disable every project tool while retaining normal inference discovery.
 	pub no_tools:           bool,
 	/// Restrict the registry to these validated stable tool names.
@@ -2780,7 +2784,11 @@ pub async fn compose_kernel(
 	));
 	let inference_bridge =
 		tools_enabled.then(|| Arc::new(crate::bridges::InferenceBridge::default()));
-	let roster = omp_tools::roster::SelectedRoster::production();
+	let roster = if options.confined {
+		omp_tools::roster::SelectedRoster::confined()
+	} else {
+		omp_tools::roster::SelectedRoster::production()
+	};
 	let bridges = if tools_enabled {
 		omp_envd::RegistryBridges {
 			command_credentials: Some(Arc::new(crate::bridges::CommandCredentials)),
@@ -2926,7 +2934,7 @@ pub async fn compose_kernel(
 	let live_python_components = python_components.clone();
 	let _installed = extension_registrar.install(&mut director_registry, &mut component_registry);
 
-	let remote_build = if tools_enabled {
+	let remote_build = if tools_enabled && !options.confined {
 		crate::remote_build::enabled(&ctx)
 	} else {
 		None
@@ -3534,7 +3542,10 @@ pub async fn compose_kernel(
 		if let Some(mutator) = probe_mutator {
 			task_tool = task_tool.with_completion_probe(mutator);
 		}
-		kernel = kernel.with_session_tool(Arc::new(task_tool));
+		// A child session would have every tool again.
+		if !options.confined {
+			kernel = kernel.with_session_tool(Arc::new(task_tool));
+		}
 		kernel = kernel.with_session_tool(Arc::new(crate::subagent::hub::HubSessionTool::new(
 			hub_environment,
 			project_root.clone(),

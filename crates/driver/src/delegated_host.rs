@@ -1243,7 +1243,8 @@ mod tests {
 	#[tokio::test]
 	async fn an_acp_executor_is_refused_because_its_policy_is_declared_not_enforced() {
 		let ctx = Ctx::new();
-		ctx.exec("sv_delegated_devin_program /bin/true", Source::Console)
+		// A program that exists on Linux and on macOS, which has no `/bin/true`.
+		ctx.exec("sv_delegated_devin_program /usr/bin/true", Source::Console)
 			.unwrap();
 		let registry = ExecutorRegistry::from_ctx(&ctx);
 		let acp = registry

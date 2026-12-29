@@ -165,6 +165,10 @@ fn absorb(hasher: &mut Hasher, text: &str) {
 pub enum Confinement {
 	/// omp ran the phase, and its commands ran in omp's own sandbox.
 	OmpConfined,
+	/// omp ran an agent phase whose commands ran in omp's sandbox, but the agent
+	/// could also start programs outside it. The record names them
+	/// ([`PhaseDispatch::unconfined_programs`]).
+	PartlyConfined,
 	/// Something else confined the phase, and omp itself verified that it did.
 	/// Nothing can be verified that way yet, so no host reports this value.
 	IndependentlyConfined,
@@ -190,22 +194,26 @@ impl Confinement {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PhaseDispatch {
 	/// The phase.
-	pub phase:       Str,
+	pub phase:               Str,
 	/// The 1-based attempt ordinal.
-	pub attempt:     u32,
+	pub attempt:             u32,
 	/// The input versions the attempt consumed.
-	pub inputs:      Vec<InputVersion>,
+	pub inputs:              Vec<InputVersion>,
 	/// The executor assigned: `native` or a delegated executor id.
-	pub executor:    Str,
+	pub executor:            Str,
 	/// The posture the host resolved for this phase, as its kebab-case scopes.
-	pub posture:     Str,
+	pub posture:             Str,
 	/// The effects the attempt may perform, with their keys.
-	pub effects:     Vec<EffectKey>,
+	pub effects:             Vec<EffectKey>,
 	/// What confined the attempt. Absent on every record written before this
 	/// field existed: such an attempt is unverified, never confined
 	/// ([`Self::isolated`]).
 	#[serde(default, skip_serializing_if = "Option::is_none")]
-	pub confinement: Option<Confinement>,
+	pub confinement:         Option<Confinement>,
+	/// The programs that the attempt could start outside omp's sandbox, under
+	/// [`Confinement::PartlyConfined`].
+	#[serde(default, skip_serializing_if = "Vec::is_empty")]
+	pub unconfined_programs: Vec<Str>,
 }
 
 impl PhaseDispatch {

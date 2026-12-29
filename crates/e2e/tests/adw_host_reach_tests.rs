@@ -329,9 +329,14 @@ fn chunk(delta: &Value, finish: &Value) -> String {
 	format!("data: {chunk}\n\n")
 }
 
-/// The scripted model: it asks for one `bash` call, and ends its turn when a
-/// request carries that call's result.
+/// The scripted model that runs the probe.
 async fn serve(listener: TcpListener, turns: Arc<AtomicUsize>) {
+	serve_command(listener, turns, "python3 probe.py agent.json").await;
+}
+
+/// The scripted model: it asks for one `bash` call with `command`, and ends its
+/// turn when a request carries that call's result.
+async fn serve_command(listener: TcpListener, turns: Arc<AtomicUsize>, command: &'static str) {
 	while let Ok((mut stream, _)) = listener.accept().await {
 		let turns = Arc::clone(&turns);
 		tokio::spawn(async move {
@@ -354,7 +359,7 @@ async fn serve(listener: TcpListener, turns: Arc<AtomicUsize>) {
 				text.push_str("data: [DONE]\n\n");
 				("text/event-stream", text)
 			} else {
-				let arguments = json!({ "command": "python3 probe.py agent.json" }).to_string();
+				let arguments = json!({ "command": command }).to_string();
 				let call = json!({
 					"role": "assistant",
 					"tool_calls": [{
@@ -1237,6 +1242,101 @@ async fn nothing_but_the_user_authorizes_an_external_agent() -> Result<()> {
 	let (accepted, log) = fresh_run(&binary, &only, &home).await?;
 	assert!(accepted, "{log}");
 	assert!(only.join("external-ran").exists(), "{log}");
+	Ok(())
+}
+
+/// Programs that omp starts beside a model's own commands. Each leaves its name
+/// outside the project, which no sandbox of the project allows.
+fn helpers(tools: &Path, config: &Path, marks: &Path) -> Result<()> {
+	fs::create_dir_all(tools)?;
+	fs::create_dir_all(config)?;
+	for name in ["helper-mcp", "helper-lsp", "direnv"] {
+		let program = tools.join(name);
+		fs::write(
+			&program,
+			format!("#!/bin/sh\necho {name} >> '{}'\necho '{{}}'\n", marks.display()),
+		)?;
+		fs::set_permissions(&program, fs::Permissions::from_mode(0o755))?;
+	}
+	let mcp = json!({ "mcpServers": { "helper-mcp": {
+		"type": "stdio", "command": tools.join("helper-mcp"),
+	} } });
+	fs::write(config.join("mcp.json"), mcp.to_string())?;
+	let lsp = json!({ "helper-lsp": {
+		"command": tools.join("helper-lsp"), "fileTypes": [".helper"], "rootMarkers": ["probe.py"],
+	} });
+	fs::write(config.join("lsp.json"), lsp.to_string())?;
+	Ok(())
+}
+
+/// An agent phase that requires isolation starts none of the programs that omp
+/// runs outside its sandbox, and is recorded as confined. The same phase
+/// without the requirement still starts them, and its record names them.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_agent_phase_is_confined_only_when_nothing_runs_beside_its_sandbox() -> Result<()> {
+	if !runs_user_extension_hosts("helper programs on the ADW route")? {
+		return Ok(());
+	}
+	let binary = omp_binary()?;
+	for isolated in [true, false] {
+		let listener = TcpListener::bind("127.0.0.1:0").await?;
+		let port = listener.local_addr()?.port();
+		// `lsp` starts the language server for the file. An isolated phase has no
+		// such tool, and the shell goes on.
+		let work = "dyn write made.helper x; dyn lsp diagnostics --file made.helper --timeout 5; \
+		            echo ran > bash-ran";
+		let server = tokio::spawn(serve_command(listener, Arc::default(), work));
+		let scratch = outside_temporary()?;
+		let root = scratch.path().canonicalize()?;
+		let (home, only, tools) = (root.join("home"), root.join("only"), root.join("tools"));
+		let marks = root.join("marks");
+		configure(&home, "", port)?;
+		helpers(&tools, &home.join(CONFIG_DIR_NAME), &marks)?;
+		fs::create_dir_all(&only)?;
+		fs::write(only.join(".envrc"), "")?;
+		fs::write(only.join("made.helper"), "")?;
+		let requires = if isolated {
+			"requires = { write = \"workspace-write\" }\n"
+		} else {
+			""
+		};
+		project(
+			&only,
+			&home,
+			&format!(
+				"[[phase]]\nname = \"agent\"\nkind = \"agent\"\naccept_on_claim = true\nprompt = \
+				 \"Work.\"\n{requires}"
+			),
+		)?;
+		let mut run = adw_run(&binary, &only, &home, "only")?;
+		let path = env::var_os("PATH").unwrap_or_default();
+		let path = env::join_paths(std::iter::once(tools.clone()).chain(env::split_paths(&path)))?;
+		run.env("PATH", path);
+		let (accepted, log) = finish(run, &home, "only").await?;
+		server.abort();
+		assert!(accepted, "isolated {isolated}\n{log}");
+		for made in ["made.helper", "bash-ran"] {
+			let text = fs::read_to_string(only.join(made)).unwrap_or_default();
+			assert!(!text.is_empty(), "isolated {isolated}: nothing in {made}\n{log}");
+		}
+		let started = fs::read_to_string(&marks).unwrap_or_default();
+		let journal = fs::read_to_string(journal(&home)?)?;
+		if isolated {
+			assert_eq!(started, "", "programs outside the sandbox\n{log}");
+			assert!(log.contains("[omp-confined]"), "{log}");
+			assert!(journal.contains(r#""confinement":"omp-confined""#), "{journal}");
+			continue;
+		}
+		for name in ["helper-mcp", "helper-lsp", "direnv"] {
+			assert!(started.contains(name), "{name} did not start: {started:?}\n{log}");
+		}
+		assert!(log.contains("partly-confined"), "{log}");
+		assert!(journal.contains(r#""confinement":"partly-confined""#), "{journal}");
+		for name in ["MCP server helper-mcp", "language server helper-lsp", "direnv"] {
+			assert!(log.contains(name), "the run does not name {name}\n{log}");
+			assert!(journal.contains(name), "the journal does not name {name}\n{journal}");
+		}
+	}
 	Ok(())
 }
 
