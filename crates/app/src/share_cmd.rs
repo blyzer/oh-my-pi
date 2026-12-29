@@ -91,6 +91,7 @@ pub async fn run(args: ShareArgs) -> miette::Result<()> {
 	let (mut kernel, mut session) = Box::pin(launch.compose()).await?;
 	let lifecycle = kernel.lifecycle_hooks();
 	report_launch_warnings(&launch).await?;
+	launch.hook_migration_shown();
 	if let Some(lifecycle) = &lifecycle {
 		lifecycle
 			.session_start(&SessionStart::launch(&session, &launch.project))

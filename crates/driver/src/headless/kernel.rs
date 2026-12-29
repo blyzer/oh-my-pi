@@ -2745,6 +2745,10 @@ pub async fn compose_kernel(
 		for diagnostic in &plugins.diagnostics {
 			tracing::debug!(error = %diagnostic, "installed plugin diagnostic");
 		}
+		// A run without a launching host is a launch of its own (ADW, cleanse).
+		if let Some(migration) = crate::plugin_commands::HookMigration::pending(&plugins) {
+			migration.announce(data_dir, &mut std::io::stderr().lock());
+		}
 		Arc::new(plugins)
 	};
 	let skills = match &options.discovered_skills {

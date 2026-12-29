@@ -181,7 +181,9 @@ what then happens with Claude Code's `onFailure` field:
 | any other value | An error at load; the hook does not run. |
 
 `"block"` acts on `PreToolUse`, `UserPromptSubmit`, `PreCompact`, `PostToolUse`
-and `PostToolUseFailure`. It has no effect on another event, nor on a hook with
+and `PostToolUseFailure`. A `PreToolUse` hook judges the call that will run: when
+an extension rewrites a call after the hook saw it, the hook runs again on the
+new call. `"block"` has no effect on another event, nor on a hook with
 `async: true`, which never blocks.
 
 The approval of a `PreToolUse` hook, and of any hook that sets `onFailure`,
@@ -197,9 +199,15 @@ project only. Only you can lift it, with a `y` at a terminal:
 | You want to | Run |
 | --- | --- |
 | see hooks, digests and policies | `omp ext trust <plugin> --show` |
-| approve a changed hook | `omp ext trust <plugin> --approve-command <digest>` |
+| approve changed hooks | `omp ext trust <plugin> --approve-commands` (or `--approve-command <digest>`) |
 | make a hook advisory | `omp ext trust <plugin> --approve-command <digest> --on-failure continue` |
 | turn one hook off | `omp ext trust <plugin> --revoke-command <digest>` |
+
+Approving a changed hook asks whether it replaces the mandatory one, and names
+that one. After a changed matcher, omp asks this once every current
+`PreToolUse` hook of the plugin is approved. Without a terminal, and from
+`/plugins approve` in chat, such an approval changes nothing and names the
+command to run.
 
 Then use `/restart`. No tool is needed for this, so a broken hook cannot lock
 you out; its refusal shows the commands with the digest filled in. Disabling or
@@ -207,8 +215,13 @@ uninstalling the plugin does not lift a mandatory hook.
 
 **Hooks you approved earlier.** Before this change, a failed `PreToolUse` hook let
 the tool call run. Your approvals stay valid, but these hooks now block when
-they fail. Chat names them once at launch and then records each approval with
-the timeout it showed.
+they fail, from the first run on. The usual causes are exit 1 from an error in
+the script and exit 127 from a program that is not installed, such as `jq`.
+Install it, or correct the script so that it exits 0 to allow a call and 2 to
+refuse it. omp names these hooks once and then records each approval with the
+timeout it showed: chat as a notice; print, RPC, ACP and other headless runs as
+a `warning:` line on stderr. An earlier approval does not cover a hook that sets
+`async: true`: omp asks for that hook again.
 
 | Event | omp lifecycle point | Notes |
 | --- | --- | --- |

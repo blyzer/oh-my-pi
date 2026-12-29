@@ -728,9 +728,10 @@ impl ClaudePlugin {
 	/// bound ([`plugin_command_digest_without_terms`]).
 	#[must_use]
 	pub fn approved_without_terms(&self, launch: &PluginLaunch) -> bool {
-		!self
-			.approved_commands
-			.contains(&self.command_digest(launch))
+		!launch.is_detached_hook()
+			&& !self
+				.approved_commands
+				.contains(&self.command_digest(launch))
 			&& plugin_command_digest_without_terms(&self.id, &self.version, launch)
 				.is_some_and(|digest| self.approved_commands.contains(&digest))
 	}

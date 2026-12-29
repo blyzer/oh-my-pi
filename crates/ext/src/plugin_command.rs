@@ -230,6 +230,14 @@ impl PluginLaunch {
 		}
 	}
 
+	/// Whether it is a hook with terms that runs in the background. An
+	/// approval without terms never covers one: it did not say that the hook
+	/// may stop deciding.
+	#[must_use]
+	pub fn is_detached_hook(&self) -> bool {
+		self.hook.as_ref().is_some_and(|terms| terms.detached)
+	}
+
 	/// The same hook launch under `terms`.
 	#[must_use]
 	pub fn with_hook_terms(mut self, terms: Option<HookTerms>) -> Self {
@@ -677,8 +685,9 @@ impl CommandApprovals {
 		launch: &PluginLaunch,
 	) -> bool {
 		self.approves(plugin, &plugin_command_digest(plugin, version, launch))
-			|| plugin_command_digest_without_terms(plugin, version, launch)
-				.is_some_and(|digest| self.approves(plugin, &digest))
+			|| (!launch.is_detached_hook()
+				&& plugin_command_digest_without_terms(plugin, version, launch)
+					.is_some_and(|digest| self.approves(plugin, &digest)))
 	}
 
 	/// Admits `launch` of `plugin` at `version` when the operator approved

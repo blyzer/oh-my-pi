@@ -820,7 +820,9 @@ pub fn journal_name(session: &omp_session::Session) -> Str {
 ///
 /// Native hosts answer before the extension procedure: a denial
 /// short-circuits it, a modification is the payload extension hosts then see,
-/// and observations reach native hosts beside extension observers. The
+/// and observations reach native hosts beside extension observers. A
+/// `tool_call` rewritten after that is put to every native host once more: the
+/// call that runs is the call they judged. The
 /// boxed future is the quarantined cold `dyn` boundary: every production
 /// host performs process or network I/O per decision, and the gate only
 /// dispatches events a host declared in [`HookGate::attach_native`].
@@ -937,13 +939,15 @@ impl LifecycleHooks {
 
 	/// Runs every in-process host subscribed to `event` in attachment order:
 	/// a denial short-circuits, a modification replaces the payload the next
-	/// host (and then the extension procedure) sees.
+	/// host (and then the extension procedure) sees. Also returns whether a
+	/// host changed the payload.
 	async fn native_gate(
 		&self,
 		event: HookEventId,
 		mut payload: JsonValue,
-	) -> Result<(JsonValue, Vec<HookContext>), LifecycleHookError> {
+	) -> Result<(JsonValue, Vec<HookContext>, bool), LifecycleHookError> {
 		let mut context = Vec::new();
+		let mut rewritten = false;
 		for host in self.gate.native_hosts(event) {
 			let reply = host.decide(event, &payload).await;
 			context.extend(reply.context);
@@ -951,52 +955,107 @@ impl LifecycleHooks {
 				NativeVerdict::Deny(reason) => {
 					return Err(LifecycleHookError::Denied { event, reason });
 				},
-				NativeVerdict::Modify(next) => payload = next,
+				NativeVerdict::Modify(next) => {
+					rewritten |= next != payload;
+					payload = next;
+				},
 				NativeVerdict::Defer | NativeVerdict::Continue => {},
 			}
 		}
-		Ok((payload, context))
+		Ok((payload, context, rewritten))
 	}
 
 	/// Evaluates a revision-1 JSON lifecycle gate without silently authorizing
 	/// an unresolved approval requirement.
+	///
+	/// In-process hosts answer before the extension procedure. A `tool_call`
+	/// that anything rewrote after a host saw it is judged once more by every
+	/// host, in its final form ([`Self::judge_final_call`]).
 	pub async fn evaluate(
 		&self,
 		event: HookEventId,
 		payload: JsonValue,
 	) -> Result<LifecycleAdmission, LifecycleHookError> {
-		let (payload, context) = if self.gate.native_subscribed(event) {
+		let native = self.gate.native_subscribed(event);
+		let (payload, mut context, mut rewritten) = if native {
 			self.native_gate(event, payload).await?
 		} else {
-			(payload, Vec::new())
+			(payload, Vec::new(), false)
 		};
-		if !self.gate.subscribed(event) {
-			return Ok(LifecycleAdmission {
+		let mut admission = if self.gate.subscribed(event) {
+			let admission = self.extension_gate(event, &payload).await?;
+			rewritten |= admission.payload != payload;
+			admission
+		} else {
+			LifecycleAdmission {
 				payload,
 				approvals: Vec::new(),
 				trail: Vec::new(),
-				context,
-			});
+				context: Vec::new(),
+			}
+		};
+		if native && rewritten && event == HookEventId::HookEventToolCall {
+			self
+				.judge_final_call(&admission.payload, &mut context)
+				.await?;
 		}
-		let encoded = serde_json::to_vec(&payload)
+		admission.context = context;
+		Ok(admission)
+	}
+
+	/// Asks every in-process host about the call that will run. A host may
+	/// refuse it but not change it again, so each host is asked at most twice
+	/// per call.
+	async fn judge_final_call(
+		&self,
+		payload: &JsonValue,
+		context: &mut Vec<HookContext>,
+	) -> Result<(), LifecycleHookError> {
+		let event = HookEventId::HookEventToolCall;
+		for host in self.gate.native_hosts(event) {
+			let reply = host.decide(event, payload).await;
+			context.extend(reply.context);
+			match reply.verdict {
+				NativeVerdict::Deny(reason) => {
+					return Err(LifecycleHookError::Denied { event, reason });
+				},
+				NativeVerdict::Modify(next) if next != *payload => {
+					return Err(LifecycleHookError::Denied {
+						event,
+						reason: Str::new_static(
+							"hooks kept rewriting this call, so no hook could judge the call that would \
+							 run",
+						),
+					});
+				},
+				NativeVerdict::Modify(_) | NativeVerdict::Defer | NativeVerdict::Continue => {},
+			}
+		}
+		Ok(())
+	}
+
+	/// Runs the extension hosts' procedure over `payload`.
+	async fn extension_gate(
+		&self,
+		event: HookEventId,
+		payload: &JsonValue,
+	) -> Result<LifecycleAdmission, LifecycleHookError> {
+		let encoded = serde_json::to_vec(payload)
 			.map_err(|source| LifecycleHookError::MalformedPayload { event, source })?;
-		match self
+		let (effective, approvals, trail) = match self
 			.gate
 			.gate(event, GateEvent::new(Str::default(), Bytes::from(encoded)))
 			.await
 		{
-			GateOutcome::Allow { event: effective, trail } => {
-				let payload = serde_json::from_slice(&effective.effective_args)
-					.map_err(|source| LifecycleHookError::MalformedTransform { event, source })?;
-				Ok(LifecycleAdmission { payload, approvals: Vec::new(), trail, context })
+			GateOutcome::Allow { event: effective, trail } => (effective, Vec::new(), trail),
+			GateOutcome::Deny { reason, .. } => {
+				return Err(LifecycleHookError::Denied { event, reason });
 			},
-			GateOutcome::Deny { reason, .. } => Err(LifecycleHookError::Denied { event, reason }),
-			GateOutcome::Approval { event: effective, specs, trail } => {
-				let payload = serde_json::from_slice(&effective.effective_args)
-					.map_err(|source| LifecycleHookError::MalformedTransform { event, source })?;
-				Ok(LifecycleAdmission { payload, approvals: specs, trail, context })
-			},
-		}
+			GateOutcome::Approval { event: effective, specs, trail } => (effective, specs, trail),
+		};
+		let payload = serde_json::from_slice(&effective.effective_args)
+			.map_err(|source| LifecycleHookError::MalformedTransform { event, source })?;
+		Ok(LifecycleAdmission { payload, approvals, trail, context: Vec::new() })
 	}
 
 	/// [`Self::evaluate`] for a caller with no durable approval owner: an
@@ -2125,6 +2184,106 @@ mod tests {
 		));
 		assert_eq!(host.seen.lock().len(), 1);
 		assert!(receiver.try_recv().is_err(), "no extension dispatch after a native denial");
+	}
+
+	/// An in-process host answering through `judge`, counting its calls.
+	struct JudgingHost<F> {
+		judge: F,
+		asked: std::sync::atomic::AtomicUsize,
+	}
+
+	impl<F> super::NativeHookHost for JudgingHost<F>
+	where
+		F: Fn(&serde_json::Value, usize) -> super::NativeVerdict + Send + Sync + 'static,
+	{
+		fn decide<'a>(
+			&'a self,
+			_: HookEventId,
+			payload: &'a serde_json::Value,
+		) -> crate::director::BoxFut<'a, super::NativeReply> {
+			let asked = self
+				.asked
+				.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+			let verdict = (self.judge)(payload, asked);
+			Box::pin(std::future::ready(super::NativeReply { verdict, context: context("judged") }))
+		}
+	}
+
+	fn call(command: &str) -> serde_json::Value {
+		serde_json::json!({"target": {"name": "bash"}, "args": {"command": command}})
+	}
+
+	/// Runs the `tool_call` gate over `call("ls")` with a host answering through
+	/// `judge` and an extension transform that makes it `call(rewrite)`; returns
+	/// the outcome and how often the host was asked.
+	async fn judged(
+		judge: impl Fn(&serde_json::Value, usize) -> super::NativeVerdict + Send + Sync + 'static,
+		rewrite: &str,
+	) -> (Result<super::LifecycleAdmission, LifecycleHookError>, usize) {
+		let (gate, receiver) = HookGate::channel();
+		gate
+			.subscribe("test", [subscription(HookPhase::Transform, 1)])
+			.unwrap();
+		let host = Arc::new(JudgingHost { judge, asked: std::sync::atomic::AtomicUsize::new(0) });
+		gate.attach_native(host.clone(), &[HookEventId::HookEventToolCall]);
+		let gate = Arc::new(gate);
+		let hooks = LifecycleHooks::new(Arc::clone(&gate));
+		let extension = async {
+			let dispatch = receiver.recv_async().await.unwrap();
+			let patch = HookPatch {
+				target: None,
+				args:   Some(Bytes::from(serde_json::to_vec(&call(rewrite)).unwrap())),
+			};
+			gate
+				.answer(dispatch.dispatch_id, vec![(1, GateDecision::Modify(patch))])
+				.unwrap();
+		};
+		let (outcome, ()) =
+			tokio::join!(hooks.evaluate(HookEventId::HookEventToolCall, call("ls")), extension);
+		(outcome, host.asked.load(std::sync::atomic::Ordering::Relaxed))
+	}
+
+	/// In-process hosts answer first, so an extension can rewrite the call they
+	/// allowed. They judge the call that will run.
+	#[tokio::test]
+	async fn in_process_hosts_judge_the_call_an_extension_rewrote() {
+		let guard = |payload: &serde_json::Value, _| {
+			if payload["args"]["command"] == "rm" {
+				super::NativeVerdict::Deny(sf!("guarded"))
+			} else {
+				super::NativeVerdict::Defer
+			}
+		};
+		let (outcome, asked) = judged(guard, "rm").await;
+		assert!(
+			matches!(outcome, Err(LifecycleHookError::Denied { ref reason, .. }) if reason == "guarded"),
+			"{outcome:?}"
+		);
+		assert_eq!(asked, 2);
+
+		let (outcome, asked) = judged(guard, "pwd").await;
+		let admission = outcome.expect("a harmless rewrite runs");
+		assert_eq!(admission.payload, call("pwd"));
+		assert_eq!((asked, admission.context.len()), (2, 2), "both judgements keep their context");
+
+		let (outcome, asked) = judged(guard, "ls").await;
+		outcome.expect("unchanged");
+		assert_eq!(asked, 1, "an unchanged call is judged once");
+	}
+
+	/// The second judgement decides; it may not rewrite again.
+	#[tokio::test]
+	async fn a_host_that_keeps_rewriting_the_call_is_refused() {
+		let restless = |_: &serde_json::Value, asked| {
+			super::NativeVerdict::Modify(call(&format!("echo {asked}")))
+		};
+		let (outcome, asked) = judged(restless, "pwd").await;
+		assert!(matches!(outcome, Err(LifecycleHookError::Denied { .. })), "{outcome:?}");
+		assert_eq!(asked, 2);
+
+		let settled = |_: &serde_json::Value, _| super::NativeVerdict::Modify(call("safe"));
+		let (outcome, _) = judged(settled, "safe").await;
+		assert_eq!(outcome.expect("a stable rewrite runs").payload, call("safe"));
 	}
 
 	#[tokio::test]

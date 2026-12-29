@@ -750,9 +750,9 @@ impl PluginHookHost {
 				sf!(
 					"the approved hook `{trigger}` of plugin `{plugin}` was changed, removed or could \
 					 not load, so this call was refused. Only the user can decide, in a terminal: `omp \
-					 ext trust {plugin} --show` lists the plugin's current hooks to approve, `omp ext \
-					 trust {plugin} --revoke-command {digest}` stops requiring this one; then \
-					 `/restart`"
+					 ext trust {plugin} --approve-commands` approves the plugin's current commands and \
+					 asks whether its hooks replace this one (`--show` lists them), `omp ext trust \
+					 {plugin} --revoke-command {digest}` stops requiring this one; then `/restart`"
 				)
 			})
 	}
@@ -780,7 +780,7 @@ impl PluginHookHost {
 				return NativeReply::defer();
 			},
 		};
-		let tool = call.target.name.as_str();
+		let tool = tool_family(&call.target.name);
 		if let Some(reason) = self.unguarded(tool) {
 			return deny(reason);
 		}
@@ -1301,6 +1301,15 @@ const fn failure_can_block(event: ClaudeHookEvent) -> bool {
 			| ClaudeHookEvent::PostToolUse
 			| ClaudeHookEvent::PostToolUseFailure
 	)
+}
+
+/// The tool a call target names: `bash@core`, which an extension may select,
+/// is the `bash` owned by `core`.
+fn tool_family(target: &str) -> &str {
+	match target.rsplit_once('@') {
+		Some((name, owner)) if !name.is_empty() && !owner.is_empty() => name,
+		_ => target,
+	}
 }
 
 /// The omp hook event a seam runs on.

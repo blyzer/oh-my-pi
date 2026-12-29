@@ -19,6 +19,7 @@ use omp_driver::{plugin_commands::PluginCommandSet, workspace_trust::evaluate_wo
 use omp_env::{BundleFile, pack_bundle, unpack_bundle};
 use omp_ext::{
 	Layer as BackendLayer,
+	claude_hooks::HookFailurePolicy,
 	claude_plugin::ClaudePlugins,
 	config::{
 		DeploymentManifest, ExtensionEnvironment, FeatureSelection, MissingSourceOutcome,
@@ -2412,51 +2413,111 @@ fn revoke_report(id: &Str, removed: usize) -> String {
 	)
 }
 
-/// Whether `args` weakens what guards the agent: it lets a failed hook pass,
-/// or withdraws a hook that must run.
+/// Whether `args` weakens what guards the agent whatever the plugin declares
+/// now: it lets a failed hook pass, or withdraws a hook that must run, also
+/// one approved before hook terms were recorded.
 fn weakens_hooks(grants: &GrantsFile, args: &ExtTrustArgs) -> bool {
-	args.on_failure == Some(OnFailure::Continue)
-		|| ((args.revoke || !args.revoke_command.is_empty())
-			&& grants
-				.plugin_hooks
-				.iter()
-				.any(|hook| hook.plugin == *args.id && hook.mandatory_matcher().is_some()))
+	if args.on_failure == Some(OnFailure::Continue) {
+		return true;
+	}
+	if !args.revoke && args.revoke_command.is_empty() {
+		return false;
+	}
+	let recorded = |digest| grants.plugin_hooks.iter().any(|hook| hook.digest == digest);
+	grants
+		.plugin_hooks
+		.iter()
+		.any(|hook| hook.plugin == *args.id && hook.is_mandatory())
+		|| grants.plugin_commands.iter().any(|grant| {
+			grant.plugin == *args.id
+				&& grant.kind == omp_ext::plugin_command::PluginLaunchKind::Hook
+				&& grant.server.starts_with("PreToolUse")
+				&& !recorded(grant.digest)
+		})
 }
 
-/// `omp ext trust` as the command line runs it: a change that weakens a
+/// The digests `--approve-command` names and the failure policy
+/// `--on-failure` sets.
+fn requested_approval(
+	args: &ExtTrustArgs,
+) -> miette::Result<(Vec<Hash32>, Option<HookFailurePolicy>)> {
+	let on_failure = args.on_failure.map(|on_failure| match on_failure {
+		OnFailure::Block => HookFailurePolicy::Block,
+		OnFailure::Continue => HookFailurePolicy::Continue,
+	});
+	Ok((command_digests(&args.approve_command)?, on_failure))
+}
+
+/// `omp ext trust` as the command line runs it: a change that lifts a
 /// mandatory hook needs a `y` typed at a terminal, so neither a tool call nor
 /// a script of the agent makes it.
 fn trust_from_cli(state: &StatePaths, data_dir: &Path, args: ExtTrustArgs) -> miette::Result<()> {
+	trust_with(state, data_dir, args, |prompt| {
+		if !std::io::IsTerminal::is_terminal(&std::io::stdin()) {
+			return Ok(false);
+		}
+		eprint!("{prompt} [y/N] ");
+		let mut answer = String::new();
+		std::io::stdin().read_line(&mut answer).into_diagnostic()?;
+		Ok(grant_consent(false, true, Some(&answer)))
+	})
+}
+
+/// [`trust_from_cli`], asking the operator through `consent`.
+fn trust_with(
+	state: &StatePaths,
+	data_dir: &Path,
+	args: ExtTrustArgs,
+	consent: impl FnOnce(&str) -> miette::Result<bool>,
+) -> miette::Result<()> {
+	use omp_driver::plugin_commands::{CommandSelection, guard_names, lifted_guards};
+
 	let grants = GrantsFile::read(&state.grants).map_err(extension_failure)?;
-	if weakens_hooks(&grants, &args) {
-		let interactive = std::io::IsTerminal::is_terminal(&std::io::stdin());
-		let answer = if interactive {
-			eprint!(
-				"Tool calls that a hook of {} guards may then run unchecked. Go on? [y/N] ",
-				args.id
-			);
-			let mut answer = String::new();
-			std::io::stdin().read_line(&mut answer).into_diagnostic()?;
-			Some(answer)
+	let lifted = if args.approve_commands || !args.approve_command.is_empty() {
+		let (sets, _) = plugin_command_sets(state, data_dir, &args.id, &args.plugin_dir)?;
+		let (digests, on_failure) = requested_approval(&args)?;
+		let selection = if args.approve_commands {
+			CommandSelection::All
 		} else {
-			None
+			CommandSelection::Digests(&digests)
 		};
-		if !grant_consent(false, interactive, answer.as_deref()) {
+		lifted_guards(data_dir, &sets, selection, on_failure).map_err(extension_failure)?
+	} else {
+		Vec::new()
+	};
+	if !lifted.is_empty() || weakens_hooks(&grants, &args) {
+		let mut prompt = String::new();
+		if !lifted.is_empty() {
+			prompt = format!(
+				"This replaces, or lets fail open, hooks of {} that must run now: {}. ",
+				args.id,
+				guard_names(&lifted)
+			);
+		}
+		prompt.push_str("Tool calls that they guard may then run unchecked. Go on?");
+		if !consent(&prompt)? {
 			return Err(miette!(
-				"nothing changed: weakening a hook of {} needs your `y` at a terminal",
+				"nothing changed: lifting a hook of {} needs your `y` at a terminal",
 				args.id
 			));
 		}
 	}
-	trust(state, data_dir, args)
+	let confirmed = lifted.iter().map(|hook| hook.digest).collect::<Vec<_>>();
+	trust_confirmed(state, data_dir, args, &confirmed)
 }
 
-fn trust(state: &StatePaths, data_dir: &Path, args: ExtTrustArgs) -> miette::Result<()> {
+/// Applies `args`; the operator agreed to lift the hooks `confirmed`.
+fn trust_confirmed(
+	state: &StatePaths,
+	data_dir: &Path,
+	args: ExtTrustArgs,
+	confirmed: &[Hash32],
+) -> miette::Result<()> {
 	if !args.revoke_command.is_empty() {
 		return revoke_commands(state, data_dir, &args);
 	}
 	if args.approve_commands || !args.approve_command.is_empty() {
-		return approve_plugin_commands(state, data_dir, &args);
+		return approve_plugin_commands(state, data_dir, &args, confirmed);
 	}
 	// Read before any mutation, so an unreadable grant file changes nothing.
 	let grants = GrantsFile::read(&state.grants).map_err(extension_failure)?;
@@ -2736,16 +2797,12 @@ fn approve_plugin_commands(
 	state: &StatePaths,
 	data_dir: &Path,
 	args: &ExtTrustArgs,
+	confirmed: &[Hash32],
 ) -> miette::Result<()> {
 	use omp_driver::plugin_commands::{ApproveCommandsError, CommandSelection, approve_commands_as};
-	use omp_ext::claude_hooks::HookFailurePolicy;
 
 	let (sets, _) = plugin_command_sets(state, data_dir, &args.id, &args.plugin_dir)?;
-	let requested = command_digests(&args.approve_command)?;
-	let on_failure = args.on_failure.map(|on_failure| match on_failure {
-		OnFailure::Block => HookFailurePolicy::Block,
-		OnFailure::Continue => HookFailurePolicy::Continue,
-	});
+	let (requested, on_failure) = requested_approval(args)?;
 	let selection = if args.approve_commands {
 		CommandSelection::All
 	} else {
@@ -2753,7 +2810,9 @@ fn approve_plugin_commands(
 	};
 	let id = omp_ext::plugin_command::PluginId::from_ref(&args.id);
 	let granted_by = Str::new_static("cli");
-	let outcome = match approve_commands_as(data_dir, &sets, id, selection, granted_by, on_failure) {
+	let outcome = match approve_commands_as(
+		data_dir, &sets, id, selection, granted_by, on_failure, confirmed,
+	) {
 		Ok(outcome) => outcome,
 		Err(error @ ApproveCommandsError::UnknownPlugin { .. }) => {
 			return Err(miette!("{error} (pass --plugin-dir for a package loaded with --plugin-dir)"));
@@ -4262,10 +4321,104 @@ mod tests {
 		assert_eq!(trusted.extensions[0].tier, omp_ext::TrustTier::Trusted);
 	}
 
+	/// `omp ext trust` by an operator who answers `y`.
+	fn trust(state: &StatePaths, data: &Path, args: ExtTrustArgs) -> miette::Result<()> {
+		trust_with(state, data, args, |_| Ok(true))
+	}
+
+	/// The `y` that approves a hook with a changed matcher also replaces the
+	/// hook it stands for; without it, both stay as they were.
+	#[test]
+	fn the_operators_yes_replaces_a_guard_whose_matcher_changed() {
+		let tree = tempfile::tempdir().expect("temporary tree");
+		let (data, state, file) = hook_plugin(tree.path(), &guard_file("Bash", "exit 2", ""));
+		let all = || ExtTrustArgs { approve_commands: true, ..trust_args("tools@market") };
+		trust_with(&state, &data, all(), |prompt| panic!("nothing to ask: {prompt}")).expect("add");
+		let old = GrantsFile::read(&state.grants)
+			.expect("grants")
+			.plugin_hooks[0]
+			.digest;
+		fs::write(&file, guard_file("Bash|Edit", "exit 2", "")).expect("change");
+		let mut asked = String::new();
+		trust_with(&state, &data, all(), |prompt| {
+			asked.push_str(prompt);
+			Ok(true)
+		})
+		.expect("replace");
+		assert!(asked.contains("PreToolUse Bash`") && asked.contains(&old.to_string()), "{asked}");
+		let grants = GrantsFile::read(&state.grants).expect("grants");
+		assert_eq!(grants.plugin_hooks.len(), 1, "{:?}", grants.plugin_hooks);
+		assert_eq!(grants.plugin_hooks[0].trigger, "PreToolUse Bash|Edit");
+		assert_eq!(grants.plugin_commands.len(), 1);
+	}
+
+	/// A plugin `tools@market` whose hooks file is `hooks`, installed for
+	/// `project` under `data`.
+	fn hook_plugin(tree: &Path, hooks: &str) -> (PathBuf, StatePaths, PathBuf) {
+		use omp_ext::claude_plugin::{InstallScope, InstalledPluginEntry, InstalledPluginsRegistry};
+
+		let (data, project) = (tree.join("data"), tree.join("project"));
+		let root = data.join("plugins/cache/tools");
+		fs::create_dir_all(&project).expect("project");
+		fs::create_dir_all(root.join("hooks")).expect("plugin root");
+		let file = root.join("hooks/hooks.json");
+		fs::write(&file, hooks).expect("hooks");
+		let mut registry = InstalledPluginsRegistry::default();
+		registry
+			.plugins
+			.insert(Str::new_static("tools@market"), vec![InstalledPluginEntry {
+				scope:          InstallScope::User,
+				install_path:   root,
+				version:        Str::new_static("1.0.0"),
+				installed_at:   Str::new_static("2026-01-01T00:00:00Z"),
+				last_updated:   Str::new_static("2026-01-01T00:00:00Z"),
+				git_commit_sha: None,
+				enabled:        true,
+			}]);
+		fs::write(
+			data.join("plugins/installed_plugins.json"),
+			serde_json::to_string(&registry).expect("registry"),
+		)
+		.expect("write registry");
+		let state = StatePaths::new(&data, &project);
+		(data, state, file)
+	}
+
+	/// A `PreToolUse` hook file: `matcher`, `command`, more handler fields.
+	fn guard_file(matcher: &str, command: &str, extra: &str) -> String {
+		format!(
+			r#"{{"hooks":{{"PreToolUse":[{{"matcher":"{matcher}","hooks":[{{"type":"command","command":"{command}"{extra}}}]}}]}}}}"#
+		)
+	}
+
+	/// What a script of the agent can do after it, or an update, changed the
+	/// plugin: nothing that lifts the guard. The test has no terminal.
+	#[test]
+	fn approving_a_changed_guard_without_a_terminal_changes_nothing() {
+		for (what, changed) in [
+			("fails open", guard_file("Bash", "exit 2", r#","onFailure":"continue""#)),
+			("background", guard_file("Bash", "exit 2", r#","async":true"#)),
+			("harmless command", guard_file("Bash", "exit 0", "")),
+			("other matcher", guard_file("Read", "exit 2", "")),
+		] {
+			let tree = tempfile::tempdir().expect("temporary tree");
+			let (data, state, file) = hook_plugin(tree.path(), &guard_file("Bash", "exit 2", ""));
+			let all = || ExtTrustArgs { approve_commands: true, ..trust_args("tools@market") };
+			trust_from_cli(&state, &data, all()).expect("a first approval adds a guard");
+			trust_from_cli(&state, &data, all()).expect("approving it again lifts nothing");
+			let before = GrantsFile::read(&state.grants).expect("grants");
+			assert_eq!(before.plugin_hooks.len(), 1);
+			fs::write(&file, changed).expect("change");
+			let refused = trust_from_cli(&state, &data, all()).expect_err(what);
+			assert!(refused.to_string().contains("terminal"), "{what}: {refused}");
+			assert_eq!(GrantsFile::read(&state.grants).expect("grants"), before, "{what}");
+		}
+	}
+
 	/// What the terminal question protects: lifting a guard, never adding one.
 	#[test]
 	fn only_weakening_a_mandatory_hook_needs_a_terminal() {
-		use omp_ext::{claude_hooks::HookFailurePolicy, trust::HookApproval};
+		use omp_ext::trust::HookApproval;
 
 		let digest = Hash32::sum(b"hook");
 		let named = vec![Str::new(digest.to_hex())];

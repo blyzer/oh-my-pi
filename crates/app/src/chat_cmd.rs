@@ -731,13 +731,16 @@ impl Launch {
 	/// Binds the approvals [`Self::plugin_warnings`] named to their hooks'
 	/// terms, so that notice is shown once. Call it after the operator saw it.
 	pub(crate) fn hook_migration_shown(&self) {
-		if let Some(migration) = &self.hook_migration
-			&& let Err(error) = migration.record(&self.data_dir)
-		{
-			tracing::warn!(
-				error = &error as &(dyn std::error::Error + 'static),
-				"plugin hook approvals keep their earlier form; the notice is shown again"
-			);
+		if let Some(migration) = &self.hook_migration {
+			migration.record_or_log(&self.data_dir);
+		}
+	}
+
+	/// Names the hooks whose failure now blocks on stderr, once: for a launch
+	/// whose own output is a protocol (RPC, ACP) or nobody watches.
+	pub(crate) fn announce_hook_migration(&self) {
+		if let Some(migration) = &self.hook_migration {
+			migration.announce(&self.data_dir, &mut std::io::stderr().lock());
 		}
 	}
 

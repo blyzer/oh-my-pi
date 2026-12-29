@@ -25,6 +25,7 @@
 
 use std::{
 	fmt::Write as _,
+	io,
 	path::{Path, PathBuf},
 };
 
@@ -43,7 +44,10 @@ use omp_ext::{
 		CommandApprovals, PluginCommandBlocked, PluginId, PluginLaunch, plugin_command_digest,
 		plugin_command_digest_without_terms,
 	},
-	trust::{GrantPersistenceError, GrantsFile, HookApproval, PluginCommandGrant, grants_path},
+	trust::{
+		GrantPersistenceError, GrantsFile, GrantsFileError, HookApproval, PluginCommandGrant,
+		grants_path,
+	},
 	workspace_trust::WorkspaceTrust,
 };
 
@@ -259,6 +263,16 @@ pub enum CommandSelection<'a> {
 	Digests(&'a [Hash32]),
 }
 
+impl CommandSelection<'_> {
+	/// Whether it covers `launch` of `set`.
+	fn covers(self, set: &PluginCommandSet, launch: &PluginLaunch) -> bool {
+		match self {
+			Self::All => true,
+			Self::Digests(digests) => digests.contains(&set.command_digest(launch)),
+		}
+	}
+}
+
 /// What one approval request recorded.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct ApprovedCommands {
@@ -289,6 +303,20 @@ pub enum ApproveCommandsError {
 		/// The digest no command carries.
 		digest: Hash32,
 	},
+	/// The approval would replace or weaken hooks that must run, and the
+	/// operator did not confirm it.
+	#[error(
+		"nothing changed: this approval would replace, or let fail open, approved hooks that must \
+		 run: {}; run `omp ext trust {plugin} --approve-commands` (or `--approve-command <digest>`) \
+		 in a terminal and answer `y`",
+		guard_names(guards)
+	)]
+	LiftsGuards {
+		/// The requested identity.
+		plugin: PluginId,
+		/// The hooks it would lift.
+		guards: Vec<HookApproval>,
+	},
 	/// The grant file could not be updated.
 	#[error("the plugin command approval cannot be recorded")]
 	Persist(#[from] GrantPersistenceError),
@@ -306,8 +334,8 @@ pub enum ApproveCommandsError {
 ///
 /// # Errors
 ///
-/// [`ApproveCommandsError`]: `sets` is empty, a digest names no command, or
-/// the grant file cannot be written.
+/// [`ApproveCommandsError`]: `sets` is empty, a digest names no command, the
+/// approval would lift a mandatory hook, or the grant file cannot be written.
 pub fn approve_commands(
 	data_dir: &Path,
 	sets: &[PluginCommandSet],
@@ -315,12 +343,14 @@ pub fn approve_commands(
 	selection: CommandSelection<'_>,
 	granted_by: Str,
 ) -> Result<ApprovedCommands, ApproveCommandsError> {
-	approve_commands_as(data_dir, sets, plugin, selection, granted_by, None)
+	approve_commands_as(data_dir, sets, plugin, selection, granted_by, None, &[])
 }
 
 /// [`approve_commands`], the failure of every selected hook doing
 /// `on_failure` instead of what the plugin declares. Only an operator channel
-/// may pass [`HookFailurePolicy::Continue`].
+/// may pass [`HookFailurePolicy::Continue`], and `confirmed`: the digests of
+/// the mandatory hooks ([`lifted_guards`]) the operator agreed, at a terminal,
+/// to replace or weaken.
 ///
 /// # Errors
 ///
@@ -332,6 +362,7 @@ pub fn approve_commands_as(
 	selection: CommandSelection<'_>,
 	granted_by: Str,
 	on_failure: Option<HookFailurePolicy>,
+	confirmed: &[Hash32],
 ) -> Result<ApprovedCommands, ApproveCommandsError> {
 	if sets.is_empty() {
 		return Err(ApproveCommandsError::UnknownPlugin { plugin: plugin.to_owned() });
@@ -349,12 +380,18 @@ pub fn approve_commands_as(
 			digest: *digest,
 		});
 	}
+	let mut guards =
+		lifted_guards(data_dir, sets, selection, on_failure).map_err(GrantPersistenceError::Read)?;
+	guards.retain(|guard| !confirmed.contains(&guard.digest));
+	if !guards.is_empty() {
+		return Err(ApproveCommandsError::LiftsGuards { plugin: plugin.to_owned(), guards });
+	}
 	let mut outcome = ApprovedCommands::default();
 	for set in sets {
-		let selected = set.launches.iter().filter(|launch| match selection {
-			CommandSelection::All => true,
-			CommandSelection::Digests(digests) => digests.contains(&set.command_digest(launch)),
-		});
+		let selected = set
+			.launches
+			.iter()
+			.filter(|launch| selection.covers(set, launch));
 		for launch in selected {
 			// A launch naming a plugin file that cannot be read cannot be
 			// approved: its contents are part of the approval.
@@ -373,7 +410,7 @@ pub fn approve_commands_as(
 			.iter()
 			.any(|(_, launch)| launch.hook.is_some())
 		{
-			supersede_hooks(data_dir, set)?;
+			supersede_hooks(data_dir, set, confirmed)?;
 		}
 	}
 	Ok(outcome)
@@ -438,30 +475,131 @@ fn approve_launch_as(
 	.map(drop)
 }
 
-/// Drops the earlier approvals that `set`'s current hooks replace: those of
-/// the same trigger, once every current hook with that trigger is approved.
-/// Until then an update cannot trade one approved guard for an unapproved
-/// one, and a guard with no counterpart stays required until it is withdrawn.
-fn supersede_hooks(data_dir: &Path, set: &PluginCommandSet) -> Result<(), GrantPersistenceError> {
-	GrantsFile::update(&grants_path(data_dir), |grants| {
-		let current = set
+/// `set`'s current hooks that carry terms, as an approval records them.
+fn current_hooks(set: &PluginCommandSet) -> Vec<HookApproval> {
+	set.launches
+		.iter()
+		.filter_map(|launch| HookApproval::of(&set.plugin, &set.version, launch, None))
+		.collect()
+}
+
+/// Whether the approved hook `old`, which the plugin no longer declares, is
+/// replaced by its `current` hooks: those of the same trigger, else (the
+/// matcher changed) every hook that guards tool calls, once each of them is
+/// `approved`. Until then an update cannot trade one approved guard for an
+/// unapproved one, and a guard with no counterpart stays required until it is
+/// withdrawn.
+fn is_replaced(
+	old: &HookApproval,
+	current: &[HookApproval],
+	approved: impl Fn(&Hash32) -> bool,
+) -> bool {
+	if current.iter().any(|hook| hook.digest == old.digest) {
+		return false;
+	}
+	let peers = || current.iter().filter(|hook| hook.project == old.project);
+	let same_trigger = peers().any(|hook| hook.trigger == old.trigger);
+	let mut heirs = peers()
+		.filter(|hook| {
+			if same_trigger {
+				hook.trigger == old.trigger
+			} else {
+				old.guards_tool_calls() && hook.guards_tool_calls()
+			}
+		})
+		.peekable();
+	heirs.peek().is_some() && heirs.all(|hook| approved(&hook.digest))
+}
+
+/// The mandatory hooks that approving `selection` among `sets` would replace
+/// or let fail open. [`approve_commands_as`] refuses unless the operator
+/// confirmed each of them.
+///
+/// # Errors
+///
+/// The grant file cannot be read.
+pub fn lifted_guards(
+	data_dir: &Path,
+	sets: &[PluginCommandSet],
+	selection: CommandSelection<'_>,
+	on_failure: Option<HookFailurePolicy>,
+) -> Result<Vec<HookApproval>, GrantsFileError> {
+	let grants = GrantsFile::read(&grants_path(data_dir))?;
+	let approvals = grants.command_approvals();
+	let mut lifted = Vec::new();
+	for set in sets {
+		let selected = set
 			.launches
 			.iter()
-			.filter_map(|launch| HookApproval::of(&set.plugin, &set.version, launch, None))
+			.filter(|launch| launch.files.unreadable().is_none() && selection.covers(set, launch))
+			.filter_map(|launch| {
+				let hook = HookApproval::of(&set.plugin, &set.version, launch, on_failure)?;
+				Some((launch, hook))
+			})
 			.collect::<Vec<_>>();
+		if selected.is_empty() {
+			continue;
+		}
+		let current = current_hooks(set);
+		let approved = |digest: &Hash32| {
+			selected.iter().any(|(_, hook)| hook.digest == *digest)
+				|| approvals.approves(&set.plugin, digest)
+		};
+		lifted.extend(
+			grants
+				.plugin_hooks
+				.iter()
+				.filter(|old| old.plugin == set.plugin && old.is_mandatory())
+				.filter(|old| {
+					selected
+						.iter()
+						.any(|(_, hook)| hook.digest == old.digest && !hook.is_mandatory())
+						|| is_replaced(old, &current, approved)
+				})
+				.cloned(),
+		);
+		// An approval from before hook terms has no row yet, but its hook
+		// blocks all the same.
+		lifted.extend(selected.iter().filter_map(|(launch, hook)| {
+			let unbound = !approvals.approves(&set.plugin, &hook.digest)
+				&& approvals.approves_launch(&set.plugin, &set.version, launch);
+			let block = Some(HookFailurePolicy::Block);
+			HookApproval::of(&set.plugin, &set.version, launch, block)
+				.filter(|earlier| unbound && earlier.is_mandatory() && !hook.is_mandatory())
+		}));
+	}
+	Ok(lifted)
+}
+
+/// `guards` for a sentence: each trigger with its digest.
+#[must_use]
+pub fn guard_names(guards: &[HookApproval]) -> String {
+	let mut names = String::new();
+	for HookApproval { trigger, digest, .. } in guards {
+		if !names.is_empty() {
+			names.push_str(", ");
+		}
+		let _ = write!(names, "`{trigger}` (digest {digest})");
+	}
+	names
+}
+
+/// Drops the earlier approvals that `set`'s current hooks replace
+/// ([`is_replaced`]); a mandatory one only when it is among `confirmed`.
+fn supersede_hooks(
+	data_dir: &Path,
+	set: &PluginCommandSet,
+	confirmed: &[Hash32],
+) -> Result<(), GrantPersistenceError> {
+	let current = current_hooks(set);
+	GrantsFile::update(&grants_path(data_dir), |grants| {
 		let approvals = grants.command_approvals();
 		let replaced = grants
 			.plugin_hooks
 			.iter()
 			.filter(|old| old.plugin == set.plugin)
-			.filter(|old| current.iter().all(|hook| hook.digest != old.digest))
-			.filter(|old| {
-				let mut same = current
-					.iter()
-					.filter(|hook| hook.trigger == old.trigger && hook.project == old.project)
-					.peekable();
-				same.peek().is_some() && same.all(|hook| approvals.approves(&set.plugin, &hook.digest))
-			})
+			.filter(|old| !old.is_mandatory() || confirmed.contains(&old.digest))
+			.filter(|old| is_replaced(old, &current, |digest| approvals.approves(&set.plugin, digest)))
 			.map(|old| old.digest)
 			.collect::<Vec<_>>();
 		for digest in replaced {
@@ -509,8 +647,10 @@ pub fn withdraw_command(
 #[derive(Debug, thiserror::Error)]
 #[error(
 	"plugin hooks that fail now block: when an approved PreToolUse hook cannot start, crashes, times \
-	 out or prints invalid output, the tool call is refused (before, it ran). This changes {}. \
-	 Approvals stay valid and now also cover the timeout shown. If a hook is only advisory, let calls \
+	 out, prints invalid output or exits with a code other than 0 or 2, the tool call is refused \
+	 (before, it ran). The usual causes are exit 1 from an error in the script and exit 127 from a \
+	 program that is not installed, such as `jq`: install it, or correct the script so that it exits \
+	 0 to allow a call and 2 to refuse it. This changes {}. Approvals stay valid and now also cover the timeout shown. If a hook is only advisory, let calls \
 	 go ahead with `omp ext trust <plugin> --approve-command <digest> --on-failure continue`; to turn \
 	 it off, use `omp ext trust <plugin> --revoke-command <digest>`; then `/restart`",
 	self.names()
@@ -562,6 +702,30 @@ impl HookMigration {
 		Ok(())
 	}
 
+	/// Writes the message to `out` as a `warning:` line, then records it: how a
+	/// launch without a chat tells the operator. When either fails, the
+	/// message is shown again by the next launch; the hooks block regardless.
+	pub fn announce(&self, data_dir: &Path, out: &mut impl io::Write) {
+		if let Err(error) = writeln!(out, "warning: {self}").and_then(|()| out.flush()) {
+			tracing::warn!(
+				error = &error as &(dyn std::error::Error + 'static),
+				"the notice about blocking plugin hooks could not be written"
+			);
+			return;
+		}
+		self.record_or_log(data_dir);
+	}
+
+	/// [`Self::record`], a failure only logged.
+	pub fn record_or_log(&self, data_dir: &Path) {
+		if let Err(error) = self.record(data_dir) {
+			tracing::warn!(
+				error = &error as &(dyn std::error::Error + 'static),
+				"plugin hook approvals keep their earlier form; the notice is shown again"
+			);
+		}
+	}
+
 	fn names(&self) -> String {
 		let mut names = String::new();
 		for (plugin, _, launch, digest) in &self.hooks {
@@ -570,11 +734,7 @@ impl HookMigration {
 			}
 			let _ = write!(names, "plugin `{plugin}` hook `{}` (", launch.server);
 			if let Some(terms) = &launch.hook {
-				let _ = if terms.detached {
-					write!(names, "runs in the background, never blocks, ")
-				} else {
-					write!(names, "timeout {:?}, ", terms.timeout)
-				};
+				let _ = write!(names, "timeout {:?}, ", terms.timeout);
 			}
 			let _ = write!(names, "digest {digest})");
 		}

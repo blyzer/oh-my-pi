@@ -213,6 +213,18 @@ impl HookApproval {
 		})
 	}
 
+	/// Whether the hook runs before tool calls.
+	#[must_use]
+	pub fn guards_tool_calls(&self) -> bool {
+		self.trigger.starts_with("PreToolUse")
+	}
+
+	/// Whether the hook must run and succeed ([`Self::mandatory_matcher`]).
+	#[must_use]
+	pub fn is_mandatory(&self) -> bool {
+		self.mandatory_matcher().is_some()
+	}
+
 	/// The tool matcher of a mandatory hook: one that guards tool calls and
 	/// fails closed. A matcher that does not parse guards every tool.
 	#[must_use]

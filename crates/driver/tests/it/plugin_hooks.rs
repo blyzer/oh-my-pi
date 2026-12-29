@@ -23,7 +23,7 @@ use omp_ai::{
 	Usage,
 };
 use omp_catalog::{ProviderId, RouteId};
-use omp_core::Str;
+use omp_core::{Hash32, Str};
 use omp_driver::{
 	plugin_commands::{
 		CommandSelection, HookMigration, approve_commands_as, approve_launch, blocked_launches,
@@ -735,6 +735,35 @@ fn approve_without_terms(fixture: &Fixture) {
 	}
 }
 
+/// An extension may retarget a call to `bash@<owner>`, which runs `bash`.
+#[tokio::test]
+async fn a_guard_judges_a_call_retargeted_to_a_named_owner_of_its_tool() {
+	let fixture = Fixture::new(&guard("echo guarded >&2; exit 2", ""), true).approved();
+	let harness = fixture.harness(BASH, Kind::default()).await;
+	for (name, refused) in [("bash", true), ("bash@core", true), ("read@core", false)] {
+		let payload = serde_json::json!({
+			"call_id": "c1", "target": {"name": name, "args": {}}, "args": {"command": "ls"},
+		});
+		let outcome = harness
+			.lifecycle()
+			.evaluate(HookEventId::HookEventToolCall, payload)
+			.await;
+		assert_eq!(outcome.is_err(), refused, "{name}: {outcome:?}");
+	}
+}
+
+/// An approval from before hook terms never said that the hook may run in the
+/// background, where it cannot refuse anything.
+#[tokio::test]
+async fn an_earlier_approval_does_not_cover_a_background_hook() {
+	let fixture = Fixture::new(&guard("exit 2", r#","async":true"#), true);
+	approve_without_terms(&fixture);
+	assert_eq!(fixture.blocked().len(), 1, "asks again");
+	let plugins =
+		ClaudePlugins::resolve(&fixture.data, &fixture.root, None, WorkspaceTrust::Untrusted);
+	assert!(HookMigration::pending(&plugins).is_none(), "nothing to carry over");
+}
+
 #[tokio::test]
 async fn a_hook_approved_before_policies_blocks_and_is_named_once() {
 	let resolve = |fixture: &Fixture| {
@@ -748,13 +777,22 @@ async fn a_hook_approved_before_policies_blocks_and_is_named_once() {
 
 	let migration = HookMigration::pending(&resolve(&fixture)).expect("named");
 	let text = migration.to_string();
-	for part in
-		["hooky@m", "PreToolUse Bash", "timeout 60s", "--on-failure continue", "--revoke-command"]
-	{
+	for part in [
+		"hooky@m",
+		"PreToolUse Bash",
+		"timeout 60s",
+		"--on-failure continue",
+		"exit 127",
+		"`jq`",
+		"--revoke-command",
+	] {
 		assert!(text.contains(part), "names {part}: {text}");
 	}
 	assert!(HookMigration::pending(&resolve(&fixture)).is_some(), "looking changes nothing");
-	migration.record(&fixture.data).expect("record");
+	let mut stderr = Vec::new();
+	migration.announce(&fixture.data, &mut stderr);
+	let line = String::from_utf8(stderr).expect("utf-8");
+	assert_eq!(line, format!("warning: {text}\n"));
 	assert!(HookMigration::pending(&resolve(&fixture)).is_none(), "shown once");
 	assert!(fixture.blocked().is_empty(), "still approved");
 
@@ -790,6 +828,7 @@ async fn the_operator_can_mark_a_broken_hook_advisory_or_turn_it_off() {
 		CommandSelection::Digests(&[digest]),
 		Str::new_static("cli"),
 		Some(HookFailurePolicy::Continue),
+		&[digest],
 	)
 	.expect("mark advisory");
 	let outcome = advisory.rerun(BASH).await;
@@ -807,15 +846,20 @@ async fn the_operator_can_mark_a_broken_hook_advisory_or_turn_it_off() {
 	let updated = broken();
 	let changed = guard("exit 0", "");
 	std::fs::write(updated.plugin.join("hooks/hooks.json"), changed).expect("change");
-	approve_commands_as(
-		&updated.data,
-		&sets(&updated),
-		plugin,
-		CommandSelection::All,
-		Str::new_static("cli"),
-		None,
-	)
-	.expect("approve the change");
+	let approve = |confirmed: &[Hash32]| {
+		approve_commands_as(
+			&updated.data,
+			&sets(&updated),
+			plugin,
+			CommandSelection::All,
+			Str::new_static("cli"),
+			None,
+			confirmed,
+		)
+	};
+	let refused = approve(&[]).expect_err("nobody confirmed that the old guard goes");
+	assert!(refused.to_string().contains(&digest.to_string()), "{refused}");
+	approve(&[digest]).expect("approve the change");
 	updated.run(BASH).await;
 	assert!(updated.root.join("marker.txt").exists(), "the new guard decides");
 }

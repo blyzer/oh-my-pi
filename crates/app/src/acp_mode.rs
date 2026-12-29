@@ -57,6 +57,7 @@ async fn run_inner(args: ChatArgs) -> miette::Result<()> {
 	let connection = AcpConnection::new(AcpSettings::from_con(&ctx));
 	let env = LaunchEnv::production(&project, args.gateway.is_some())?;
 	let mut launch = Launch::prepare(args, ctx, env).await?;
+	launch.announce_hook_migration();
 	let mut input = FrameReader::new(BufReader::new(stdin()), MAX_FRAME_BYTES);
 	let mut output = stdout();
 	let Some(capabilities) = initialize_transport(&mut input, &mut output).await? else {
