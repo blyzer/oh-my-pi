@@ -17,7 +17,10 @@ use omp_tool::{
 };
 use omp_tools::{
 	device::{DeviceCatalog, DeviceInvokeRequest, ErasedDeviceInvoker},
-	staging::{ProposalDecision, ProposalRejection, StagedProposalRegistry},
+	staging::{
+		ProposalActionError, ProposalDecision, ProposalError, ProposalRejection,
+		StagedProposalRegistry,
+	},
 };
 use parking_lot::Mutex;
 use serde_json::{Map, Value, json};
@@ -352,7 +355,13 @@ impl DynHost {
 		let outcome = self
 			.proposals
 			.finalize(id, decision)
-			.map_err(|error| DynFault::new(fault(error)))?;
+			.map_err(|error| match error {
+				// The model can act on this one: it names the file it may not change.
+				ProposalError::Action(ProposalActionError::Denied(denied)) => {
+					DynFault::new(fault(denied))
+				},
+				error => DynFault::new(fault(error)),
+			})?;
 		let diags = recovery_snapshot_diag(&outcome.payload)
 			.into_iter()
 			.collect();

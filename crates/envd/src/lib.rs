@@ -142,12 +142,16 @@ pub mod worker_child;
 pub mod worker_pool;
 pub mod worker_process;
 
+#[cfg(all(test, unix))]
+mod confined_writes_tests;
 pub mod workspace;
 pub mod workspace_roots;
 mod write_boundary;
 #[cfg(all(test, unix))]
 mod write_boundary_tests;
 pub mod write_scope;
+#[cfg(test)]
+mod write_sites_tests;
 use std::{
 	env,
 	fs::{self, OpenOptions},

@@ -8,7 +8,7 @@ use std::{
 	path::{Path, PathBuf},
 	pin::Pin,
 	sync::{
-		Arc, OnceLock, Weak,
+		Arc, Weak,
 		atomic::{AtomicU64, Ordering},
 	},
 	time::Duration,
@@ -46,7 +46,7 @@ use crate::{
 		diagnostics::parse_push,
 		wire::{self, FrameConfig},
 	},
-	write_boundary::WriteBoundary,
+	write_boundary::{SharedBoundary, WriteBoundary},
 	write_scope::{self, WriteScope, WriteScopeDenied},
 };
 /// The ACP editor on the other end of a session, as the environment reaches
@@ -636,7 +636,7 @@ struct Inner {
 	/// See [`DocumentHost::unchecked_moves`].
 	unchecked_moves:    RwLock<Option<Str>>,
 	/// See [`DocumentHost::set_write_boundary`].
-	write_boundary:     OnceLock<WriteBoundary>,
+	write_boundary:     SharedBoundary,
 	/// The URI behind each open lease, kept only for the boundary: a change can
 	/// name its document by the lease alone.
 	leased:             Mutex<FastHashMap<Bytes, Str>>,
@@ -855,7 +855,19 @@ impl DocumentHost {
 	where
 		S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 	{
-		Self::connect_stream(stream, None).await
+		Self::connect_stream(stream, None, SharedBoundary::default()).await
+	}
+
+	/// As [`Self::connect`], for a server in this process that judges what it
+	/// opens by the same `boundary` ([`Self::set_write_boundary`]).
+	pub(crate) async fn connect_bounded<S>(
+		stream: S,
+		boundary: SharedBoundary,
+	) -> Result<Self, DocumentError>
+	where
+		S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+	{
+		Self::connect_stream(stream, None, boundary).await
 	}
 
 	/// Connects to an already-running document server over a Unix-domain socket.
@@ -873,7 +885,12 @@ impl DocumentHost {
 		path: impl AsRef<Path>,
 		stream: UnixStream,
 	) -> Result<Self, DocumentError> {
-		Self::connect_stream(stream, Some(DocumentEndpoint::Unix(path.as_ref().to_path_buf()))).await
+		Self::connect_stream(
+			stream,
+			Some(DocumentEndpoint::Unix(path.as_ref().to_path_buf())),
+			SharedBoundary::default(),
+		)
+		.await
 	}
 
 	/// Connects to an already-running document server over an owner named pipe.
@@ -890,13 +907,18 @@ impl DocumentHost {
 		path: impl AsRef<Path>,
 		stream: tokio::net::windows::named_pipe::NamedPipeClient,
 	) -> Result<Self, DocumentError> {
-		Self::connect_stream(stream, Some(DocumentEndpoint::WindowsPipe(path.as_ref().to_path_buf())))
-			.await
+		Self::connect_stream(
+			stream,
+			Some(DocumentEndpoint::WindowsPipe(path.as_ref().to_path_buf())),
+			SharedBoundary::default(),
+		)
+		.await
 	}
 
 	async fn connect_stream<S>(
 		stream: S,
 		endpoint: Option<DocumentEndpoint>,
+		write_boundary: SharedBoundary,
 	) -> Result<Self, DocumentError>
 	where
 		S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -925,7 +947,7 @@ impl DocumentHost {
 			protected_writes: RwLock::new(crate::exec_settings::host_protected_write_paths().into()),
 			named_locations: RwLock::default(),
 			unchecked_moves: RwLock::default(),
-			write_boundary: OnceLock::new(),
+			write_boundary,
 			leased: Mutex::default(),
 		});
 		install_connection(&inner, negotiated.1, negotiated.2, negotiated.3, negotiated.4, None);

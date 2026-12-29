@@ -819,6 +819,10 @@ async fn open_filesystem_lease(io_path: Str, source_path: Str) -> Result<ReadDoc
 impl ReadSources for ReadSourceAdapter {
 	type Lease = ReadDocumentLease;
 
+	fn leaves_files_untouched(&self) -> bool {
+		self.documents.write_boundary().is_some()
+	}
+
 	async fn stat(&self, path: Str) -> Result<SourceStat, Fault> {
 		self.stat_path(&path).await
 	}

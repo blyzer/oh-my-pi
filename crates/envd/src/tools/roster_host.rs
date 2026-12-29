@@ -888,7 +888,8 @@ impl EnvironmentInstall for EnvironmentHost<'_> {
 				..omp_tools::edit::observer::EditBlackboxConfig::default()
 			},
 			edit_repair,
-		);
+		)
+		.within(Arc::new(self.documents.clone()));
 		let mut hashline_edit = Some(omp_tools::edit::tool_with_observer(
 			self.documents.clone(),
 			self.blobs.clone(),
@@ -1074,7 +1075,11 @@ impl EnvironmentInstall for EnvironmentHost<'_> {
 
 	fn install_ast_edit(&mut self, row: &BuiltinRosterEntry) -> Result<(), Self::Error> {
 		self.register(
-			omp_tools::ast_edit::tool(self.workspace.root().to_path_buf(), self.previews.clone()),
+			omp_tools::ast_edit::tool(
+				self.workspace.root().to_path_buf(),
+				self.previews.clone(),
+				Arc::new(self.documents.clone()),
+			),
 			row,
 		)
 	}

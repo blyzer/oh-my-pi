@@ -54,6 +54,8 @@ pub mod debug_render;
 pub mod device;
 /// Schema-derived command-line mappings for dynamic devices.
 pub mod device_ctl;
+/// Limits on files that a tool changes itself.
+pub mod direct_writes;
 /// Hashline document transactions with speculative previews.
 pub mod edit;
 /// Editor write-backs that follow a durable commit (ADR 0037).

@@ -29,8 +29,11 @@ use parking_lot::Mutex;
 use rustix::fs::RenameFlags;
 use xutf::IntoAnsiStripped as _;
 
-use crate::docserver::{
-	Error, FileFingerprint, FileMetadata, Result, ServerConfig, error::InvalidContentReason,
+use crate::{
+	docserver::{
+		Error, FileFingerprint, FileMetadata, Result, ServerConfig, error::InvalidContentReason,
+	},
+	write_boundary::{SharedBoundary, WriteBoundary},
 };
 
 const STABLE_READ_ATTEMPTS: usize = 4;
@@ -338,6 +341,7 @@ struct LocalFsInner {
 	max_document_bytes: u64,
 	protected_writes:   Arc<[PathBuf]>,
 	named_reads:        Arc<[PathBuf]>,
+	write_boundary:     SharedBoundary,
 	temp_sequence:      AtomicU64,
 	#[cfg(test)]
 	mutation_hook:      Mutex<Option<MutationHook>>,
@@ -511,6 +515,7 @@ impl LocalFs {
 				max_document_bytes: config.max_document_bytes().get(),
 				protected_writes: config.protected_writes(),
 				named_reads: config.named_reads(),
+				write_boundary: config.write_boundary(),
 				temp_sequence: AtomicU64::new(0),
 				#[cfg(test)]
 				mutation_hook: Mutex::new(None),
@@ -584,7 +589,7 @@ impl LocalFs {
 		self.refuse_protected_entry(&resolved.absolute)?;
 		let (parent_relative, _) = Self::split_relative(&resolved.relative)
 			.ok_or_else(|| Self::invalid_argument(&resolved.absolute, "path has no parent entry"))?;
-		let (parent, destination_name) = self.open_parent(&resolved)?;
+		let (parent, destination_name) = self.open_write_parent(&resolved)?;
 		let parent_identity = Self::directory_identity(&parent).map_err(|source| {
 			Self::io_error("identify prepared-write parent", &resolved.absolute, source)
 		})?;
@@ -660,9 +665,8 @@ impl LocalFs {
 		{
 			use cap_std::fs::PermissionsExt;
 
-			let file = prepared
-				.parent
-				.open(&prepared.temporary_name)
+			let file = self
+				.open_for_permissions(&prepared.parent, &prepared.temporary_name)
 				.map_err(|source| Self::persistence_error(&prepared.destination_path, source))?;
 			let mut permissions = file
 				.metadata()
@@ -1171,7 +1175,16 @@ impl LocalFs {
 			Err(source) if source.kind() == io::ErrorKind::NotFound => {},
 			Err(source) => return Err(Self::io_error("inspect directory destination", path, source)),
 		}
-		let result = if recursive {
+		let result = if let Some(boundary) = self.write_boundary() {
+			if recursive {
+				boundary
+					.create_parents(&absolute)
+					.map_err(|source| Self::io_error("create directory", &absolute, source))?;
+			}
+			let (parent, name) =
+				self.open_write_parent(&ResolvedPath { absolute: absolute.clone(), relative })?;
+			parent.create_dir(name)
+		} else if recursive {
 			self.inner.root.create_dir_all(&relative)
 		} else {
 			self.inner.root.create_dir(&relative)
@@ -1198,7 +1211,7 @@ impl LocalFs {
 		Self::reject_root_entry(&resolved, "remove")?;
 		let (parent_relative, _) = Self::split_relative(&resolved.relative)
 			.ok_or_else(|| Self::invalid_argument(&resolved.absolute, "path has no parent entry"))?;
-		let (parent, name) = self.open_parent(&resolved)?;
+		let (parent, name) = self.open_write_parent(&resolved)?;
 		let parent_identity = Self::directory_identity(&parent)
 			.map_err(|source| Self::io_error("identify removal parent", &resolved.absolute, source))?;
 		let metadata = match parent.symlink_metadata(&name) {
@@ -1299,19 +1312,18 @@ impl LocalFs {
 		self.refuse_above_protected(&resolved.absolute)?;
 		self.refuse_protected_entry(&resolved.absolute)?;
 		Self::reject_root_entry(&resolved, "remove")?;
-		let metadata = self
-			.inner
-			.root
-			.symlink_metadata(&resolved.relative)
+		let (parent, name) = self.open_write_parent(&resolved)?;
+		let metadata = parent
+			.symlink_metadata(&name)
 			.map_err(|source| Self::io_error("inspect removal target", &resolved.absolute, source))?;
 		let result = if metadata.is_dir() {
 			if recursive {
-				self.inner.root.remove_dir_all(&resolved.relative)
+				parent.remove_dir_all(&name)
 			} else {
-				self.inner.root.remove_dir(&resolved.relative)
+				parent.remove_dir(&name)
 			}
 		} else {
-			self.inner.root.remove_file(&resolved.relative)
+			parent.remove_file(&name)
 		};
 		result.map_err(|source| Self::io_error("remove path", &resolved.absolute, source))
 	}
@@ -1337,8 +1349,8 @@ impl LocalFs {
 			.symlink_metadata(&source.relative)
 			.map_err(|error| Self::io_error("inspect rename source", &source.absolute, error))?;
 		self.check_rename_destination(&destination, overwrite, source_metadata.is_dir())?;
-		let (source_parent, source_name) = self.open_parent(&source)?;
-		let (destination_parent, destination_name) = self.open_parent(&destination)?;
+		let (source_parent, source_name) = self.open_write_parent(&source)?;
+		let (destination_parent, destination_name) = self.open_write_parent(&destination)?;
 		source_parent
 			.rename(source_name, &destination_parent, destination_name)
 			.map_err(|error| Self::io_error("rename path", &source.absolute, error))?;
@@ -1389,7 +1401,7 @@ impl LocalFs {
 				"copy source is not a regular file or symbolic link",
 			));
 		}
-		let (destination_parent, destination_name) = self.open_parent(&destination)?;
+		let (destination_parent, destination_name) = self.open_write_parent(&destination)?;
 		self.check_non_directory_destination(&destination, overwrite)?;
 		let (temporary_name, bytes_copied) = if source_metadata.is_symlink() {
 			let target = self
@@ -1417,13 +1429,27 @@ impl LocalFs {
 			)?;
 			(temporary_name, 0)
 		} else {
-			let (temporary_name, reservation) =
+			let (temporary_name, mut reservation) =
 				self.create_temporary(&destination_parent, &destination_name)?;
-			drop(reservation);
-			let copied = self
-				.inner
-				.root
-				.copy(&source.relative, &destination_parent, &temporary_name);
+			let copied = if self.write_boundary().is_some() {
+				// Into the file that was just created: by its name a command could
+				// have put a link there.
+				self
+					.inner
+					.root
+					.open(&source.relative)
+					.and_then(|mut original| {
+						let copied = io::copy(&mut original, &mut reservation)?;
+						reservation.set_permissions(original.metadata()?.permissions())?;
+						Ok(copied)
+					})
+			} else {
+				drop(reservation);
+				self
+					.inner
+					.root
+					.copy(&source.relative, &destination_parent, &temporary_name)
+			};
 			let bytes_copied = match copied {
 				Ok(bytes_copied) => bytes_copied,
 				Err(copy_error) => {
@@ -1506,7 +1532,7 @@ impl LocalFs {
 				Self::relative_path_between(&link_parent_relative, &target_relative)
 			},
 		};
-		let (parent, link_name) = self.open_parent(&link)?;
+		let (parent, link_name) = self.open_write_parent(&link)?;
 		self.check_non_directory_destination(&link, overwrite)?;
 		let temporary_name =
 			self.create_temporary_symlink(&parent, &link_name, &raw_target, target_kind)?;
@@ -1554,10 +1580,11 @@ impl LocalFs {
 		}
 		let link = self.resolve_entry(link.as_ref())?;
 		Self::reject_root_entry(&link, "create hard link")?;
-		let (parent, link_name) = self.open_parent(&link)?;
+		let (source_parent, source_name) = self.open_write_parent(&source)?;
+		let (parent, link_name) = self.open_write_parent(&link)?;
 		self.check_non_directory_destination(&link, overwrite)?;
 		let temporary_name = self.unique_temporary_name(&parent, &link_name, |name| {
-			self.inner.root.hard_link(&source.relative, &parent, name)
+			source_parent.hard_link(&source_name, &parent, name)
 		})?;
 		match self.finish_temporary_entry(&parent, &temporary_name, &link_name, &link, overwrite) {
 			Ok(metadata) => Ok(metadata),
@@ -1590,7 +1617,7 @@ impl LocalFs {
 			FollowSymlinks::No => self.resolve_entry(path)?,
 			FollowSymlinks::Yes => self.resolve_target(path)?,
 		};
-		let (parent, name) = self.open_parent(&resolved)?;
+		let (parent, name) = self.open_write_parent(&resolved)?;
 		if follow == FollowSymlinks::No {
 			let metadata = parent.symlink_metadata(&name).map_err(|source| {
 				Self::io_error("inspect conditional permissions", &resolved.absolute, source)
@@ -1606,13 +1633,15 @@ impl LocalFs {
 				));
 			}
 		}
-		let file = parent.open(&name).map_err(|source| {
-			if source.kind() == io::ErrorKind::NotFound {
-				Error::StaleDiskState { path: resolved.absolute.clone() }
-			} else {
-				Self::io_error("open conditional permission target", &resolved.absolute, source)
-			}
-		})?;
+		let file = self
+			.open_for_permissions(&parent, &name)
+			.map_err(|source| {
+				if source.kind() == io::ErrorKind::NotFound {
+					Error::StaleDiskState { path: resolved.absolute.clone() }
+				} else {
+					Self::io_error("open conditional permission target", &resolved.absolute, source)
+				}
+			})?;
 		let observed = self.stable_read_open_file(&file, &resolved.absolute)?;
 		if !Self::expectation_matches(&expected, &observed)
 			|| !Self::entry_matches_open_file(&parent, &name, &file, &resolved.absolute)?
@@ -1688,11 +1717,18 @@ impl LocalFs {
 		Self::set_executable(&mut permissions, changes.executable).map_err(|source| {
 			Self::io_error("set owner-executable permission", &resolved.absolute, source)
 		})?;
-		self
-			.inner
-			.root
-			.set_permissions(&resolved.relative, permissions)
-			.map_err(|error| Self::io_error("set path permissions", &resolved.absolute, error))?;
+		let changed = if self.write_boundary().is_some() {
+			let (parent, name) = self.open_write_parent(&resolved)?;
+			self
+				.open_for_permissions(&parent, &name)
+				.and_then(|file| file.set_permissions(permissions))
+		} else {
+			self
+				.inner
+				.root
+				.set_permissions(&resolved.relative, permissions)
+		};
+		changed.map_err(|error| Self::io_error("set path permissions", &resolved.absolute, error))?;
 		self.stat(resolved.absolute, follow)
 	}
 
@@ -2277,6 +2313,44 @@ impl LocalFs {
 		Ok((directory, name))
 	}
 
+	/// The boundary of a confined session; `None` for every other one.
+	fn write_boundary(&self) -> Option<&WriteBoundary> {
+		self.inner.write_boundary.get()
+	}
+
+	/// Opens the directory that holds `resolved`, an entry to change. Every
+	/// change goes through a directory opened here and names one entry of it, so
+	/// the boundary judges what is changed and not a path that a command can
+	/// lead elsewhere meanwhile.
+	fn open_write_parent(&self, resolved: &ResolvedPath) -> Result<(Dir, OsString)> {
+		let (directory, name) = self.open_parent(resolved)?;
+		if let Some(boundary) = self.write_boundary() {
+			boundary
+				.admit_entry(&directory, &name)
+				.map_err(|source| Self::io_error("change an entry", &resolved.absolute, source))?;
+		}
+		Ok((directory, name))
+	}
+
+	/// Opens an entry whose mode will change. The open follows a link, so the
+	/// boundary judges the file it led to.
+	fn open_for_permissions(&self, parent: &Dir, name: &OsStr) -> io::Result<fs::File> {
+		let Some(boundary) = self.write_boundary() else {
+			return parent.open(name);
+		};
+		let mut options = OpenOptions::new();
+		options.read(true);
+		#[cfg(unix)]
+		{
+			use cap_std::fs::OpenOptionsExt as _;
+
+			options.custom_flags(rustix::fs::OFlags::NONBLOCK.bits().cast_signed());
+		}
+		let file = parent.open_with(name, &options)?;
+		boundary.admit_file(&file)?;
+		Ok(file)
+	}
+
 	fn is_disk_state_mismatch(error: &Error) -> bool {
 		match error {
 			Error::InvalidTarget { .. } => true,
@@ -2298,7 +2372,7 @@ impl LocalFs {
 		Self::reject_root_entry(&resolved, operation)?;
 		let (parent_relative, _) = Self::split_relative(&resolved.relative)
 			.ok_or_else(|| Self::invalid_argument(&resolved.absolute, "path has no parent entry"))?;
-		let (parent, name) = self.open_parent(&resolved)?;
+		let (parent, name) = self.open_write_parent(&resolved)?;
 		let parent_identity = Self::directory_identity(&parent).map_err(|source| {
 			Self::io_error("identify prepared-operation parent", &resolved.absolute, source)
 		})?;

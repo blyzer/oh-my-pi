@@ -1489,6 +1489,7 @@ MARKDOWN_READERS = {
     "crates/envd/src/server/tests/probes.rs": "includes a fixture of omp-tools; the paths are tool arguments",
     "crates/envd/src/vault.rs": "makes a configured path absolute; the tests use temporary projects",
     "crates/envd/src/workspace/operations/view.rs": "symlink targets of an in-memory tree",
+    "crates/envd/src/write_sites_tests.rs": "reads .rs files in src/ of omp-envd and omp-tools",
     "crates/ext/src/workspace_trust/inventory.rs": "compares path text; the inventory takes a project",
     "crates/ext/tests/workspace_trust_inventory.rs": "symlink targets inside a temporary repository",
     "crates/py-link/src/lib.rs": "finds the vendored python for build scripts",

@@ -307,6 +307,7 @@ impl EnvServer {
 			.with_server_build(omp_env::build_id::current())
 			.with_project_binaries(lsp_settings.project_binaries)
 			.with_workspace_trust(workspace_trust);
+		let write_boundary = doc_config.write_boundary();
 		let environment =
 			crate::docserver::Environment::new(doc_config).map_err(EnvdError::document)?;
 		let (document_client, document_server) = duplex(64 * 1024);
@@ -318,7 +319,7 @@ impl EnvServer {
 			)
 			.await;
 		});
-		let documents = DocumentHost::connect(document_client).await?;
+		let documents = DocumentHost::connect_bounded(document_client, write_boundary).await?;
 		let hello = documents.hello().clone();
 		let interrupt_grace = ext_host_config.interrupt_grace;
 		let py_eval = ext_host_config.py_eval;

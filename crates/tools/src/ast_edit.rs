@@ -21,9 +21,12 @@ use omp_tool::{
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use crate::staging::{
-	ProposalActionError, ProposalDecision, ProposalError, ProposalRejection, StagedProposalAction,
-	StagedProposalRegistry, proposal_pending_notice,
+use crate::{
+	direct_writes::{DirectWrites, LimitedWrites},
+	staging::{
+		ProposalActionError, ProposalDecision, ProposalError, ProposalRejection,
+		StagedProposalAction, StagedProposalRegistry, proposal_pending_notice,
+	},
 };
 
 const MAX_FILES: usize = 200;
@@ -149,6 +152,7 @@ pub struct AstEdit {
 	root:      PathBuf,
 	spec:      ToolSpec,
 	proposals: StagedProposalRegistry,
+	writes:    Arc<dyn DirectWrites>,
 }
 
 /// Returns the host-free `ast_edit@2` specification.
@@ -193,8 +197,12 @@ pub fn spec() -> ToolSpec {
 
 /// Builds an `ast_edit` tool that stages proposals in `proposals` for later
 /// resolve or reject.
-pub fn tool(root: PathBuf, proposals: StagedProposalRegistry) -> AstEdit {
-	AstEdit { root, proposals, spec: spec() }
+pub fn tool(
+	root: PathBuf,
+	proposals: StagedProposalRegistry,
+	writes: Arc<dyn DirectWrites>,
+) -> AstEdit {
+	AstEdit { root, proposals, writes, spec: spec() }
 }
 
 struct Prepared {
@@ -512,6 +520,7 @@ impl Tool for AstEdit {
 				summary,
 				AstEditAction {
 					root,
+					writes: Arc::clone(&self.writes),
 					prepared,
 					files: files.clone(),
 					advisories: advisories.clone(),
@@ -572,6 +581,7 @@ fn snapshot_all(root: &Path, prepared: &[Prepared]) -> io::Result<()> {
 }
 struct AstEditAction {
 	root:               PathBuf,
+	writes:             Arc<dyn DirectWrites>,
 	prepared:           Vec<Prepared>,
 	files:              Vec<ChangedFile>,
 	advisories:         Vec<Advisory>,
@@ -591,7 +601,11 @@ impl StagedProposalAction for AstEditAction {
 		) {
 			return Ok(serde_json::json!({ "rejected": true }));
 		}
-		self.apply().map_err(ProposalError::from)
+		let applied = match self.writes.limit() {
+			Some(limit) => self.apply_within(limit),
+			None => self.apply(),
+		};
+		applied.map_err(ProposalError::from)
 	}
 }
 
@@ -658,6 +672,41 @@ impl AstEditAction {
 			}
 			committed += 1;
 		}
+		self.applied(Some(&recovery))
+	}
+
+	/// As [`Self::apply`], for a session that may not write everywhere: every
+	/// file is admitted before the first one changes, and each is written
+	/// through the limit, so a directory that became a link since the preview
+	/// fails the rewrite.
+	///
+	/// It keeps no recovery snapshot, because the sandbox protects `.omp`. A
+	/// failure still puts back what was already rewritten.
+	fn apply_within(
+		&self,
+		limit: &dyn LimitedWrites,
+	) -> Result<serde_json::Value, ProposalActionError> {
+		for item in &self.prepared {
+			limit.admit(&item.absolute)?;
+		}
+		validate_revisions(&self.prepared)?;
+		for (index, item) in self.prepared.iter().enumerate() {
+			let replaced = validate_revisions(std::slice::from_ref(item)).and_then(|()| {
+				limit
+					.replace(&item.absolute, item.updated.as_bytes())
+					.map_err(|source| ProposalActionError::Io { path: item.absolute.clone(), source })
+			});
+			if let Err(error) = replaced {
+				for restore in self.prepared[..index].iter().rev() {
+					let _ = limit.replace(&restore.absolute, &restore.original);
+				}
+				return Err(error);
+			}
+		}
+		self.applied(None)
+	}
+
+	fn applied(&self, recovery: Option<&Path>) -> Result<serde_json::Value, ProposalActionError> {
 		let files = self.files.clone();
 		let files_touched = files.len();
 		let total_replacements = files
@@ -672,7 +721,7 @@ impl AstEditAction {
 			files_searched: self.files_searched,
 			files_touched,
 			total_replacements,
-			recovery_root: Some(Str::from(recovery.to_string_lossy().into_owned())),
+			recovery_root: recovery.map(|root| Str::from(root.to_string_lossy().into_owned())),
 			pending_proposal: None,
 		})?)
 	}
@@ -939,13 +988,14 @@ mod tests {
 	use omp_tool::{Interrupt, Severity};
 
 	use super::*;
+	use crate::direct_writes::Unlimited;
 
 	fn invoke_events(
 		root: PathBuf,
 		proposals: StagedProposalRegistry,
 		raw: &str,
 	) -> Vec<Ev<Update, Payload, Fault>> {
-		let tool = tool(root, proposals);
+		let tool = tool(root, proposals, Arc::new(Unlimited));
 		let (feed, incoming) = IncomingParams::channel();
 		feed
 			.args_committed(Str::new(raw))
@@ -980,6 +1030,7 @@ mod tests {
 	fn action(root: &Path, path: &Path, original: &[u8], updated: &str) -> AstEditAction {
 		AstEditAction {
 			root:               root.to_path_buf(),
+			writes:             Arc::new(Unlimited),
 			prepared:           vec![Prepared {
 				absolute:     path.to_path_buf(),
 				relative:     Str::new("sample.rs"),
@@ -1193,11 +1244,61 @@ mod tests {
 		);
 	}
 
+	/// Writes every file but the ones called `refused.rs`.
+	#[derive(Debug)]
+	struct RefusesOne;
+
+	impl DirectWrites for RefusesOne {
+		fn limit(&self) -> Option<&dyn LimitedWrites> {
+			Some(self)
+		}
+	}
+
+	impl LimitedWrites for RefusesOne {
+		fn admit(&self, _path: &Path) -> Result<(), omp_tool::WriteScopeDenied> {
+			Ok(())
+		}
+
+		fn replace(&self, path: &Path, content: &[u8]) -> io::Result<()> {
+			if path.ends_with("refused.rs") {
+				return Err(io::ErrorKind::PermissionDenied.into());
+			}
+			fs::write(path, content)
+		}
+
+		fn append(&self, _path: &Path) -> io::Result<fs::File> {
+			Err(io::ErrorKind::PermissionDenied.into())
+		}
+	}
+
+	#[test]
+	fn a_limited_rewrite_puts_back_what_it_changed_when_a_later_file_fails() {
+		let temp = tempfile::tempdir().expect("temporary workspace");
+		let (first, second) = (temp.path().join("first.rs"), temp.path().join("refused.rs"));
+		fs::write(&first, "old").expect("first file");
+		fs::write(&second, "old").expect("second file");
+		let mut limited = action(temp.path(), &first, b"old", "new");
+		limited.writes = Arc::new(RefusesOne);
+		// The control: alone the first file is rewritten.
+		limited.apply_within(&RefusesOne).expect("one file");
+		assert_eq!(fs::read_to_string(&first).expect("first file"), "new");
+
+		fs::write(&first, "old").expect("first file");
+		limited
+			.prepared
+			.extend(action(temp.path(), &second, b"old", "new").prepared);
+		limited
+			.apply_within(&RefusesOne)
+			.expect_err("the second file");
+		assert_eq!(fs::read_to_string(&first).expect("first file"), "old");
+		assert!(!temp.path().join(".omp").exists());
+	}
+
 	#[test]
 	fn committed_edit_observes_runtime_interrupts() {
 		let temp = tempfile::tempdir().expect("temporary workspace");
 		fs::write(temp.path().join("source.ts"), "old(1);\n").expect("seed source");
-		let tool = tool(temp.path().to_path_buf(), accepting_registry());
+		let tool = tool(temp.path().to_path_buf(), accepting_registry(), Arc::new(Unlimited));
 		let (feed, incoming) = IncomingParams::channel();
 		feed
 			.args_committed(Str::new_static(
@@ -1220,7 +1321,7 @@ mod tests {
 
 	#[test]
 	fn lifts_revision_one_payload_and_protocol_fields() {
-		let tool = tool(PathBuf::from("."), StagedProposalRegistry::new());
+		let tool = tool(PathBuf::from("."), StagedProposalRegistry::new(), Arc::new(Unlimited));
 		let raw_args = br#"{"i":"Modernizing calls","notrunc":true,"ops":[{"pat":"old($A)","out":"new($A)"}],"paths":["src/**/*.ts"]}"#;
 		let verdict = br#"{"kind":"ok","value":{"files":[],"advisories":[],"recovery_root":null,"pending_proposal":null}}"#;
 		let lifted = tool

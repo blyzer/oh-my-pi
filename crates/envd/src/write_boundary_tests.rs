@@ -35,14 +35,14 @@ const REFUSAL: &str = "may only write what omp's sandbox allows";
 
 /// A workspace beside a home directory, with links from the first to the
 /// second.
-struct Tree {
-	_root: TempDir,
-	home:  PathBuf,
-	ws:    PathBuf,
+pub(crate) struct Tree {
+	_root:           TempDir,
+	pub(crate) home: PathBuf,
+	pub(crate) ws:   PathBuf,
 }
 
 impl Tree {
-	fn new() -> Self {
+	pub(crate) fn new() -> Self {
 		let root = tempfile::tempdir().expect("tree");
 		let base = fs::canonicalize(root.path()).expect("canonical tree");
 		let (home, ws) = (base.join("home"), base.join("ws"));
@@ -60,7 +60,7 @@ impl Tree {
 		Self { _root: root, home, ws }
 	}
 
-	fn boundary(&self, mode: ExecSandboxMode) -> WriteBoundary {
+	pub(crate) fn boundary(&self, mode: ExecSandboxMode) -> WriteBoundary {
 		let settings = SandboxSettings {
 			mode,
 			network_mode: SandboxNetworkMode::Disabled,
@@ -71,12 +71,15 @@ impl Tree {
 		WriteBoundary::new(Some(ExecSandbox::with_test_disabled_network(&settings, &self.ws)))
 	}
 
-	async fn documents(&self, boundary: Option<WriteBoundary>) -> DocumentHost {
+	pub(crate) async fn documents(&self, boundary: Option<WriteBoundary>) -> DocumentHost {
 		let config = ServerConfig::new(&self.ws).expect("docserver config");
+		let shared = config.write_boundary();
 		let environment = Environment::new(config).expect("document authority");
 		let (client, server) = duplex(256 * 1024);
 		tokio::spawn(serve_connection(environment, server, ConnectionConfig::default()));
-		let documents = DocumentHost::connect(client).await.expect("document hello");
+		let documents = DocumentHost::connect_bounded(client, shared)
+			.await
+			.expect("document hello");
 		if let Some(boundary) = boundary {
 			documents.set_write_boundary(boundary);
 		}
@@ -84,7 +87,7 @@ impl Tree {
 	}
 
 	/// Every entry of the home directory with its mode and content.
-	fn home_state(&self) -> BTreeMap<PathBuf, (u32, Vec<u8>)> {
+	pub(crate) fn home_state(&self) -> BTreeMap<PathBuf, (u32, Vec<u8>)> {
 		fs::read_dir(&self.home)
 			.expect("home")
 			.map(|entry| {
@@ -101,7 +104,7 @@ fn text(path: &Path) -> Str {
 	Str::from(path.to_str().expect("UTF-8 path"))
 }
 
-fn uri(path: &Path) -> String {
+pub(crate) fn uri(path: &Path) -> String {
 	Url::from_file_path(path).expect("absolute path").into()
 }
 

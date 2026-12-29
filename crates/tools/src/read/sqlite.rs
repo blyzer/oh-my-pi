@@ -116,6 +116,16 @@ pub enum Error {
 	/// A raw query would write.
 	#[error("attempt to write a readonly database")]
 	ReadonlyViolation,
+	/// Reading the database would write its log into it, which the session may
+	/// not do.
+	#[error(
+		"SQLite database has unfinished changes in its '{suffix}' file, and this session may not 		 \
+		 write them into the database to read it"
+	)]
+	UnfinishedLog {
+		/// Ending of the name of the log file.
+		suffix: &'static str,
+	},
 	/// The authored path target could not be parsed.
 	#[error("SQLite path target '{target}' is invalid")]
 	InvalidTarget { target: String },
@@ -332,6 +342,35 @@ pub fn open_read_only(path: &Path) -> Result<Connection, Error> {
 	let connection = Connection::open_with_flags(path, flags)?;
 	connection.pragma_update(None, "query_only", true)?;
 	connection.busy_timeout(Duration::from_millis(3_000))?;
+	connection
+		.query_row("SELECT name FROM sqlite_master LIMIT 1", [], |_| Ok(()))
+		.optional()?;
+	refuse_process_files(path)?;
+	Ok(connection)
+}
+
+/// Opens a database without changing anything on disk, for a session that may
+/// not write there.
+///
+/// SQLite writes when it reads: it folds a log into the database and makes
+/// files beside it. `immutable` stops all of that, and with it SQLite's own
+/// view of a log, so a database with one is refused instead of shown stale.
+pub fn open_untouched(path: &Path) -> Result<Connection, Error> {
+	refuse_process_files(path)?;
+	let database = fs::canonicalize(path)?;
+	for suffix in ["-wal", "-journal"] {
+		if fs::metadata(sidecar_path(&database, suffix)).is_ok_and(|log| log.len() != 0) {
+			return Err(Error::UnfinishedLog { suffix });
+		}
+	}
+	let mut uri = url::Url::from_file_path(&database)
+		.map_err(|()| Error::InvalidTarget { target: database.to_string_lossy().into_owned() })?;
+	uri.set_query(Some("immutable=1"));
+	let connection = Connection::open_with_flags(
+		uri.as_str(),
+		OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI,
+	)?;
+	connection.pragma_update(None, "query_only", true)?;
 	connection
 		.query_row("SELECT name FROM sqlite_master LIMIT 1", [], |_| Ok(()))
 		.optional()?;
@@ -1306,9 +1345,11 @@ pub fn read_path(path: &Path, sub_path: &str, query_string: &str) -> Result<Rend
 }
 
 /// Opens, executes, and renders a SQLite target with cross-thread interruption.
+/// `untouched` opens it with [`open_untouched`].
 pub fn read_interruptible(
 	path: &Path,
 	authored_target: &str,
+	untouched: bool,
 	interrupt: Arc<QueryInterrupt>,
 ) -> Result<Rendered, Error> {
 	let candidate = parse_path_candidates(authored_target)
@@ -1316,7 +1357,11 @@ pub fn read_interruptible(
 		.next()
 		.ok_or_else(|| Error::InvalidTarget { target: authored_target.to_owned() })?;
 	let selector = parse_selector(&candidate.sub_path, &candidate.query_string)?;
-	let connection = open_read_only(path)?;
+	let connection = if untouched {
+		open_untouched(path)?
+	} else {
+		open_read_only(path)?
+	};
 	interrupt.install(&connection)?;
 	if interrupt.is_interrupted() {
 		return Err(Error::Interrupted);

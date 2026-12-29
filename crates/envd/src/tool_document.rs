@@ -74,6 +74,7 @@ use super::{
 };
 use crate::{
 	docserver::fs::{self, LocalFs},
+	write_boundary::WriteBoundary,
 	write_scope::{self, WriteScope},
 };
 
@@ -3718,25 +3719,25 @@ fn write_sqlite_row_blocking(
 		file.push(suffix);
 		omp_walker::refuse_process_path(Path::new(&file)).map_err(special_fault)?;
 	}
-	let mut flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_URI;
-	if host.write_boundary().is_some() {
-		// Judged again right before SQLite walks the path itself, and a link that
-		// a command puts there meanwhile fails the open.
-		host.admit_boundary(&absolute)?;
-		flags |= OpenFlags::SQLITE_OPEN_NOFOLLOW;
-	}
-	let mut connection =
-		rusqlite::Connection::open_with_flags(&absolute, flags).map_err(special_fault)?;
-	let progress = control.clone();
-	connection
-		.progress_handler(1_000, Some(move || progress.is_cancelled()))
-		.map_err(special_fault)?;
-	interrupt.install(&connection);
-	if control.is_cancelled() {
-		interrupt.interrupt();
-	}
-	let mutation = mutate_sqlite_row(&mut connection, &target, content)?;
-	drop(connection);
+	let mutate = |connection: &mut rusqlite::Connection| {
+		let progress = control.clone();
+		connection
+			.progress_handler(1_000, Some(move || progress.is_cancelled()))
+			.map_err(special_fault)?;
+		interrupt.install(connection);
+		if control.is_cancelled() {
+			interrupt.interrupt();
+		}
+		mutate_sqlite_row(connection, &target, content)
+	};
+	let mutation = if let Some(boundary) = host.write_boundary() {
+		rewrite_database(boundary, &absolute, control, mutate)?
+	} else {
+		let flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_URI;
+		let mut connection =
+			rusqlite::Connection::open_with_flags(&absolute, flags).map_err(special_fault)?;
+		mutate(&mut connection)?
+	};
 	let canonical = std_fs::canonicalize(&absolute).unwrap_or(absolute);
 	let canonical_key = canonical.to_string_lossy().into_owned();
 	host.snapshot_store().invalidate(Path::new(&canonical_key));
@@ -3748,6 +3749,102 @@ fn write_sqlite_row_blocking(
 		operation:     mutation.operation,
 		snapshot_tag:  None,
 	}))
+}
+
+/// Changes the database `path` names within the write boundary.
+///
+/// SQLite opens the database and its journal by name, where a command can put
+/// something else after the check. So the change is made to a copy in memory,
+/// and that replaces the file in one step.
+#[cfg(unix)]
+fn rewrite_database<T>(
+	boundary: &WriteBoundary,
+	path: &Path,
+	control: &SpecialWriteControl,
+	change: impl FnOnce(&mut rusqlite::Connection) -> Result<T, backends::Fault>,
+) -> Result<T, backends::Fault> {
+	use std::io::{Read as _, Write as _};
+
+	use rustix::{
+		fs::{AtFlags, FlockOperation, Mode, OFlags},
+		io::Errno,
+	};
+
+	/// How long another program may keep the database busy, in steps of the
+	/// pause. The time is what SQLite's own default allows here.
+	const BUSY_STEPS: u32 = 100;
+	const BUSY_PAUSE: std::time::Duration = std::time::Duration::from_millis(50);
+	/// The two bytes of the header that say whether SQLite keeps a write-ahead
+	/// log. A database in memory has none and does not open with them set.
+	const LOG_FORMAT: std::ops::Range<usize> = 18..20;
+
+	let mut changed = None;
+	// Its lock is held until the new file stands in its place.
+	let mut locked = None;
+	boundary.replace_in(path, special_fault, |directory, name, mut file| {
+		let flags = OFlags::RDWR | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+		let mut old = rustix::fs::openat(directory, name, flags, Mode::empty())
+			.map(std_fs::File::from)
+			.map_err(special_fault)?;
+		// SQLite locks parts of the file while a program reads or writes it.
+		let mut steps = 0;
+		while let Err(error) = rustix::fs::fcntl_lock(&old, FlockOperation::NonBlockingLockExclusive)
+		{
+			if !matches!(error, Errno::AGAIN | Errno::ACCESS) {
+				return Err(special_fault(error));
+			}
+			if control.is_cancelled() || steps == BUSY_STEPS {
+				return Err(special_fault("database is locked"));
+			}
+			steps += 1;
+			std::thread::sleep(BUSY_PAUSE);
+		}
+		for suffix in ["-wal", "-journal"] {
+			let mut log = name.to_os_string();
+			log.push(suffix);
+			if rustix::fs::statat(directory, &log, AtFlags::SYMLINK_NOFOLLOW)
+				.is_ok_and(|log| log.st_size != 0)
+			{
+				return Err(special_fault(format!(
+					"SQLite database has unfinished changes in its '{suffix}' file; open it with 					 \
+					 `sqlite3` in `bash` to write a row"
+				)));
+			}
+		}
+		let mut image = Vec::new();
+		old.read_to_end(&mut image).map_err(special_fault)?;
+		locked = Some(old);
+		let logged = image.get(LOG_FORMAT) == Some(&[2, 2]);
+		if logged {
+			image[LOG_FORMAT].fill(1);
+		}
+		let mut connection = rusqlite::Connection::open_in_memory().map_err(special_fault)?;
+		connection
+			.deserialize_read_exact(rusqlite::MAIN_DB, image.as_slice(), image.len(), false)
+			.map_err(special_fault)?;
+		changed = Some(change(&mut connection)?);
+		let mut image = connection
+			.serialize(rusqlite::MAIN_DB)
+			.map_err(special_fault)?
+			.to_vec();
+		if logged {
+			image[LOG_FORMAT].fill(2);
+		}
+		file.write_all(&image).map_err(special_fault)
+	})?;
+	drop(locked);
+	changed.ok_or_else(|| special_fault("the row was not written"))
+}
+
+#[cfg(not(unix))]
+fn rewrite_database<T>(
+	boundary: &WriteBoundary,
+	path: &Path,
+	_control: &SpecialWriteControl,
+	_change: impl FnOnce(&mut rusqlite::Connection) -> Result<T, backends::Fault>,
+) -> Result<T, backends::Fault> {
+	boundary.create_parents(path).map_err(special_fault)?;
+	Err(special_fault("the row was not written"))
 }
 
 fn refuse_host_protected_write(

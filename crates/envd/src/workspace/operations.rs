@@ -1649,7 +1649,11 @@ impl WorkspaceOperations {
 						checked_join(self.inner.workspace.root(), path.as_str()).map_err(|_| {
 							ApplyFailure { reason: pb::ConflictReason::OutsideRoot, effects: true }
 						})?;
-					set_mode(&absolute, mode).map_err(|_| ApplyFailure {
+					match self.inner.documents.write_boundary() {
+						Some(boundary) => boundary.set_mode(&absolute, mode),
+						None => set_mode(&absolute, mode),
+					}
+					.map_err(|_| ApplyFailure {
 						reason:  pb::ConflictReason::Permission,
 						effects: true,
 					})?;

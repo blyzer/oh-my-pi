@@ -1241,6 +1241,13 @@ impl ExecSandbox {
 		Ok(self.file_policy.open(path, request)?)
 	}
 
+	/// Opens the file `path` names to add to its end, and creates a missing one.
+	#[cfg(unix)]
+	pub(crate) fn open_host_append(&self, path: &Path) -> io::Result<fs::File> {
+		let request = OpenRequest { access: PathAccess::Append, create_mode: 0o666 };
+		Ok(self.file_policy.open(path, request)?)
+	}
+
 	/// Opens the directory that holds `path` and creates the missing ones, so
 	/// that a writer acts on the entry it returns and no longer on a path. The
 	/// walk starts at the writable root and follows no link.

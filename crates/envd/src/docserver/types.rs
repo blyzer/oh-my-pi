@@ -19,7 +19,10 @@ use omp_ext::workspace_trust::WorkspaceTrust;
 use serde::{Deserialize, Serialize};
 use url::Url;
 
-use crate::docserver::{Error, RangeKind, Result, error::InvalidContentReason};
+use crate::{
+	docserver::{Error, RangeKind, Result, error::InvalidContentReason},
+	write_boundary::SharedBoundary,
+};
 
 const DEFAULT_REVISION_CAPACITY: usize = 64;
 const DEFAULT_MAX_DOCUMENT_BYTES: u64 = 8 * 1024 * 1024;
@@ -569,6 +572,7 @@ pub struct ServerConfig {
 	workspace_trust:    WorkspaceTrust,
 	protected_writes:   Arc<[PathBuf]>,
 	named_reads:        Arc<[PathBuf]>,
+	write_boundary:     SharedBoundary,
 }
 
 impl fmt::Debug for ServerConfig {
@@ -708,6 +712,7 @@ impl ServerConfig {
 			workspace_trust:    WorkspaceTrust::Untrusted,
 			protected_writes:   crate::exec_settings::host_protected_write_paths().into(),
 			named_reads:        Arc::default(),
+			write_boundary:     SharedBoundary::default(),
 		})
 	}
 
@@ -733,6 +738,13 @@ impl ServerConfig {
 	pub const fn with_workspace_trust(mut self, trust: WorkspaceTrust) -> Self {
 		self.workspace_trust = trust;
 		self
+	}
+
+	/// What judges every entry this authority opens for a change, once it is
+	/// set. The document host asks the same boundary, but only about a path,
+	/// which can lead elsewhere by the time the entry is opened.
+	pub(crate) fn write_boundary(&self) -> SharedBoundary {
+		Arc::clone(&self.write_boundary)
 	}
 
 	/// Whether server executables may resolve from project-local bins: only
