@@ -2,7 +2,7 @@
 
 use std::{
 	borrow::Cow,
-	collections::{BTreeMap, BTreeSet, HashMap, HashSet},
+	collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque},
 	env,
 	ffi::{OsStr, OsString},
 	fs, future,
@@ -31,7 +31,7 @@ use nix::{
 };
 use omp_cache::forge_cache::ForgeCache;
 use omp_contract::{ApprovalRoute, ApprovalScope, ApprovalSpec, TicketState};
-use omp_core::{Hash32, Str, sf};
+use omp_core::{Hash32, Str, encoding::hex, sf};
 use omp_exec::{ExecError, ExecEvent, IdentityError, LeaseError, ReadinessFault};
 use omp_journal::blob::{BlobStage, BlobStore};
 use omp_proto::{
@@ -65,7 +65,9 @@ use prost::Message as _;
 use regex::bytes::Regex;
 use tokio::{
 	net::{TcpStream, unix::pipe},
-	runtime, task, time,
+	runtime,
+	sync::Notify,
+	task, time,
 };
 use tokio_util::sync::CancellationToken;
 use url::Url;
@@ -102,6 +104,9 @@ const LIVE_OUTPUT_BYTES: usize = 64 * 1024;
 const LIVE_OUTPUT_FRAMES: usize = 64;
 const COMPLETE_OUTPUT_BYTES: usize = 8 * 1024 * 1024;
 const COMPLETE_OUTPUT_FRAMES: usize = COMPLETE_OUTPUT_BYTES / OUTPUT_CHUNK_BYTES;
+/// How long output is collected before it is shown, once a run has shown as
+/// many frames as it may at any speed.
+const HELD_OUTPUT_PAUSE: Duration = Duration::from_millis(100);
 const RESTART_HEALTHY_UPTIME: Duration = Duration::from_secs(30);
 const RESTART_MAX_DELAY: Duration = Duration::from_secs(30);
 const RESTART_BASE_DELAY: Duration = Duration::from_secs(1);
@@ -140,8 +145,53 @@ pub enum ProcessEvent {
 #[must_use]
 pub struct ExecRun {
 	id:      Bytes,
-	events:  Arc<Receiver<ExecEvent>>,
+	events:  Arc<RunEvents>,
 	control: Arc<RunControl>,
+}
+
+/// What a run reports, in order: first what is queued, then the output held
+/// back while the queue was full.
+struct RunEvents {
+	queue:   Receiver<ExecEvent>,
+	output:  Arc<Mutex<OutputCapture>>,
+	/// Tells that output is held back.
+	holding: Arc<Notify>,
+}
+
+impl RunEvents {
+	/// May be dropped and called again: nothing is taken before it is returned.
+	async fn next(&self) -> Option<ExecEvent> {
+		loop {
+			if let Ok(event) = self.queue.try_recv() {
+				return Some(event);
+			}
+			let due = {
+				let mut output = self.output.lock();
+				// Again, under the lock: something may have been queued before
+				// anything was held back.
+				match self.queue.try_recv() {
+					Ok(event) => return Some(event),
+					Err(flume::TryRecvError::Disconnected) => return None,
+					Err(flume::TryRecvError::Empty) => {},
+				}
+				let due = output.held_until();
+				if due.is_some_and(|due| due <= time::Instant::now()) {
+					return output.next_held().map(ExecEvent::Output);
+				}
+				due
+			};
+			let held = async {
+				match due {
+					Some(due) => time::sleep_until(due).await,
+					None => self.holding.notified().await,
+				}
+			};
+			tokio::select! {
+				event = self.queue.recv_async() => return event.ok(),
+				() = held => {},
+			}
+		}
+	}
 }
 
 impl ExecRun {
@@ -152,7 +202,7 @@ impl ExecRun {
 
 	/// Waits for the next output or terminal event.
 	pub async fn next_event(&self) -> Option<ExecEvent> {
-		self.events.recv_async().await.ok()
+		self.events.next().await
 	}
 
 	/// Requests cancellation without dropping the event stream.
@@ -182,7 +232,7 @@ impl omp_exec::ExecRun for ExecRun {
 	}
 
 	fn next_event(&self) -> impl std::future::Future<Output = Option<ExecEvent>> + Send {
-		async move { self.events.recv_async().await.ok() }
+		self.events.next()
 	}
 
 	fn cancel(&self) {
@@ -348,7 +398,7 @@ pub struct ShutdownSummary {
 struct ProcessStreamState {
 	info:        ProcessInfo,
 	history:     Vec<ProcessOutput>,
-	subscribers: Vec<flume::Sender<ProcessEvent>>,
+	subscribers: Vec<Subscriber>,
 }
 
 #[must_use]
@@ -439,7 +489,7 @@ struct RunControl {
 	end:              Arc<RunEnd>,
 	finished:         AtomicBool,
 	retained:         Mutex<Option<Weak<NamedProcess>>>,
-	events:           Weak<Receiver<ExecEvent>>,
+	events:           Weak<RunEvents>,
 	cancel_requested: AtomicBool,
 }
 
@@ -1462,7 +1512,7 @@ impl ExecHost {
 		timeout: Option<Duration>,
 	) -> Result<(ExecStarted, ExecRun), ExecError> {
 		self
-			.exec_controlled(request, timeout, CommandIssuer::default(), None)
+			.exec_controlled(request, timeout, CommandIssuer::default(), None, OutputReader::Caller)
 			.await
 	}
 
@@ -1485,6 +1535,7 @@ impl ExecHost {
 				timeout,
 				CommandIssuer { owner, approvals, reflection },
 				admitted_builtins,
+				OutputReader::Caller,
 			)
 			.await
 	}
@@ -1512,6 +1563,7 @@ impl ExecHost {
 		timeout: Option<Duration>,
 		issuer: CommandIssuer,
 		admitted_builtins: Option<Arc<[Str]>>,
+		reader: OutputReader,
 	) -> Result<(ExecStarted, ExecRun), ExecError> {
 		let session = self
 			.inner
@@ -1546,21 +1598,24 @@ impl ExecHost {
 			sf!("{} {}", session.command_prefix, source.text)
 		};
 		let exec = self.new_id();
-		// A bounded host-owned channel backpressures the pipe readers before
-		// untrusted output can accumulate in memory. OutputCapture separately
+		// A run goes on when nobody reads its events. What does not fit into the
+		// queue is held back in OutputCapture, which bounds it and separately
 		// streams the complete byte sequence to the artifact store.
-		let (events_tx, events) = flume::bounded(OUTPUT_EVENT_CAPACITY);
-		let events = Arc::new(events);
+		let (events_tx, queue) = flume::bounded(OUTPUT_EVENT_CAPACITY);
 		let output_request = match v1::OutputRequest::try_from(request.output_request) {
 			Ok(v1::OutputRequest::Complete) => omp_tool::OutputRequest::Complete,
 			Ok(v1::OutputRequest::Bounded | v1::OutputRequest::Unspecified) | Err(_) => {
 				omp_tool::OutputRequest::Bounded
 			},
 		};
-		let output = Arc::new(Mutex::new(OutputCapture::new_with_request(
-			self.inner.output_store.lock().as_ref(),
-			output_request,
-		)?));
+		let mut output =
+			OutputCapture::new_with_request(self.inner.output_store.lock().as_ref(), output_request)?;
+		if matches!(reader, OutputReader::Log) {
+			output.follow();
+		}
+		let holding = output.holding.clone();
+		let output = Arc::new(Mutex::new(output));
+		let events = Arc::new(RunEvents { queue, output: output.clone(), holding });
 		let (cancel_tx, cancel_rx) = flume::bounded(1);
 		let spawns = Arc::new(SpawnBook {
 			groups:  Mutex::new(Vec::new()),
@@ -1775,6 +1830,7 @@ impl ExecHost {
 				timeout,
 				CommandIssuer::default(),
 				admitted_builtins,
+				OutputReader::Log,
 			)
 			.await;
 		let (started, run) = match executed {
@@ -2490,6 +2546,7 @@ impl ExecHost {
 		}
 		*retained = Some(Arc::downgrade(&process));
 		drop(retained);
+		events.output.lock().follow();
 		tokio::spawn(forward_named_process(
 			process.clone(),
 			ExecRun { id: Bytes::copy_from_slice(exec), events, control },
@@ -2668,7 +2725,7 @@ impl ExecHost {
 				props: Default::default(),
 			}]
 		};
-		stream.subscribers.push(tx);
+		stream.subscribers.push(Subscriber::new(tx));
 		let state = stream.info.clone();
 		drop(stream);
 		Ok(ProcessAttachment {
@@ -3503,11 +3560,20 @@ async fn finish_session_command(
 				_ => (spilled, Some(projection)),
 			}
 		},
-		Err(_) => {
+		Err(error) => {
 			result = RunTerminal::Failed;
+			tracing::warn!(%error, "the output of a run is not stored");
+			command.diags.lock().push(omp_tool::Diag::warn(
+				omp_tool::DiagKind::OutputBounded,
+				"the complete output could not be stored",
+			));
 			(None, None)
 		},
 	};
+	command
+		.diags
+		.lock()
+		.extend(projection.as_ref().and_then(left_out_note));
 	let (final_cwd_uri, final_cwd_revision) = command.host.upgrade().map_or_else(
 		|| (String::new(), 0),
 		|host| {
@@ -3556,7 +3622,37 @@ async fn finish_session_command(
 	// that the only consumer needs in order to drain. On a current-thread
 	// runtime that is an outright deadlock, and on a multi-thread one it wedges
 	// a worker and stalls the session actor.
-	let _ = command.events.send_async(event).await;
+	let held = command.output.lock().take_held();
+	for event in held.map(ExecEvent::Output).chain([event]) {
+		if command.events.send_async(event).await.is_err() {
+			break;
+		}
+	}
+}
+
+/// Says how much of the output a run did not show, and where it is.
+fn left_out_note(projection: &v1::OutputProjection) -> Option<omp_tool::Diag> {
+	if !projection.omitted || projection.model_text.is_some() {
+		return None;
+	}
+	let left_out = projection
+		.source_bytes
+		.saturating_sub(projection.inline_bytes);
+	let diag = omp_tool::Diag::warn(
+		omp_tool::DiagKind::OutputBounded,
+		sf!(
+			"only the first {} of {} bytes of output are shown",
+			projection.inline_bytes,
+			projection.source_bytes
+		),
+	)
+	.omitted(left_out, omp_tool::Unit::Bytes);
+	Some(match &projection.artifact {
+		Some(artifact) => {
+			diag.artifact(sf!("artifact://sha256/{}", hex::encode(&artifact.hash).into_string()))
+		},
+		None => diag,
+	})
 }
 
 /// Whether `command` is one plain `cargo` invocation, the only shape envd
@@ -3985,14 +4081,42 @@ fn setup_io(
 	}
 }
 
+/// Who reads the output of a run.
+#[derive(Clone, Copy)]
+enum OutputReader {
+	/// A caller, who sees as much as an [`omp_tool::OutputRequest`] allows.
+	Caller,
+	/// The log of a named process, which bounds itself and takes everything.
+	Log,
+}
+
+/// Output that waits for room in the queue. The data of `frame` is empty.
+struct HeldOutput {
+	frame: OutputFrame,
+	data:  Vec<u8>,
+}
+
+impl HeldOutput {
+	fn into_frame(self) -> OutputFrame {
+		OutputFrame { data: Bytes::from(self.data), ..self.frame }
+	}
+}
+
 struct OutputCapture {
 	stage:             Option<BlobStage>,
 	request:           omp_tool::OutputRequest,
 	inline_limit:      usize,
-	frame_limit:       usize,
+	/// Frames that may still be shown without a pause.
+	live_frames:       usize,
+	/// Follows everything in the queue, oldest first.
+	held:              VecDeque<HeldOutput>,
+	held_bytes:        usize,
+	held_since:        time::Instant,
+	/// Tells the reader of the events that `held` is no longer empty.
+	holding:           Arc<Notify>,
+	reader:            OutputReader,
 	source_bytes:      u64,
 	projected_bytes:   usize,
-	projected_frames:  usize,
 	projection_closed: bool,
 	spilled:           bool,
 	error:             Option<io::Error>,
@@ -4003,7 +4127,7 @@ impl OutputCapture {
 		store: Option<&BlobStore>,
 		request: omp_tool::OutputRequest,
 	) -> Result<Self, ExecError> {
-		let (inline_limit, frame_limit) = match request {
+		let (inline_limit, live_frames) = match request {
 			omp_tool::OutputRequest::Bounded => (LIVE_OUTPUT_BYTES, LIVE_OUTPUT_FRAMES),
 			omp_tool::OutputRequest::Complete => (COMPLETE_OUTPUT_BYTES, COMPLETE_OUTPUT_FRAMES),
 		};
@@ -4014,10 +4138,14 @@ impl OutputCapture {
 				.map_err(|source| ExecError::OutputStore(Box::new(source)))?,
 			request,
 			inline_limit,
-			frame_limit,
+			live_frames,
+			held: VecDeque::new(),
+			held_bytes: 0,
+			held_since: time::Instant::now(),
+			holding: Arc::new(Notify::new()),
+			reader: OutputReader::Caller,
 			source_bytes: 0,
 			projected_bytes: 0,
-			projected_frames: 0,
 			projection_closed: false,
 			spilled: false,
 			error: None,
@@ -4033,25 +4161,81 @@ impl OutputCapture {
 		{
 			self.error = Some(error);
 		}
+		// Only a caller who asked for all of it and does not read can get here,
+		// with a program that keeps changing between its two outputs.
+		self.projection_closed |= self.held.len() > LIVE_OUTPUT_BYTES;
 		if self.projection_closed {
 			self.spilled = true;
 			return None;
 		}
 		let remaining = self.inline_limit.saturating_sub(self.projected_bytes);
-		let projected = if self.projected_frames < self.frame_limit {
-			remaining.min(data.len())
-		} else {
-			0
-		};
-		self.projected_bytes += projected;
-		self.projected_frames += usize::from(projected != 0);
+		let projected = remaining.min(data.len());
+		self.projected_bytes = self.projected_bytes.saturating_add(projected);
 		self.spilled |= projected < data.len();
 		(projected != 0).then(|| Bytes::copy_from_slice(&data[..projected]))
 	}
 
-	fn close_projection(&mut self) {
-		self.projection_closed = true;
-		self.spilled = true;
+	/// From now on the output goes to the log of a named process.
+	const fn follow(&mut self) {
+		self.reader = OutputReader::Log;
+		self.inline_limit = usize::MAX;
+		self.projection_closed = false;
+	}
+
+	/// Queues `frame`, or holds it back while the queue is full or the run has
+	/// shown many frames already. What is held back becomes few frames.
+	fn deliver(&mut self, frame: OutputFrame, queue: &flume::Sender<ExecEvent>) {
+		// Nothing else is sent while a run has output.
+		if self.held.is_empty() && self.live_frames > 0 && !queue.is_full() {
+			self.live_frames -= 1;
+			// Fails only when nobody can read the events any more.
+			let _ = queue.try_send(ExecEvent::Output(frame));
+			return;
+		}
+		if self.held.is_empty() {
+			self.held_since = time::Instant::now();
+		}
+		self.held_bytes += frame.data.len();
+		match self.held.back_mut() {
+			Some(last)
+				if last.frame.channel == frame.channel
+					&& last.data.len() + frame.data.len() <= OUTPUT_CHUNK_BYTES =>
+			{
+				last.data.extend_from_slice(&frame.data);
+				last.frame.sequence = frame.sequence;
+			},
+			_ => {
+				let data = frame.data.to_vec();
+				self
+					.held
+					.push_back(HeldOutput { frame: OutputFrame { data: Bytes::new(), ..frame }, data });
+			},
+		}
+		self.holding.notify_one();
+	}
+
+	/// When output held back may be shown, if there is any.
+	fn held_until(&self) -> Option<time::Instant> {
+		let pause = if self.live_frames > 0 {
+			Duration::ZERO
+		} else {
+			HELD_OUTPUT_PAUSE
+		};
+		(!self.held.is_empty()).then(|| self.held_since + pause)
+	}
+
+	fn next_held(&mut self) -> Option<OutputFrame> {
+		let held = self.held.pop_front()?;
+		self.held_bytes -= held.data.len();
+		self.live_frames = self.live_frames.saturating_sub(1);
+		Some(held.into_frame())
+	}
+
+	fn take_held(&mut self) -> impl Iterator<Item = OutputFrame> + use<> {
+		self.held_bytes = 0;
+		mem::take(&mut self.held)
+			.into_iter()
+			.map(HeldOutput::into_frame)
 	}
 
 	fn finish_with_projection(
@@ -4172,20 +4356,30 @@ fn spawn_reader(
 			if matches!(channel, OutputChannel::Stderr | OutputChannel::Pty) {
 				sequencer.capture_sandbox_diagnostic(&buffer[..read]);
 			}
-			let projected = sequencer.output.lock().project(&buffer[..read]);
+			let output = sequencer.output.clone();
+			let mut output = output.lock();
+			let projected = output.project(&buffer[..read]);
 			let sequence = sequencer.next;
 			sequencer.next += 1;
 			sequencer.sequence.store(sequencer.next, Ordering::Release);
 			if let Some(data) = projected {
-				let event = ExecEvent::Output(OutputFrame {
+				let frame = OutputFrame {
 					exec: exec.clone(),
 					channel: channel as i32,
 					data,
 					sequence,
 					props: Default::default(),
-				});
-				if sequencer.events.try_send(event).is_err() {
-					sequencer.output.lock().close_projection();
+				};
+				output.deliver(frame, &sequencer.events);
+				// The log of a named process takes everything, and is always read, so
+				// the program waits for it here.
+				if matches!(output.reader, OutputReader::Log) && output.held_bytes >= LIVE_OUTPUT_BYTES
+				{
+					let held = output.take_held();
+					drop(output);
+					for frame in held {
+						let _ = sequencer.events.send(ExecEvent::Output(frame));
+					}
 				}
 			}
 		}
@@ -4776,7 +4970,7 @@ fn readiness_events(process: &NamedProcess) -> (Vec<ProcessOutput>, Receiver<Pro
 	let (sender, receiver) = flume::unbounded();
 	let mut stream = process.stream.lock();
 	let backlog = stream.history.clone();
-	stream.subscribers.push(sender);
+	stream.subscribers.push(Subscriber::new(sender));
 	(backlog, receiver)
 }
 
@@ -4907,7 +5101,46 @@ impl ProcessStreamState {
 	fn broadcast(&mut self, event: ProcessEvent) {
 		self
 			.subscribers
-			.retain(|subscriber| subscriber.send(event.clone()).is_ok());
+			.retain_mut(|subscriber| subscriber.send(event.clone()));
+	}
+}
+
+/// One reader of a named process's events.
+struct Subscriber {
+	events:       flume::Sender<ProcessEvent>,
+	/// The size of each event that may still be queued, oldest first.
+	queued:       VecDeque<usize>,
+	queued_bytes: usize,
+	/// Output was left out since the last event that was queued.
+	behind:       bool,
+}
+
+impl Subscriber {
+	const fn new(events: flume::Sender<ProcessEvent>) -> Self {
+		Self { events, queued: VecDeque::new(), queued_bytes: 0, behind: false }
+	}
+
+	/// Queues `event` and returns whether anybody can still read it. A reader
+	/// that stopped misses output instead of keeping all of it in memory. The
+	/// next output says `truncated`, and the log still has what is missing.
+	fn send(&mut self, mut event: ProcessEvent) -> bool {
+		while self.queued.len() > self.events.len() {
+			self.queued_bytes -= self.queued.pop_front().unwrap_or_default();
+		}
+		let mut bytes = size_of::<ProcessEvent>();
+		if let ProcessEvent::Output(output) = &mut event {
+			bytes += output.data.len();
+			if !self.queued.is_empty()
+				&& self.queued_bytes + bytes > process_log::MAX_LOG_READ_BYTES as usize
+			{
+				self.behind = true;
+				return !self.events.is_disconnected();
+			}
+			output.truncated |= mem::take(&mut self.behind);
+		}
+		self.queued.push_back(bytes);
+		self.queued_bytes += bytes;
+		self.events.send(event).is_ok()
 	}
 }
 
@@ -6976,25 +7209,37 @@ mod tests {
 	}
 
 	#[test]
-	fn tiny_output_frames_are_count_bounded_and_spilled_whole() {
+	fn tiny_output_frames_are_count_bounded_and_arrive_whole() {
 		let root = tempfile::tempdir().expect("temporary artifact root");
 		let store = BlobStore::open(root.path().join("artifacts")).expect("artifact store");
 		let mut capture =
 			OutputCapture::new_with_request(Some(&store), omp_tool::OutputRequest::Bounded)
 				.expect("output capture");
-		let mut projected = Vec::new();
-		for _ in 0..(LIVE_OUTPUT_FRAMES + 17) {
-			if let Some(frame) = capture.project(b"x") {
-				projected.extend_from_slice(&frame);
-			}
-		}
-		assert_eq!(projected, vec![b'x'; LIVE_OUTPUT_FRAMES]);
-		let reference = capture
-			.finish_with_projection()
-			.expect("capture finalizes")
-			.0
-			.expect("frame overflow spills");
 		let expected = vec![b'x'; LIVE_OUTPUT_FRAMES + 17];
+		let (queue, events) = flume::unbounded();
+		for sequence in 1..=expected.len() as u64 {
+			let data = capture.project(b"x").expect("within the byte limit");
+			capture.deliver(OutputFrame { data, sequence, ..Default::default() }, &queue);
+		}
+		assert_eq!(events.len(), LIVE_OUTPUT_FRAMES);
+		let held = capture.take_held().collect::<Vec<_>>();
+		assert_eq!(held.len(), 1, "the frames after the limit become one");
+		assert_eq!(held[0].sequence, expected.len() as u64);
+		let shown = events
+			.drain()
+			.map(|event| match event {
+				ExecEvent::Output(frame) => frame,
+				_ => panic!("only output is queued"),
+			})
+			.chain(held)
+			.flat_map(|frame| frame.data)
+			.collect::<Vec<_>>();
+		assert_eq!(shown, expected);
+		let (spilled, projection) = capture.finish_with_projection().expect("capture finalizes");
+		assert!(spilled.is_none() && !projection.omitted, "nothing is left out");
+		let artifact = projection.artifact.expect("complete output artifact");
+		let hash: [u8; 32] = artifact.hash.as_ref().try_into().expect("SHA-256 digest");
+		let reference = omp_journal::blob::BlobRef { hash: Hash32::new(hash), size: artifact.size };
 		assert_eq!(
 			store
 				.get(&reference)
@@ -7073,7 +7318,7 @@ mod tests {
 
 		time::sleep(Duration::from_millis(50)).await;
 		assert!(
-			run.events.len() <= OUTPUT_EVENT_CAPACITY,
+			run.events.queue.len() <= OUTPUT_EVENT_CAPACITY,
 			"the host queue must remain bounded before a consumer drains it"
 		);
 
@@ -8075,6 +8320,8 @@ mod tests {
 	}
 }
 
+#[cfg(all(test, unix))]
+mod output_end_tests;
 #[cfg(all(test, unix))]
 mod run_end_tests;
 

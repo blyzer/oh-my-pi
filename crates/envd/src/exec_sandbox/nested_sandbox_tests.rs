@@ -293,6 +293,21 @@ async fn live_bubblewrap_a_name_of_a_file_omp_protects_leaves_user_namespaces() 
 	}
 }
 
+/// The tests here print many small lines and look at the last one.
+#[tokio::test]
+async fn live_bubblewrap_the_end_of_many_small_writes_arrives() {
+	if !live_bubblewrap_available() {
+		return;
+	}
+	let tree = Tree::new(&[], &[]);
+	let script = "/usr/bin/perl -e '$| = 1; for (1..300) { print \"line $_\\n\"; select(undef, \
+	              undef, undef, 0.001); }'; echo ended";
+	let expected = (1..=300)
+		.map(|line| format!("line {line}\n"))
+		.collect::<String>();
+	assert_eq!(tree.run(script).await, format!("{expected}ended\n"));
+}
+
 /// omp's own rules take no namespaces away, wherever the workspace lies, and
 /// hold all the same, also against a program with a namespace of its own.
 #[tokio::test]
