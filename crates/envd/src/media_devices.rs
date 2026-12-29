@@ -387,6 +387,7 @@ impl MediaDevice {
 				.map_err(|denied| MediaFault {
 					code:    sf!("output_path_refused"),
 					backend: sf!("filesystem"),
+					// lintx-allow: error-format wire boundary, the typed refusal rendered once
 					message: sf!("{denied}"),
 				})?;
 			target.boundary = Some(boundary.clone());

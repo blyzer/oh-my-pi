@@ -2229,6 +2229,7 @@ impl EnvServer {
 				responses,
 				request_id,
 				pb::ProtocolErrorCode::PermissionDenied,
+				// lintx-allow: error-format wire boundary, the typed refusal rendered once
 				&denied.to_string(),
 			)
 			.await;
