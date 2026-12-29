@@ -186,6 +186,17 @@ an extension rewrites a call after the hook saw it, the hook runs again on the
 new call. `"block"` has no effect on another event, nor on a hook with
 `async: true`, which never blocks.
 
+A `PreToolUse` hook that blocks also judges the tool calls that code in an
+`eval` cell makes, and the agents that it starts (as `Task`). The code gets an
+exception that names the plugin. Hooks with `"continue"` or `async: true` and
+hooks on other events do not run for these calls, and `additionalContext` is not
+added. A hook on `Read` therefore runs once for each `tool.read()` in a loop:
+keep it fast and its matcher narrow.
+
+If a hook command starts `omp`, the hooks of that session run too, up to three
+levels deep. In the third session every hook fails without running: one that
+blocks refuses the call.
+
 The approval of a `PreToolUse` hook, and of any hook that sets `onFailure`,
 covers that policy, the timeout and `async`. A plugin that changes one of them
 asks again.

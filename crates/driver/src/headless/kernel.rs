@@ -3383,6 +3383,7 @@ pub async fn compose_kernel(
 				subagent:        options.parent_session.is_some(),
 				agent:           options.agent.clone(),
 				shutdown_budget: Some(omp_agent::SESSION_SHUTDOWN_BUDGET),
+				hook_depth:      crate::plugin_hooks::inherited_hook_depth(),
 				idle_prompt:     crate::plugin_hooks::SV_PLUGIN_HOOK_IDLE_PROMPT
 					.get(&ctx)
 					.to_std(),
@@ -3465,7 +3466,14 @@ pub async fn compose_kernel(
 		));
 		let parent = Arc::new(crate::evalgate_host::EvalgateParentHost::new(
 			crate::subagent::workpool_scheduler::WorkpoolParentHost::new(
-				crate::subagent::workpool_scheduler::WorkpoolSessionHost::new(project_root.clone()),
+				crate::subagent::workpool_scheduler::WorkpoolSessionHost::new(
+					project_root.clone(),
+					crate::subagent::workpool_scheduler::NestedCallAuthority::new(
+						omp_agent::LifecycleHooks::new(Arc::clone(&admission_gate)),
+						Arc::clone(kernel.tool_registry()),
+						id.clone(),
+					),
+				),
 				scheduler,
 			),
 			crate::evalgate_host::EvalgateEnv::new(

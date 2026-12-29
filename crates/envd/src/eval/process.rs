@@ -2582,6 +2582,16 @@ mod tests {
 
 	#[async_trait]
 	impl crate::eval::bridge::ParentSessionHost for ForwardingParent {
+		async fn authorize_call(
+			&self,
+			identity: omp_tool::ToolIdentity,
+			args: Value,
+			rules: &omp_contract::eval_bridge::NestedRules<'_>,
+		) -> Result<(omp_tool::ToolIdentity, Value), BridgeHostError> {
+			rules(identity.name.as_str(), &args)?;
+			Ok((identity, args))
+		}
+
 		fn eval_session_config(
 			&self,
 		) -> Result<crate::eval::bridge::EvalSessionConfig, BridgeHostError> {
@@ -3363,6 +3373,16 @@ mod tests {
 
 	#[async_trait]
 	impl crate::eval::bridge::ParentSessionHost for OverlapParent {
+		async fn authorize_call(
+			&self,
+			identity: omp_tool::ToolIdentity,
+			args: Value,
+			rules: &omp_contract::eval_bridge::NestedRules<'_>,
+		) -> Result<(omp_tool::ToolIdentity, Value), BridgeHostError> {
+			rules(identity.name.as_str(), &args)?;
+			Ok((identity, args))
+		}
+
 		fn eval_session_config(
 			&self,
 		) -> Result<crate::eval::bridge::EvalSessionConfig, BridgeHostError> {

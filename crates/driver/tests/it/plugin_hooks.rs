@@ -289,6 +289,7 @@ impl Fixture {
 				agent:           kind
 					.subagent
 					.map(|name| AgentName::new(Str::new_static(name))),
+				hook_depth:      kind.hook_depth,
 				idle_prompt:     kind.idle_prompt,
 				shutdown_budget: kind.shutdown_budget,
 			},
@@ -314,6 +315,8 @@ struct Kind {
 	idle_prompt:     Option<Duration>,
 	/// The session's shutdown budget; `None` waits for each hook to finish.
 	shutdown_budget: Option<Duration>,
+	/// How many plugin hooks lead to this session.
+	hook_depth:      u32,
 	/// How many plugin declarations do not load.
 	diagnostics:     usize,
 }
@@ -325,6 +328,7 @@ impl Default for Kind {
 			fail:            None,
 			idle_prompt:     None,
 			shutdown_budget: Some(omp_agent::SESSION_SHUTDOWN_BUDGET),
+			hook_depth:      0,
 			diagnostics:     0,
 		}
 	}
@@ -750,6 +754,26 @@ async fn a_guard_judges_a_call_retargeted_to_a_named_owner_of_its_tool() {
 			.await;
 		assert_eq!(outcome.is_err(), refused, "{name}: {outcome:?}");
 	}
+}
+
+/// A hook whose command starts `omp` cannot trigger itself without end: at the
+/// depth limit it fails without running, under its own failure policy.
+#[tokio::test]
+async fn a_hook_at_the_depth_limit_fails_without_running() {
+	for (extra, runs) in [("", false), (r#","onFailure":"continue""#, true)] {
+		let fixture =
+			Fixture::new(&guard("echo $OMP_PLUGIN_HOOK_DEPTH > depth.txt", extra), true).approved();
+		let kind = Kind { hook_depth: 3, ..Kind::default() };
+		let outcome = fixture.harness(BASH, kind).await.turn().await;
+		assert_eq!(fixture.root.join("marker.txt").exists(), runs, "{}", outcome.journal);
+		assert!(!fixture.root.join("depth.txt").exists(), "the hook ran");
+		assert!(outcome.journal.contains("levels of hooks"), "{}", outcome.journal);
+	}
+	let fixture =
+		Fixture::new(&guard("echo $OMP_PLUGIN_HOOK_DEPTH > depth.txt", ""), true).approved();
+	let kind = Kind { hook_depth: 2, ..Kind::default() };
+	fixture.harness(BASH, kind).await.turn().await;
+	assert_eq!(read(&fixture.root.join("depth.txt")).trim(), "3", "the command's own depth");
 }
 
 /// An approval from before hook terms never said that the hook may run in the

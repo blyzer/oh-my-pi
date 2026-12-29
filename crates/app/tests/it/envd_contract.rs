@@ -566,6 +566,16 @@ struct TestEvalParent {
 
 #[async_trait::async_trait]
 impl ParentSessionHost for TestEvalParent {
+	async fn authorize_call(
+		&self,
+		identity: omp_tool::ToolIdentity,
+		args: Value,
+		rules: &omp_contract::eval_bridge::NestedRules<'_>,
+	) -> Result<(omp_tool::ToolIdentity, Value), BridgeHostError> {
+		rules(identity.name.as_str(), &args)?;
+		Ok((identity, args))
+	}
+
 	fn eval_session_config(&self) -> Result<EvalSessionConfig, BridgeHostError> {
 		Ok(EvalSessionConfig { cwd: self.cwd.clone(), local_roots_json: None })
 	}
@@ -607,6 +617,16 @@ struct NestedInvokeParent {
 
 #[async_trait::async_trait]
 impl ParentSessionHost for NestedInvokeParent {
+	async fn authorize_call(
+		&self,
+		identity: omp_tool::ToolIdentity,
+		args: Value,
+		rules: &omp_contract::eval_bridge::NestedRules<'_>,
+	) -> Result<(omp_tool::ToolIdentity, Value), BridgeHostError> {
+		rules(identity.name.as_str(), &args)?;
+		Ok((identity, args))
+	}
+
 	fn eval_session_config(&self) -> Result<EvalSessionConfig, BridgeHostError> {
 		Ok(EvalSessionConfig { cwd: self.cwd.clone(), local_roots_json: None })
 	}

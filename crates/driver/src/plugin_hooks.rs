@@ -80,8 +80,8 @@ use std::{
 
 use bytes::Bytes;
 use omp_agent::{
-	BoxFut, EnvEvent, HookContext, HookGate, ModelChangeReason, NativeHookHost, NativeReply,
-	NativeVerdict, SessionSwitched, ShutdownReason, SwitchReason, Up,
+	BoxFut, CallOrigin, EnvEvent, HookContext, HookGate, ModelChangeReason, NativeHookHost,
+	NativeReply, NativeVerdict, SessionSwitched, ShutdownReason, SwitchReason, Up,
 };
 use omp_ai::ErrorKind;
 use omp_core::{EnvPath, Hash32, Str, sf};
@@ -126,6 +126,28 @@ const OUTPUT_CAP: usize = 1 << 20;
 /// (the spec's default cap).
 const STOP_CONTINUATION_CAP: u32 = 8;
 
+/// How many hook commands lead to this process. A hook command gets the next
+/// number, and an `omp` it starts, directly or through other programs,
+/// inherits it.
+const HOOK_DEPTH_VAR: &str = "OMP_PLUGIN_HOOK_DEPTH";
+
+/// The depth from which hooks no longer run. The user's own session is 0, so a
+/// hook whose command starts `omp` can lead to sessions 1, 2 and 3; in session
+/// 3 each hook fails without running, under its own failure policy.
+const HOOK_DEPTH_LIMIT: u32 = 3;
+
+/// The hook depth of this process: 0 unless a plugin hook started it. A value
+/// omp did not write counts as the limit.
+#[must_use]
+pub fn inherited_hook_depth() -> u32 {
+	std::env::var_os(HOOK_DEPTH_VAR).map_or(0, |depth| {
+		depth
+			.to_str()
+			.and_then(|depth| depth.parse().ok())
+			.unwrap_or(HOOK_DEPTH_LIMIT)
+	})
+}
+
 /// A plugin hook that could not produce a decision; rendered once into a
 /// `<notice kind=hook>` and never fatal to the turn.
 #[derive(Debug, thiserror::Error)]
@@ -140,6 +162,17 @@ pub enum PluginHookError {
 		/// Environment failure.
 		#[source]
 		source: ClientError,
+	},
+	/// The session was itself started by a chain of plugin hooks.
+	#[error(
+		"plugin `{plugin}` {event} hook did not run, because plugin hooks started this omp through \
+		 {HOOK_DEPTH_LIMIT} levels of hooks"
+	)]
+	TooDeep {
+		/// Plugin id.
+		plugin: Str,
+		/// Hook event.
+		event:  ClaudeHookEvent,
 	},
 	/// The command did not get the event payload; it was terminated and its
 	/// output discarded.
@@ -266,6 +299,8 @@ pub struct PluginHookSession {
 	/// `SubagentStart` runs on its first prompt, and prompt/session events
 	/// stay with the main session.
 	pub subagent:        bool,
+	/// How many plugin hooks lead to this session ([`inherited_hook_depth`]).
+	pub hook_depth:      u32,
 	/// The agent class this kernel runs (`SubagentStart`'s `agent_type`);
 	/// `None` is the default `task` class.
 	pub agent:           Option<crate::subagent::AgentName>,
@@ -446,6 +481,11 @@ impl PluginHookHost {
 			loaded.hook.event == event
 				&& match subject {
 					Subject::Tool(tool) => loaded.hook.matcher.matches_tool(tool),
+					Subject::NestedTool(tool) => {
+						loaded.fails_closed()
+							&& !loaded.hook.command.detached
+							&& loaded.hook.matcher.matches_tool(tool)
+					},
 					Subject::Value(value) => loaded.hook.matcher.matches(value),
 					Subject::None => true,
 				}
@@ -601,6 +641,9 @@ impl PluginHookHost {
 		timeout: Duration,
 	) -> Result<Finished, PluginHookError> {
 		let event = loaded.hook.event;
+		if self.session.hook_depth >= HOOK_DEPTH_LIMIT {
+			return Err(PluginHookError::TooDeep { plugin: loaded.plugin.clone(), event });
+		}
 		let start = |source| PluginHookError::Start { plugin: loaded.plugin.clone(), event, source };
 		let _ = std::fs::create_dir_all(&loaded.data);
 		let script = self.script(loaded);
@@ -615,6 +658,7 @@ impl PluginHookHost {
 		] {
 			set.insert(name.to_owned(), value.to_string_lossy().into_owned());
 		}
+		set.insert(HOOK_DEPTH_VAR.to_owned(), (self.session.hook_depth + 1).to_string());
 		let opened = self
 			.client
 			.open_session(&cwd, OpenSessionRequest {
@@ -784,9 +828,15 @@ impl PluginHookHost {
 		if let Some(reason) = self.unguarded(tool) {
 			return deny(reason);
 		}
+		let nested = call.origin == CallOrigin::Eval;
+		let subject = if nested {
+			Subject::NestedTool(tool)
+		} else {
+			Subject::Tool(tool)
+		};
 		let input = ToolInput::of(tool, &call.args, &self.session.project_root);
 		let effects = self
-			.run_all(ClaudeHookEvent::PreToolUse, Subject::Tool(tool), EventFields::PreTool {
+			.run_all(ClaudeHookEvent::PreToolUse, subject, EventFields::PreTool {
 				tool_name:   claude_tool_name(tool),
 				tool_input:  input,
 				tool_use_id: &call.call_id,
@@ -794,8 +844,9 @@ impl PluginHookHost {
 			.await;
 		self.publish(&effects);
 		// PreToolUse context lands next to the tool result: the mailbox is
-		// drained into the turn before the next inference.
-		for effect in &effects {
+		// drained into the turn before the next inference. A nested call has no
+		// result of its own there.
+		for effect in effects.iter().filter(|_| !nested) {
 			for body in &effect.context {
 				self.post(Up::Env(EnvEvent::CustomMessage(hook_message(&effect.plugin, body))));
 			}
@@ -806,7 +857,17 @@ impl PluginHookHost {
 		}
 		effects
 			.into_iter()
-			.find_map(|effect| effect.block)
+			.find_map(|effect| {
+				let HookEffect { plugin, block, .. } = effect;
+				// The cell sees only this text.
+				block.map(|reason| {
+					if nested && !reason.contains(plugin.as_str()) {
+						sf!("PreToolUse hook of plugin `{plugin}`: {reason}")
+					} else {
+						reason
+					}
+				})
+			})
 			.map_or_else(NativeReply::defer, deny)
 	}
 
@@ -1442,6 +1503,9 @@ fn render(error: &PluginHookError) -> Str {
 enum Subject<'a> {
 	/// An omp tool family (tool events).
 	Tool(&'a str),
+	/// The tool family of a call that a cell makes: only hooks that must
+	/// succeed judge it.
+	NestedTool(&'a str),
 	/// A session source or compaction trigger.
 	Value(&'a str),
 	/// Events without matcher support.
@@ -1927,6 +1991,8 @@ struct ToolCallView {
 	target:  TargetView,
 	#[serde(default)]
 	args:    JsonValue,
+	#[serde(default)]
+	origin:  CallOrigin,
 }
 
 #[derive(Deserialize, Serialize)]

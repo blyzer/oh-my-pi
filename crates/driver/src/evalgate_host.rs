@@ -315,6 +315,15 @@ where
 		self.inner.release_eval_owner();
 	}
 
+	async fn authorize_call(
+		&self,
+		identity: omp_tool::ToolIdentity,
+		args: Json,
+		rules: &omp_contract::eval_bridge::NestedRules<'_>,
+	) -> Result<(omp_tool::ToolIdentity, Json), BridgeHostError> {
+		self.inner.authorize_call(identity, args, rules).await
+	}
+
 	fn completion_available(&self) -> bool {
 		self.inner.completion_available()
 	}

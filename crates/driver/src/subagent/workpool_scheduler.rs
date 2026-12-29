@@ -873,18 +873,77 @@ impl Drop for SchedulerRegistry {
 	}
 }
 
+/// Judges the tool calls that a session's `eval` cells make, through the same
+/// decision as the model's own calls
+/// ([`omp_contract::LifecycleHooks::authorize_call`]).
+#[derive(Clone)]
+pub struct NestedCallAuthority {
+	hooks:      omp_contract::LifecycleHooks,
+	registry:   Arc<omp_tool::Registry>,
+	session_id: Str,
+}
+
+impl NestedCallAuthority {
+	/// Judges for session `session_id` with its `hooks`.
+	#[must_use]
+	pub const fn new(
+		hooks: omp_contract::LifecycleHooks,
+		registry: Arc<omp_tool::Registry>,
+		session_id: Str,
+	) -> Self {
+		Self { hooks, registry, session_id }
+	}
+
+	async fn authorize(
+		&self,
+		identity: omp_tool::ToolIdentity,
+		args: Json,
+		rules: &omp_contract::eval_bridge::NestedRules<'_>,
+	) -> Result<(omp_tool::ToolIdentity, Json), omp_contract::eval_bridge::BridgeHostError> {
+		use omp_contract::{AuthorizedCall, CallOrigin, CallRefusal, CallRequest};
+
+		let tool = identity.name.clone();
+		let refused = |reason| omp_contract::eval_bridge::BridgeHostError::HookRefused {
+			tool: tool.clone(),
+			reason,
+		};
+		let call_id = sf!("eval-{}", omp_core::Ulid::generate());
+		let call = CallRequest {
+			origin: CallOrigin::Eval,
+			session_id: self.session_id.as_str(),
+			turn_id: "turn",
+			call_id: call_id.as_str(),
+			identity,
+			args,
+			raw_args: None,
+		};
+		match self.hooks.authorize_call(&self.registry, call, rules).await {
+			Ok(AuthorizedCall { identity, args, approvals }) if approvals.is_empty() => {
+				Ok((identity, args))
+			},
+			Ok(_) => Err(refused(Str::new_static(
+				"a hook asked for an approval, which a nested call cannot open",
+			))),
+			Err(CallRefusal::Rules { denial, .. }) => Err(denial),
+			Err(CallRefusal::Hook(reason)) => Err(refused(reason)),
+		}
+	}
+}
+
 /// Minimal parent capability owner used by production compositions whose
 /// completion/agent helpers are not installed. Workpool is layered over this
 /// host without granting a second session authority.
 pub struct WorkpoolSessionHost {
-	cwd: std::path::PathBuf,
+	cwd:       std::path::PathBuf,
+	authority: NestedCallAuthority,
 }
 
 impl WorkpoolSessionHost {
-	/// Captures the environment-authorized project directory.
+	/// Captures the environment-authorized project directory and what judges
+	/// the session's nested tool calls.
 	#[must_use]
-	pub fn new(cwd: std::path::PathBuf) -> Self {
-		Self { cwd }
+	pub const fn new(cwd: std::path::PathBuf, authority: NestedCallAuthority) -> Self {
+		Self { cwd, authority }
 	}
 }
 
@@ -900,6 +959,15 @@ impl omp_contract::eval_bridge::ParentSessionHost for WorkpoolSessionHost {
 			cwd:              self.cwd.clone(),
 			local_roots_json: None,
 		})
+	}
+
+	async fn authorize_call(
+		&self,
+		identity: omp_tool::ToolIdentity,
+		args: Json,
+		rules: &omp_contract::eval_bridge::NestedRules<'_>,
+	) -> Result<(omp_tool::ToolIdentity, Json), omp_contract::eval_bridge::BridgeHostError> {
+		self.authority.authorize(identity, args, rules).await
 	}
 
 	fn completion_available(&self) -> bool {
@@ -987,6 +1055,15 @@ where
 	fn release_eval_owner(&self) {
 		self.scheduler.release_owner();
 		self.inner.release_eval_owner();
+	}
+
+	async fn authorize_call(
+		&self,
+		identity: omp_tool::ToolIdentity,
+		args: Json,
+		rules: &omp_contract::eval_bridge::NestedRules<'_>,
+	) -> Result<(omp_tool::ToolIdentity, Json), omp_contract::eval_bridge::BridgeHostError> {
+		self.inner.authorize_call(identity, args, rules).await
 	}
 
 	fn completion_available(&self) -> bool {
