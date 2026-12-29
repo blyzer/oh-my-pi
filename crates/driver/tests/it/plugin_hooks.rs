@@ -437,6 +437,59 @@ async fn pre_tool_use_exit_2_blocks_the_mapped_tool_with_stderr_as_the_reason() 
 	assert_eq!(input["session_id"], "hooks");
 }
 
+/// The hook's input is sent, and ends, before the environment gets to its
+/// command.
+#[tokio::test]
+async fn a_pre_tool_use_hook_reads_input_sent_before_its_command_starts() {
+	let fixture = Fixture::new(
+		r#"{"hooks":{"PreToolUse":[{"matcher":"Bash","hooks":[{"type":"command","timeout":60,
+			"command":"cat > \"$CLAUDE_PLUGIN_DATA/pre.json\"; echo 'read and refused' >&2; exit 2"}]}]}}"#,
+		true,
+	)
+	.approved();
+	let harness = fixture.harness(BASH, Kind::default()).await;
+	harness
+		.environment
+		.exec_host()
+		.start_next_run_after_its_input();
+	let outcome = harness.turn().await;
+	assert!(!fixture.root.join("marker.txt").exists(), "the blocked bash never ran");
+	assert!(outcome.journal.contains("read and refused"), "{}", outcome.journal);
+	let input = json(&read(&fixture.plugin_data().join("pre.json")));
+	assert_eq!(input["tool_input"]["command"], BASH);
+}
+
+/// Without its input a hook could only wait for its timeout.
+#[tokio::test]
+async fn a_hook_that_does_not_get_its_input_fails_at_once() {
+	let fixture = Fixture::new(
+		r#"{"hooks":{"PreToolUse":[{"matcher":"Bash","hooks":[{"type":"command","timeout":600,
+			"command":"cat; exit 2"}]}]}}"#,
+		true,
+	)
+	.approved();
+	let harness = fixture.harness(BASH, Kind::default()).await;
+	harness.environment.exec_host().refuse_next_input();
+	let outcome = harness.turn().await;
+	assert!(outcome.journal.contains("hook did not get its input"), "{}", outcome.journal);
+	assert!(!outcome.journal.contains("timed out"), "{}", outcome.journal);
+}
+
+/// More input than a pipe holds, for a hook that reads none of it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_hook_that_does_not_read_its_input_still_blocks() {
+	let fixture = Fixture::new(
+		r#"{"hooks":{"PreToolUse":[{"matcher":"Bash","hooks":[{"type":"command","timeout":60,
+			"command":"echo 'refused unread' >&2; exit 2"}]}]}}"#,
+		true,
+	)
+	.approved();
+	let command = format!("{BASH}; : {}", "x".repeat(300_000));
+	let outcome = fixture.run(&command).await;
+	assert!(!fixture.root.join("marker.txt").exists(), "the blocked bash never ran");
+	assert!(outcome.journal.contains("refused unread"), "the hook's own verdict counts");
+}
+
 #[tokio::test]
 async fn pre_tool_use_json_decision_block_blocks_the_mapped_tool() {
 	let fixture = Fixture::new(
@@ -677,7 +730,7 @@ async fn session_end_runs_once_at_the_end_with_its_payload_and_cannot_outlive_th
 #[tokio::test]
 async fn a_switch_ends_the_session_as_clear_and_the_host_follows_the_next_session() {
 	let fixture = Fixture::new(
-		r#"{"hooks":{"SessionEnd":[{"hooks":[{"type":"command",
+		r#"{"hooks":{"SessionEnd":[{"hooks":[{"type":"command","timeout":60,
 			"command":"cat >> \"$CLAUDE_PLUGIN_DATA/ends.jsonl\"; echo >> \"$CLAUDE_PLUGIN_DATA/ends.jsonl\""}]}]}}"#,
 		true,
 	)
@@ -694,13 +747,13 @@ async fn a_switch_ends_the_session_as_clear_and_the_host_follows_the_next_sessio
 	lifecycle
 		.session_switch(&next, &harness.session, Some(SwitchReason::Resume))
 		.await;
-	let ends = read(&fixture.plugin_data().join("ends.jsonl"));
-	let ends = ends
+	let written = read(&fixture.plugin_data().join("ends.jsonl"));
+	let ends = written
 		.lines()
 		.filter(|line| !line.trim().is_empty())
 		.map(json)
 		.collect::<Vec<_>>();
-	assert_eq!(ends.len(), 2, "{ends:?}");
+	assert_eq!(ends.len(), 2, "the file as it is: {written:?}");
 	assert_eq!(ends[0]["reason"], "clear", "`/new` is Claude Code's `/clear`");
 	assert_eq!(ends[0]["session_id"], "hooks");
 	assert_eq!(ends[1]["reason"], "resume");
@@ -974,12 +1027,14 @@ async fn session_start_runs_on_every_start_with_the_source_that_started_it() {
 #[tokio::test]
 async fn a_finished_print_run_ends_its_session_as_other() {
 	let fixture = Fixture::new(
-		r#"{"hooks":{"SessionEnd":[{"matcher":"other","hooks":[{"type":"command",
+		r#"{"hooks":{"SessionEnd":[{"matcher":"other","hooks":[{"type":"command","timeout":60,
 			"command":"cat > \"$CLAUDE_PLUGIN_DATA/end.json\""}]}]}}"#,
 		true,
 	)
 	.approved();
-	let harness = fixture.harness(BASH, Kind::default()).await;
+	let harness = fixture
+		.harness(BASH, Kind { shutdown_budget: None, ..Kind::default() })
+		.await;
 	harness
 		.lifecycle()
 		.session_shutdown(&SessionShutdown::new(&harness.session, ShutdownReason::Completed))

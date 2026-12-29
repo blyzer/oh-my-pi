@@ -78,7 +78,7 @@ use omp_ext::{
 use omp_proto::{
 	env::v1::{
 		CloseSessionRequest, EnvironmentDelta, ExecOutcome, ExecRequest, OpenSessionRequest,
-		OutputChannel, Script,
+		OutputChannel, ProtocolErrorCode, Script,
 	},
 	toolhost::v1::HookEventId,
 };
@@ -116,6 +116,18 @@ pub enum PluginHookError {
 	/// The environment could not open a shell session or start the command.
 	#[error("plugin `{plugin}` {event} hook could not start")]
 	Start {
+		/// Plugin id.
+		plugin: Str,
+		/// Hook event.
+		event:  ClaudeHookEvent,
+		/// Environment failure.
+		#[source]
+		source: ClientError,
+	},
+	/// The command did not get the event payload; it was terminated and its
+	/// output discarded.
+	#[error("plugin `{plugin}` {event} hook did not get its input")]
+	Input {
 		/// Plugin id.
 		plugin: Str,
 		/// Hook event.
@@ -476,10 +488,20 @@ impl PluginHookHost {
 			.await
 		{
 			Ok(mut run) => {
-				// Dropping the run on timeout tears the command's process
-				// groups down TERM-then-KILL in the environment.
+				// Dropping the run on timeout, or when its input fails, tears the
+				// command's process groups down TERM-then-KILL in the environment.
 				match tokio::time::timeout(timeout, drive(&self.client, &mut run, input)).await {
-					Ok(result) => result.map_err(start),
+					Ok(Err(DriveError::Input(source))) => {
+						tracing::warn!(
+							plugin = %loaded.plugin,
+							%event,
+							error = &source as &dyn std::error::Error,
+							"plugin hook ended because it did not get its input"
+						);
+						Err(PluginHookError::Input { plugin: loaded.plugin.clone(), event, source })
+					},
+					Ok(Err(DriveError::Run(source))) => Err(start(source)),
+					Ok(Ok(finished)) => Ok(finished),
 					Err(_) => {
 						Err(PluginHookError::TimedOut { plugin: loaded.plugin.clone(), event, timeout })
 					},
@@ -1215,6 +1237,13 @@ struct Finished {
 	stderr:  Vec<u8>,
 }
 
+/// Why a command has no exit status to read.
+enum DriveError {
+	Run(ClientError),
+	/// The command still waits for its input, or has only a part of it.
+	Input(ClientError),
+}
+
 /// Reads the command's events to its exit while stdin is written out of
 /// band: a hook that never reads stdin (or exits first) must not fail the
 /// event stream, and a large payload must not stall output.
@@ -1222,21 +1251,58 @@ async fn drive(
 	client: &EnvClient,
 	run: &mut omp_env::ExecRun,
 	input: Bytes,
-) -> Result<Finished, ClientError> {
+) -> Result<Finished, DriveError> {
 	let (started_tx, started_rx) = flume::bounded::<Bytes>(1);
 	let writer = async {
 		// The reader drops the sender without an id when the command never
 		// started; there is then nothing to write to.
-		if let Ok(exec) = started_rx.recv_async().await {
-			let control = client.active_exec_control(exec);
-			if control.stdin(input).await.is_ok() {
-				let _ = control.eof().await;
-			}
+		let Ok(exec) = started_rx.recv_async().await else {
+			return Ok(());
+		};
+		let control = client.active_exec_control(exec);
+		let sent = async {
+			control.stdin(input).await?;
+			control.eof().await
+		};
+		match sent.await {
+			Ok(_) => Ok(()),
+			Err(error) if is_unread(&error) => {
+				tracing::debug!(
+					error = &error as &dyn std::error::Error,
+					"plugin hook did not read its input"
+				);
+				Ok(())
+			},
+			Err(error) => Err(error),
 		}
 	};
 	let reader = read_events(run, started_tx);
-	let ((), finished) = tokio::join!(writer, reader);
-	finished
+	tokio::pin!(writer, reader);
+	tokio::select! {
+		biased;
+		finished = &mut reader => {
+			// The hook ended by itself, whatever became of its input.
+			let _ = writer.await;
+			finished
+		},
+		written = &mut writer => {
+			written.map_err(DriveError::Input)?;
+			reader.await
+		},
+	}
+	.map_err(DriveError::Run)
+}
+
+/// Whether input failed only because the command has ended or closed its stdin.
+/// Its exit status counts all the same.
+fn is_unread(error: &ClientError) -> bool {
+	let ClientError::Protocol(error) = error else {
+		return false;
+	};
+	matches!(
+		ProtocolErrorCode::try_from(error.code),
+		Ok(ProtocolErrorCode::NotFound | ProtocolErrorCode::PreconditionFailed)
+	)
 }
 
 async fn read_events(

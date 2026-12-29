@@ -317,6 +317,8 @@ struct HostInner {
 	devices:                Mutex<Option<Arc<crate::devices_host::DynHost>>>,
 	tool_device_gate:       Mutex<Option<SessionDeviceGate>>,
 	output_store:           Mutex<Option<BlobStore>>,
+	#[cfg(any(test, feature = "test-support"))]
+	input_gate:             InputGate,
 	persistence:            Mutex<Option<ProcessPersistence>>,
 	next_order:             AtomicU64,
 	sandbox:                Mutex<Option<SandboxConfig>>,
@@ -504,6 +506,26 @@ struct WorkspaceEnvironment {
 enum InputSink {
 	Pipe(io::PipeWriter),
 	Pty(fs::File),
+}
+
+/// The other end of an [`InputSink`], for the programs of the run.
+enum InputSource {
+	Pipe(io::PipeReader),
+	Pty {
+		/// What the programs write to the terminal.
+		output:   fd::OwnedFd,
+		terminal: fs::File,
+	},
+}
+
+/// Lets a test act at a point that is otherwise too short to hit.
+#[cfg(any(test, feature = "test-support"))]
+#[derive(Default)]
+struct InputGate {
+	hold_next:   AtomicBool,
+	refuse_next: AtomicBool,
+	/// The input has ended, or was refused.
+	settled:     Notify,
 }
 
 struct SpawnBook {
@@ -857,6 +879,8 @@ struct SessionCommand {
 	environment: Option<EnvironmentDelta>,
 	timeout: Option<Duration>,
 	pty: Option<PtySpec>,
+	/// Taken by the first attempt. A rerun opens an input of its own.
+	input: Arc<Mutex<Option<InputSource>>>,
 	control: Arc<RunControl>,
 	cancel_rx: Receiver<CancelRequest>,
 	events: flume::Sender<ExecEvent>,
@@ -894,23 +918,25 @@ impl ExecHost {
 	pub fn new() -> Self {
 		Self {
 			inner: Arc::new(HostInner {
-				next_id:                AtomicU64::new(1),
-				next_revision:          AtomicU64::new(1),
-				sessions:               Mutex::new(HashMap::new()),
-				runs:                   Mutex::new(HashMap::new()),
-				final_cwds:             Mutex::new(HashMap::new()),
-				processes:              Mutex::new(HashMap::new()),
-				starting:               Mutex::new(HashMap::new()),
-				environment:            Mutex::new(read_workspace_environment()),
-				forge_cache:            Mutex::new(None),
-				devices:                Mutex::new(None),
-				tool_device_gate:       Mutex::new(None),
-				output_store:           Mutex::new(None),
-				persistence:            Mutex::new(None),
-				next_order:             AtomicU64::new(1),
-				sandbox:                Mutex::new(None),
-				document_note:          Mutex::new(None),
-				extra_builtins:         Mutex::new(Arc::from([])),
+				next_id: AtomicU64::new(1),
+				next_revision: AtomicU64::new(1),
+				sessions: Mutex::new(HashMap::new()),
+				runs: Mutex::new(HashMap::new()),
+				final_cwds: Mutex::new(HashMap::new()),
+				processes: Mutex::new(HashMap::new()),
+				starting: Mutex::new(HashMap::new()),
+				environment: Mutex::new(read_workspace_environment()),
+				forge_cache: Mutex::new(None),
+				devices: Mutex::new(None),
+				tool_device_gate: Mutex::new(None),
+				output_store: Mutex::new(None),
+				#[cfg(any(test, feature = "test-support"))]
+				input_gate: InputGate::default(),
+				persistence: Mutex::new(None),
+				next_order: AtomicU64::new(1),
+				sandbox: Mutex::new(None),
+				document_note: Mutex::new(None),
+				extra_builtins: Mutex::new(Arc::from([])),
 				sandbox_approval_route: Mutex::new(None),
 			}),
 		}
@@ -1631,9 +1657,12 @@ impl ExecHost {
 			pids:    Mutex::new(Vec::new()),
 			session: Some(session.process_scope.clone()),
 		});
+		// The caller may send input as soon as it knows the run, which is before
+		// the session gets to it.
+		let (sink, input) = open_input(session.pty.as_ref())?;
 		let control = Arc::new(RunControl {
 			cancel_tx,
-			input: Mutex::new(None),
+			input: Mutex::new(Some(sink)),
 			end: Arc::new(RunEnd::new(spawns.clone())),
 			spawns,
 			finished: AtomicBool::new(false),
@@ -1648,6 +1677,7 @@ impl ExecHost {
 			environment,
 			timeout,
 			pty: session.pty,
+			input: Arc::new(Mutex::new(Some(input))),
 			control: control.clone(),
 			cancel_rx,
 			events: events_tx,
@@ -1688,7 +1718,42 @@ impl ExecHost {
 	/// Writes input or closes stdin for a running command.
 	pub fn stdin(&self, exec: &[u8], data: Option<&[u8]>) -> Result<(), ExecError> {
 		let control = self.run(exec)?;
-		write_input(&control, data)
+		#[cfg(any(test, feature = "test-support"))]
+		if self
+			.inner
+			.input_gate
+			.refuse_next
+			.swap(false, Ordering::AcqRel)
+		{
+			return Err(ExecError::Io(io::Error::other("refused by a test")));
+		}
+		let written = write_input(&control, data);
+		#[cfg(any(test, feature = "test-support"))]
+		if data.is_none() || written.is_err() {
+			self.inner.input_gate.settled.notify_one();
+		}
+		written
+	}
+
+	/// Holds the next run just before it starts, until its input has ended or
+	/// was refused.
+	#[cfg(any(test, feature = "test-support"))]
+	pub fn start_next_run_after_its_input(&self) {
+		self
+			.inner
+			.input_gate
+			.hold_next
+			.store(true, Ordering::Release);
+	}
+
+	/// Makes the next input fail, as if the host could not write it.
+	#[cfg(any(test, feature = "test-support"))]
+	pub fn refuse_next_input(&self) {
+		self
+			.inner
+			.input_gate
+			.refuse_next
+			.store(true, Ordering::Release);
 	}
 
 	/// Sends a named signal to all process groups owned by a command.
@@ -3139,17 +3204,33 @@ async fn run_session_command(
 		namespace.or_else(|| Some((sandbox.mount_note()?, NetworkMarkerScan::for_mounts())))
 	});
 	let (refusal_note, refusal_scan) = refusal.unzip();
-	let setup = setup_io(
-		command.pty.as_ref(),
-		command.control.clone(),
-		command.exec.clone(),
-		command.events.clone(),
-		command.output.clone(),
-		command.sequence.clone(),
-		sandbox_active,
-		network.is_some(),
-		refusal_scan,
+	#[cfg(any(test, feature = "test-support"))]
+	if let Some(host) = command.host.upgrade()
+		&& host.input_gate.hold_next.swap(false, Ordering::AcqRel)
+	{
+		host.input_gate.settled.notified().await;
+	}
+	let input = command.input.lock().take();
+	let input = input.map_or_else(
+		|| {
+			let (sink, input) = open_input(command.pty.as_ref())?;
+			*command.control.input.lock() = Some(sink);
+			Ok(input)
+		},
+		Ok,
 	);
+	let setup = input.and_then(|input| {
+		setup_io(
+			input,
+			command.exec.clone(),
+			command.events.clone(),
+			command.output.clone(),
+			command.sequence.clone(),
+			sandbox_active,
+			network.is_some(),
+			refusal_scan,
+		)
+	});
 	let Ok((mut params, mut readers, sequencer)) = setup else {
 		finish_session_command(
 			&command,
@@ -3996,9 +4077,42 @@ fn write_input(control: &RunControl, data: Option<&[u8]>) -> Result<(), ExecErro
 	Ok(())
 }
 
+/// Writes into a closed pipe or terminal surface as `EPIPE` instead of raising
+/// `SIGPIPE`. The in-process shell writes builtin output on host threads; a
+/// capped/cancelled reader must never kill the daemon.
+#[cfg(target_os = "macos")]
+fn without_sigpipe(file: &impl fd::AsRawFd) {
+	// SAFETY: fcntl on an open descriptor with no memory arguments. 73 is
+	// `F_SETNOSIGPIPE`, absent from `libc`.
+	unsafe {
+		libc::fcntl(file.as_raw_fd(), 73, 1);
+	}
+}
+
+/// Opens the input of a run, which holds what is written until it is read.
+fn open_input(pty: Option<&PtySpec>) -> Result<(InputSink, InputSource), ExecError> {
+	let Some(pty) = pty else {
+		let (read, write) = io::pipe()?;
+		#[cfg(target_os = "macos")]
+		without_sigpipe(&write);
+		return Ok((InputSink::Pipe(write), InputSource::Pipe(read)));
+	};
+	let winsize = nix::pty::Winsize {
+		ws_row:    clamp_u16(pty.rows),
+		ws_col:    clamp_u16(pty.columns),
+		ws_xpixel: 0,
+		ws_ypixel: 0,
+	};
+	let opened = nix::pty::openpty(Some(&winsize), None).map_err(errno_io)?;
+	#[cfg(target_os = "macos")]
+	without_sigpipe(&opened.master);
+	let output = opened.master.as_fd().try_clone_to_owned()?;
+	let source = InputSource::Pty { output, terminal: fs::File::from(opened.slave) };
+	Ok((InputSink::Pty(fs::File::from(opened.master)), source))
+}
+
 fn setup_io(
-	pty: Option<&PtySpec>,
-	control: Arc<RunControl>,
+	input: InputSource,
 	exec: Bytes,
 	events: flume::Sender<ExecEvent>,
 	output: Arc<Mutex<OutputCapture>>,
@@ -4019,74 +4133,48 @@ fn setup_io(
 		network_scan: scan_network_markers.then(NetworkMarkerScan::new),
 		refusal_scan,
 	}));
-	if let Some(pty) = pty {
-		let winsize = nix::pty::Winsize {
-			ws_row:    clamp_u16(pty.rows),
-			ws_col:    clamp_u16(pty.columns),
-			ws_xpixel: 0,
-			ws_ypixel: 0,
-		};
-		let opened = nix::pty::openpty(Some(&winsize), None).map_err(errno_io)?;
-		#[cfg(target_os = "macos")]
-		// SAFETY: fcntl on an owned, open descriptor with no memory arguments.
-		unsafe {
-			libc::fcntl(fd::AsRawFd::as_raw_fd(&opened.master), 73, 1);
-		}
-		let master_read = opened.master.as_fd().try_clone_to_owned()?;
-		let master_write = fs::File::from(opened.master);
-		let slave = fs::File::from(opened.slave);
-		params.set_fd(OpenFiles::STDIN_FD, OpenFile::from(slave.try_clone()?));
-		params.set_fd(OpenFiles::STDOUT_FD, OpenFile::from(slave.try_clone()?));
-		params.set_fd(OpenFiles::STDERR_FD, OpenFile::from(slave));
-		*control.input.lock() = Some(InputSink::Pty(master_write));
-		let reader = spawn_reader(master_read, stopped, OutputChannel::Pty, exec, sequencer.clone());
-		Ok((params, OutputReaders { tasks: vec![reader], stop }, sequencer))
-	} else {
-		let (stdin_read, stdin_write) = io::pipe()?;
-		let (stdout_read, stdout_write) = io::pipe()?;
-		let (stderr_read, stderr_write) = io::pipe()?;
-		#[cfg(target_os = "macos")]
-		for fd in [
-			fd::AsRawFd::as_raw_fd(&stdin_write),
-			fd::AsRawFd::as_raw_fd(&stdout_write),
-			fd::AsRawFd::as_raw_fd(&stderr_write),
-		] {
-			// `F_SETNOSIGPIPE` (73, absent from `libc`): writes into a closed pipe
-			// surface as `EPIPE` instead of raising `SIGPIPE`. The in-process shell
-			// writes builtin output on host threads; a capped/cancelled reader must
-			// never kill the daemon.
-			// SAFETY: fcntl on an owned, open descriptor with no memory arguments.
-			unsafe {
-				libc::fcntl(fd, 73, 1);
+	match input {
+		InputSource::Pty { output, terminal } => {
+			params.set_fd(OpenFiles::STDIN_FD, OpenFile::from(terminal.try_clone()?));
+			params.set_fd(OpenFiles::STDOUT_FD, OpenFile::from(terminal.try_clone()?));
+			params.set_fd(OpenFiles::STDERR_FD, OpenFile::from(terminal));
+			let reader = spawn_reader(output, stopped, OutputChannel::Pty, exec, sequencer.clone());
+			Ok((params, OutputReaders { tasks: vec![reader], stop }, sequencer))
+		},
+		InputSource::Pipe(stdin_read) => {
+			let (stdout_read, stdout_write) = io::pipe()?;
+			let (stderr_read, stderr_write) = io::pipe()?;
+			#[cfg(target_os = "macos")]
+			for writer in [&stdout_write, &stderr_write] {
+				without_sigpipe(writer);
 			}
-		}
-		params.set_fd(OpenFiles::STDIN_FD, stdin_read.into());
-		params.set_fd(OpenFiles::STDOUT_FD, stdout_write.into());
-		params.set_fd(OpenFiles::STDERR_FD, stderr_write.into());
-		*control.input.lock() = Some(InputSink::Pipe(stdin_write));
-		Ok((
-			params,
-			OutputReaders {
-				tasks: vec![
-					spawn_reader(
-						stdout_read.into(),
-						stopped.clone(),
-						OutputChannel::Stdout,
-						exec.clone(),
-						sequencer.clone(),
-					),
-					spawn_reader(
-						stderr_read.into(),
-						stopped,
-						OutputChannel::Stderr,
-						exec,
-						sequencer.clone(),
-					),
-				],
-				stop,
-			},
-			sequencer,
-		))
+			params.set_fd(OpenFiles::STDIN_FD, stdin_read.into());
+			params.set_fd(OpenFiles::STDOUT_FD, stdout_write.into());
+			params.set_fd(OpenFiles::STDERR_FD, stderr_write.into());
+			Ok((
+				params,
+				OutputReaders {
+					tasks: vec![
+						spawn_reader(
+							stdout_read.into(),
+							stopped.clone(),
+							OutputChannel::Stdout,
+							exec.clone(),
+							sequencer.clone(),
+						),
+						spawn_reader(
+							stderr_read.into(),
+							stopped,
+							OutputChannel::Stderr,
+							exec,
+							sequencer.clone(),
+						),
+					],
+					stop,
+				},
+				sequencer,
+			))
+		},
 	}
 }
 
@@ -8329,6 +8417,8 @@ mod tests {
 	}
 }
 
+#[cfg(all(test, unix))]
+mod input_tests;
 #[cfg(all(test, unix))]
 mod output_end_tests;
 #[cfg(all(test, unix))]

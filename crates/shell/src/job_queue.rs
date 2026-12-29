@@ -84,10 +84,10 @@ impl JobQueue {
 		self.state.lock().unwrap_or_else(PoisonError::into_inner)
 	}
 
-	/// How many jobs wait for a slot.
+	/// How many jobs have a slot or wait for one.
 	#[cfg(test)]
-	pub(crate) fn waiting(&self) -> usize {
-		self.state().waiting()
+	pub(crate) fn len(&self) -> usize {
+		self.state().jobs.len()
 	}
 
 	pub(crate) fn enter(self: &Arc<Self>) -> Ticket {

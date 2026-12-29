@@ -2553,6 +2553,10 @@ pub(in crate::server) async fn send_exec_error(
 		ExecError::StaleProcessGeneration { .. }
 		| ExecError::StaleFinalCwdRevision
 		| ExecError::StaleSessionBuiltins => pb::ProtocolErrorCode::PreconditionFailed,
+		// Nobody reads that input any more, which is up to the program.
+		ExecError::Io(error) if error.kind() == io::ErrorKind::BrokenPipe => {
+			pb::ProtocolErrorCode::PreconditionFailed
+		},
 		ExecError::UnsupportedSignal { signal: _ } | ExecError::UnsupportedShellProfile { .. } => {
 			pb::ProtocolErrorCode::Unsupported
 		},

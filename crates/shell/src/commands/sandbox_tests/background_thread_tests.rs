@@ -369,10 +369,13 @@ async fn jobs_that_never_block_are_not_limited() -> crate::TestResult<()> {
 		let source = SourceInfo::from("(job place test)");
 		time::timeout(TIME_LIMIT, shell.run_string(script, &source, &params)).await??;
 		drop(params);
+		// A job asks for its slot before `&` returns. Whether it has one shows in
+		// the slots: the queue only learns it from the job's first turn. And `last`
+		// is looked for afterwards, so a job that got one and ended is seen too.
 		let queued = shell
 			.job_limits
 			.jobs()
-			.is_some_and(|jobs| jobs.waiting() > 0);
+			.is_some_and(|jobs| jobs.len() > shell.job_limits.taken());
 		let errors = fs::read_to_string(dir.path().join("err"))?;
 		let last = dir.path().join("last").exists();
 		// They end with the session all the same.

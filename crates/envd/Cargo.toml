@@ -11,6 +11,9 @@ readme = "README.md"
 
 [features]
 default = []
+# Exposes switches on `ExecHost` that let another crate's tests act between the
+# start of a run and its input. Adds no dependencies.
+test-support = []
 # Kokoro inside `omp-ai`. The envd `tts` device still requires `cap-media`:
 # `local-tts` alone does not compile `media_tts` or link `omp-audio`.
 local-tts = ["omp-ai/local-tts"]

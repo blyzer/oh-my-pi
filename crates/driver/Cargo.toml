@@ -107,6 +107,7 @@ rand.workspace = true
 regex.workspace = true
 
 [dev-dependencies]
+omp-envd = { workspace = true, features = ["test-support"] }
 omp-tui.workspace = true
 tokio.workspace = true
 tower.workspace = true
