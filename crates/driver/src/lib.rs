@@ -31,6 +31,7 @@ pub mod plugin_commands;
 pub mod plugin_hooks;
 pub mod prompt_input;
 pub mod prompt_templates;
+mod refusal;
 pub mod registry;
 pub mod remote_build;
 pub(crate) mod roster;

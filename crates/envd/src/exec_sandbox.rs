@@ -1220,6 +1220,58 @@ impl ExecSandboxAttempt {
 		}
 	}
 }
+impl ExecSandbox {
+	/// The refused path that a program's own error text names, if this
+	/// sandbox's policy refuses that path as well.
+	///
+	/// The kernel tells no path, so the text is the only source. It counts only
+	/// on a line with the error that a sandbox gives (`EPERM`, `EROFS`):
+	/// `EACCES` comes from ordinary file permissions.
+	pub(crate) fn named_refusal(&self, diagnostic: &[u8], cwd: &Path) -> Option<SandboxDenialFact> {
+		let text = String::from_utf8_lossy(diagnostic);
+		named_paths(&text)
+			.map(|word| cwd.join(word))
+			.find_map(|path| {
+				if self.file_policy.check_read(&path).is_err() {
+					Some(SandboxDenialFact::ReadPath(path))
+				} else if self.file_policy.check_write(&path).is_err() {
+					Some(SandboxDenialFact::WritePath(path))
+				} else {
+					None
+				}
+			})
+	}
+}
+
+/// What a program's error lines name in the place of a path, best guess first:
+/// quoted text, then an absolute path between colons, then a single word. The
+/// first word is the program itself.
+fn named_paths(text: &str) -> impl Iterator<Item = &str> {
+	// GNU programs quote with the typographic pair in a UTF-8 locale.
+	const QUOTES: [char; 5] = ['\'', '"', '`', '\u{2018}', '\u{2019}'];
+
+	text
+		.lines()
+		.filter(|line| {
+			let line = line.to_ascii_lowercase();
+			line.contains("operation not permitted") || line.contains("read-only file system")
+		})
+		.flat_map(|line| {
+			let quoted = line.split(QUOTES).skip(1).step_by(2);
+			let between = line
+				.split(": ")
+				.skip(1)
+				.filter(|part| part.starts_with('/'));
+			let words = line
+				.split(' ')
+				.skip(1)
+				.map(|word| word.trim_matches(QUOTES).trim_end_matches(':'))
+				.filter(|word| !word.contains(QUOTES));
+			quoted.chain(between).chain(words)
+		})
+		.filter(|name| name.contains('/'))
+}
+
 impl PathPolicy for ExecSandboxAttempt {
 	fn check_read(&self, path: &Path) -> Result<(), PathDenied> {
 		self.record_path_denial(self.sandbox.file_policy.check_read(path))
@@ -3768,6 +3820,32 @@ mod tests {
 		)
 		.expect("amended policy");
 		assert!(amended.file_policy.check_read(&denied).is_ok());
+	}
+	#[test]
+	fn an_error_line_names_its_path_and_never_its_program() {
+		for (line, name) in [
+			(
+				"mkdir: cannot create directory \u{2018}/h/.cache\u{2019}: Read-only file system",
+				"/h/.cache",
+			),
+			("/bin/mkdir: /h/a b: Operation not permitted", "/h/a b"),
+			("/bin/sh: 1: cannot create /h/x: Read-only file system", "/h/x"),
+			("/bin/sh: line 1: .git/x: Operation not permitted", ".git/x"),
+			(
+				"fatal: Unable to create '/w/.git/index.lock': Read-only file system",
+				"/w/.git/index.lock",
+			),
+			("OSError: [Errno 30] Read-only file system: '/h/x'", "/h/x"),
+		] {
+			assert_eq!(named_paths(line).next(), Some(name), "{line}");
+		}
+		for line in [
+			// Ordinary file permissions, not a sandbox.
+			"touch: cannot touch '/etc/x': Permission denied",
+			"/usr/bin/tool: Operation not permitted",
+		] {
+			assert_eq!(named_paths(line).next(), None, "{line}");
+		}
 	}
 	#[test]
 	fn missing_configured_roots_are_inactive_not_compile_failures() {

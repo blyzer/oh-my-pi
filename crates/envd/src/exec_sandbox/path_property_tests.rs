@@ -34,6 +34,7 @@ use proptest::{
 	collection::vec,
 	prelude::*,
 	sample::{Index, select},
+	strategy::ValueTree as _,
 	test_runner::{Config, RngSeed, TestCaseResult, TestRunner},
 };
 use tempfile::TempDir;
@@ -960,19 +961,39 @@ fn check_requests(
 	property: impl Fn(&World, &Path, &Judgement) -> TestCaseResult,
 ) {
 	let volume = Volume::new();
-	check(name, &case(), |case| {
-		let world = World::build(&case);
-		for request in &world.requests {
-			// A builtin that changes an entry asks once more without the slashes.
-			let trimmed = trimmed(request);
-			for request in iter::once(request).chain((trimmed != *request).then_some(&trimmed)) {
-				if let Some(judgement) = world.judge(request, &volume) {
-					property(&world, request, &judgement)?;
-				}
+	check(name, &case(), |case| check_case(&case, &volume, &property));
+}
+
+/// Runs `property` for each request of one case.
+fn check_case(
+	case: &Case,
+	volume: &Volume,
+	property: impl Fn(&World, &Path, &Judgement) -> TestCaseResult,
+) -> TestCaseResult {
+	let world = World::build(case);
+	for request in &world.requests {
+		// A builtin that changes an entry asks once more without the slashes.
+		let trimmed = trimmed(request);
+		for request in iter::once(request).chain((trimmed != *request).then_some(&trimmed)) {
+			if let Some(judgement) = world.judge(request, volume) {
+				property(&world, request, &judgement)?;
 			}
 		}
-		Ok(())
-	});
+	}
+	Ok(())
+}
+
+/// An index that picks `position` from a list of `length` entries.
+fn index_of(position: usize, length: usize) -> Index {
+	let mut runner = TestRunner::deterministic();
+	iter::repeat_with(|| {
+		any::<Index>()
+			.new_tree(&mut runner)
+			.expect("an index")
+			.current()
+	})
+	.find(|index| index.index(length) == position)
+	.expect("the iterator has no end")
 }
 
 /// `path` without the slashes at its end.
@@ -1327,6 +1348,40 @@ fn a_denied_file_gets_no_other_name() {
 /// name. The other way round, what may be written and carries none may move.
 #[test]
 fn a_rename_carries_no_denied_entry() {
+	/// The places of the case below: the two top directories, `.git`, the
+	/// directory and its file.
+	const PLACES: usize = 5;
+	/// A request to rename a directory of the writable root that holds a file.
+	/// `deny` adds a rule for that file.
+	fn directory_with_a_file(deny: impl FnOnce(&mut Case, Route)) -> Case {
+		let below_work = |tail| Route {
+			from: index_of(0, PLACES),
+			ups: 0,
+			tail,
+			spellings: Vec::new(),
+			spell_root: false,
+		};
+		let node = |parent, name, kind| Node { parent, name, spelling: Spelling::Same, kind };
+		let mut case = Case {
+			repository: false,
+			nodes:      vec![
+				node(index_of(0, 2), "kilo", Kind::Directory),
+				node(index_of(2, 3), "hooks", Kind::File),
+			],
+			read_deny:  Vec::new(),
+			write_deny: Vec::new(),
+			protected:  Vec::new(),
+			later:      None,
+			requests:   vec![Request {
+				route:          below_work(vec!["kilo"]),
+				noise:          Vec::new(),
+				trailing:       "",
+				by_data_volume: false,
+			}],
+		};
+		deny(&mut case, below_work(vec!["kilo", "hooks"]));
+		case
+	}
 	fn below(path: &Path, found: &mut Vec<Id>) {
 		found.extend(id(path));
 		if fs::symlink_metadata(path).is_ok_and(|entry| entry.is_dir()) {
@@ -1348,7 +1403,7 @@ fn a_rename_carries_no_denied_entry() {
 	let reached = RefCell::new(FastHashMap::<&str, usize>::default());
 	let count =
 		|kind, seen: bool| *reached.borrow_mut().entry(kind).or_default() += usize::from(seen);
-	check_requests("a_rename_carries_no_denied_entry", |world, request, _| {
+	let property = |world: &World, request: &Path, _: &Judgement| {
 		let entry = match named_link(request) {
 			Some((_, link)) => link,
 			None => match walk(request) {
@@ -1395,7 +1450,23 @@ fn a_rename_carries_no_denied_entry() {
 		count("a writable entry that must not be read", writable && unreadable);
 		count("a protected entry", protected);
 		Ok(())
-	});
+	};
+	// The random cases can miss a kind, so each has a fixed case that must reach
+	// it.
+	let volume = Volume::new();
+	for (kind, case) in [
+		("a rename that is admitted", directory_with_a_file(|_, _| {})),
+		(
+			"a writable entry that must not be read",
+			directory_with_a_file(|case, file| case.read_deny.push(file)),
+		),
+		("a protected entry", directory_with_a_file(|case, file| case.write_deny.push(file))),
+	] {
+		let before = reached.borrow().get(kind).copied().unwrap_or_default();
+		check_case(&case, &volume, &property).unwrap_or_else(|error| panic!("{kind}: {error}"));
+		assert_eq!(reached.borrow()[kind], before + 1, "the fixed case for {kind}");
+	}
+	check_requests("a_rename_carries_no_denied_entry", property);
 	let reached = reached.into_inner();
 	println!("{reached:#?}");
 	assert!(

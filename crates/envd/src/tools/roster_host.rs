@@ -1113,7 +1113,7 @@ impl EnvironmentInstall for EnvironmentHost<'_> {
 				Arc::clone(self.resolvers.as_ref().expect("url resolvers")),
 				self.shell_settings.clone(),
 				self.sandbox_settings,
-			),
+			)?,
 			shell_timeout_bounds(self.tool_settings),
 			&snapshot,
 		)

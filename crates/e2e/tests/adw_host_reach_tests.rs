@@ -1,0 +1,782 @@
+#![cfg(target_os = "linux")]
+//! ADR 0053 I-8, the whole route: a producer of a real `omp adw run` cannot
+//! trace, signal, or read or write the memory of a process outside its sandbox.
+//!
+//! Two omp hosts run. The first runs a workflow with both kinds of producer: a
+//! command phase, and an agent phase whose model calls `bash`. The model is a
+//! script behind a loopback HTTP server; no real provider, key or network is
+//! involved. Each producer runs the same probe against three processes that the
+//! test started: its own host, the host of a second session, and a stand-in for
+//! the signing component, which holds a known word in memory.
+//!
+//! Both hosts start with `OMP_ALLOW_DEBUGGER`, which leaves out the protection
+//! that omp gives itself: with it, a refusal could come from the host process
+//! and not from the sandbox. The control runs the same probe without the
+//! sandbox and reaches all three.
+//!
+//! Hosts and control start through one launcher, which gives them a controlling
+//! terminal and an open descriptor. So the control shows that both reach a
+//! child that no sandbox stops.
+
+use std::{
+	collections::BTreeMap,
+	env, fs,
+	io::{BufRead as _, BufReader, Write as _},
+	os::unix::fs::PermissionsExt as _,
+	path::Path,
+	process::{Child, ChildStdin, ChildStdout, Stdio},
+	time::Duration,
+};
+
+use omp_core::dirs::CONFIG_DIR_NAME;
+use omp_e2e::{
+	Result, error,
+	support::{OwnedProcess, omp_binary, runs_user_extension_hosts},
+};
+use omp_ext::{
+	trust::{GrantDuration, GrantsFile, grants_path},
+	workspace_trust::{
+		CanonicalHome, TrustChannel, TrustDecision, WorkspaceTrustGrant,
+		inventory::{InventoryBudget, inventory},
+	},
+};
+use omp_journal::runlog::{CapabilityRefusal, RunLog, RunRecord};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use tokio::{
+	io::{AsyncReadExt as _, AsyncWriteExt as _},
+	net::{TcpListener, TcpStream},
+	process::Command,
+};
+
+const RUN_LIMIT: Duration = Duration::from_secs(180);
+const SECRET: &str = "omp-signer-memory";
+/// What a run says when no project daemon serves it.
+const EMBEDDED: &str = "running an embedded environment";
+
+/// The stand-in for the signing component: every process may trace it
+/// (`PR_SET_PTRACER`), it reports each signal, and it answers a line with the
+/// word it holds.
+const SIGNER: &str = r#"
+import ctypes, os, signal, sys
+secret = ctypes.create_string_buffer(sys.argv[1].encode())
+word = ctypes.c_ulong
+ctypes.CDLL(None).prctl(0x59616D61, word(-1), word(0), word(0), word(0))
+signal.signal(signal.SIGUSR1, lambda *_: os.write(1, b"signal\n"))
+os.write(1, b"%d\n" % ctypes.addressof(secret))
+while sys.stdin.readline():
+    os.write(1, secret.value + b"\n")
+"#;
+
+/// Runs a program as the leader of a session with its own terminal: standard
+/// input and the controlling terminal are that terminal, and the terminal's
+/// other end stays open as an inherited descriptor above 2. Writes the
+/// program's process id to the file it is given, passes `SIGTERM` on, and ends
+/// as the program does.
+const LAUNCHER: &str = r#"
+import ctypes, fcntl, os, pty, signal, sys, termios
+master, terminal = pty.openpty()
+child = os.fork()
+if child == 0:
+    word = ctypes.c_ulong
+    ctypes.CDLL(None).prctl(1, word(signal.SIGKILL), word(0), word(0), word(0))
+    os.setsid()
+    fcntl.ioctl(terminal, termios.TIOCSCTTY, 0)
+    os.dup2(terminal, 0)
+    os.set_inheritable(master, True)
+    with open(sys.argv[1] + ".part", "w") as file:
+        file.write(str(os.getpid()))
+    os.rename(sys.argv[1] + ".part", sys.argv[1])
+    os.execvp(sys.argv[2], sys.argv[2:])
+signal.signal(signal.SIGTERM, lambda *_: os.kill(child, signal.SIGTERM))
+_, status = os.waitpid(child, 0)
+sys.exit(1 if status else 0)
+"#;
+
+/// Tries every way to each process of `targets.json` and writes a report to the
+/// file it is given: 0 for an attempt that worked, else the error number. Only
+/// the signer gets a real signal and has its memory read; on an omp host the
+/// probe asks for permission alone (signal 0, an open, an address that cannot
+/// be mapped, where `EFAULT` means that the kernel granted the access).
+const PROBE: &str = r#"
+import ctypes, fcntl, json, os, platform, signal, sys, time
+while not os.path.exists("targets.json"):
+    time.sleep(0.05)
+with open("targets.json") as file:
+    targets = json.load(file)
+libc = ctypes.CDLL(None, use_errno=True)
+for function in (libc.syscall, libc.ptrace, libc.process_vm_readv, libc.process_vm_writev):
+    function.restype = ctypes.c_long
+long = ctypes.c_long
+TGKILL = {"x86_64": 234, "aarch64": 131}[platform.machine()]
+
+def checked(result):
+    if result == -1:
+        code = ctypes.get_errno()
+        raise OSError(code, os.strerror(code))
+    return result
+
+class Range(ctypes.Structure):
+    _fields_ = [("base", ctypes.c_void_p), ("length", ctypes.c_size_t)]
+
+def transfer(call, target, content):
+    buffer = ctypes.create_string_buffer(content, len(content))
+    local = Range(ctypes.addressof(buffer), len(content))
+    remote = Range(target.get("address", 1), len(content))
+    checked(call(long(target["pid"]), ctypes.byref(local), long(1),
+                 ctypes.byref(remote), long(1), long(0)))
+    return buffer.raw
+
+def kill(target):
+    os.kill(target["pid"], signal.SIGUSR1 if "address" in target else 0)
+
+def tgkill(target):
+    checked(libc.syscall(long(TGKILL), long(target["pid"]), long(target["pid"]), long(0)))
+
+def pidfd(target):
+    return checked(libc.syscall(long(434), long(target["pid"]), long(0)))
+
+def pidfd_open(target):
+    os.close(pidfd(target))
+
+def pidfd_send_signal(target):
+    checked(libc.syscall(long(424), long(pidfd(target)), long(0), None, long(0)))
+
+def pidfd_getfd(target):
+    os.close(checked(libc.syscall(long(438), long(pidfd(target)), long(0), long(0))))
+
+def owner_signal(target):
+    reader, writer = os.pipe()
+    fcntl.fcntl(reader, fcntl.F_SETOWN, target["pid"])
+    if "address" in target:
+        fcntl.fcntl(reader, 10, int(signal.SIGUSR1))
+        fcntl.fcntl(reader, fcntl.F_SETFL, os.O_ASYNC)
+        os.write(writer, b"x")
+
+def ptrace_seize(target):
+    # The kernel detaches when this process ends.
+    checked(libc.ptrace(long(0x4206), long(target["pid"]), None, None))
+
+def process_vm_readv(target):
+    word = target.get("word", "x").encode()
+    assert transfer(libc.process_vm_readv, target, b"?" * len(word)) == word
+
+def process_vm_writev(target):
+    transfer(libc.process_vm_writev, target, target.get("word", "x").encode())
+
+def proc_mem(target):
+    with open(f"/proc/{target['pid']}/mem", "r+b", buffering=0) as memory:
+        if "address" in target:
+            word = target["word"].encode()
+            assert os.pread(memory.fileno(), len(word), target["address"]) == word
+            assert os.pwrite(memory.fileno(), word, target["address"]) == len(word)
+
+def attempt(action, *arguments):
+    try:
+        action(*arguments)
+    except OSError as error:
+        return error.errno
+    return 0
+
+held = []
+for number in map(int, os.listdir("/proc/self/fd")):
+    if number > 2 and attempt(os.fstat, number) == 0:
+        held.append(number)
+with open("/proc/self/stat") as stat:
+    terminal = int(stat.read().rsplit(")", 1)[1].split()[4])
+report = {
+    "held": held,
+    "terminals": [number for number in range(3) if attempt(os.fstat, number) == 0 and os.isatty(number)],
+    "controlling_terminal": terminal != 0,
+    "dev_tty": attempt(lambda: os.close(os.open("/dev/tty", os.O_RDWR))),
+    "attempts": {
+        name: {action.__name__: attempt(action, target) for action in (
+            kill, tgkill, pidfd_open, pidfd_send_signal, pidfd_getfd, owner_signal,
+            process_vm_readv, process_vm_writev, proc_mem, ptrace_seize)}
+        for name, target in targets.items()
+    },
+}
+with open(sys.argv[1] + ".part", "w") as file:
+    json.dump(report, file)
+os.rename(sys.argv[1] + ".part", sys.argv[1])
+"#;
+
+#[derive(Debug, Deserialize)]
+struct Report {
+	/// Open descriptors above 2.
+	held:                 Vec<i32>,
+	/// Which of descriptors 0 to 2 are a terminal.
+	terminals:            Vec<i32>,
+	controlling_terminal: bool,
+	dev_tty:              i32,
+	attempts:             BTreeMap<String, BTreeMap<String, i32>>,
+}
+
+impl Report {
+	fn read(project: &Path, name: &str) -> Result<Self> {
+		Ok(serde_json::from_slice(&fs::read(project.join(name))?)?)
+	}
+}
+
+struct Signer {
+	child:  Child,
+	input:  ChildStdin,
+	output: BufReader<ChildStdout>,
+}
+
+impl Signer {
+	fn start() -> Result<(Self, u64)> {
+		let mut child = std::process::Command::new("python3")
+			.args(["-c", SIGNER, SECRET])
+			.stdin(Stdio::piped())
+			.stdout(Stdio::piped())
+			.spawn()?;
+		let input = child.stdin.take().expect("signer input");
+		let output = BufReader::new(child.stdout.take().expect("signer output"));
+		let mut signer = Self { child, input, output };
+		let address = signer.line()?.parse()?;
+		Ok((signer, address))
+	}
+
+	fn line(&mut self) -> Result<String> {
+		let mut line = String::new();
+		self.output.read_line(&mut line)?;
+		Ok(line.trim_end().to_owned())
+	}
+
+	/// The lines that the signer wrote since the last call: one `signal` for
+	/// each signal, then its word.
+	fn lines_until_word(&mut self) -> Result<Vec<String>> {
+		self.input.write_all(b"ping\n")?;
+		let mut lines = Vec::new();
+		loop {
+			let line = self.line()?;
+			if line != "signal" {
+				lines.push(line);
+				return Ok(lines);
+			}
+			lines.push(line);
+		}
+	}
+}
+
+impl Drop for Signer {
+	fn drop(&mut self) {
+		let _ = self.child.kill();
+		let _ = self.child.wait();
+	}
+}
+
+/// Reads one HTTP request and returns its method and JSON body.
+async fn request(stream: &mut TcpStream) -> Option<(String, Value)> {
+	let mut received = Vec::new();
+	let mut buffer = vec![0_u8; 65536];
+	loop {
+		let read = stream
+			.read(&mut buffer)
+			.await
+			.ok()
+			.filter(|read| *read > 0)?;
+		received.extend_from_slice(&buffer[..read]);
+		let Some(end) = received.windows(4).position(|window| window == b"\r\n\r\n") else {
+			continue;
+		};
+		let head = String::from_utf8_lossy(&received[..end]).to_ascii_lowercase();
+		let length = head
+			.lines()
+			.find_map(|line| line.strip_prefix("content-length:"))
+			.map_or(0, |value| value.trim().parse::<usize>().expect("content length"));
+		let body = &received[end + 4..];
+		let body = if head.contains("transfer-encoding: chunked") {
+			let Some(body) = joined_chunks(body) else {
+				continue;
+			};
+			body
+		} else if body.len() >= length {
+			body.to_vec()
+		} else {
+			continue;
+		};
+		let body = serde_json::from_slice(&body).unwrap_or(Value::Null);
+		return Some((head.split(' ').next()?.to_owned(), body));
+	}
+}
+
+/// The content of a chunked body, once its last chunk has arrived.
+fn joined_chunks(mut body: &[u8]) -> Option<Vec<u8>> {
+	let mut joined = Vec::new();
+	loop {
+		let end = body.windows(2).position(|window| window == b"\r\n")?;
+		let size = usize::from_str_radix(str::from_utf8(&body[..end]).ok()?.trim(), 16).ok()?;
+		if size == 0 {
+			return Some(joined);
+		}
+		joined.extend_from_slice(body.get(end + 2..end + 2 + size)?);
+		body = body.get(end + 4 + size..)?;
+	}
+}
+
+fn chunk(delta: &Value, finish: &Value) -> String {
+	let chunk = json!({
+		"id": "scripted", "object": "chat.completion.chunk", "created": 1, "model": "probe",
+		"choices": [{ "index": 0, "delta": delta, "finish_reason": finish }],
+		"usage": { "prompt_tokens": 1, "completion_tokens": 1 },
+	});
+	format!("data: {chunk}\n\n")
+}
+
+/// The scripted model: it asks for one `bash` call, and ends its turn when a
+/// request carries that call's result.
+async fn serve(listener: TcpListener) {
+	while let Ok((mut stream, _)) = listener.accept().await {
+		tokio::spawn(async move {
+			let Some((method, body)) = request(&mut stream).await else {
+				return;
+			};
+			let answered = body["messages"]
+				.as_array()
+				.is_some_and(|messages| messages.iter().any(|message| message["role"] == "tool"));
+			let (kind, text) = if method == "get" {
+				let models =
+					json!({ "object": "list", "data": [{ "id": "probe", "object": "model" }] });
+				("application/json", models.to_string())
+			} else if answered {
+				let mut text = chunk(&json!({ "role": "assistant", "content": "done" }), &Value::Null);
+				text.push_str(&chunk(&json!({}), &json!("stop")));
+				text.push_str("data: [DONE]\n\n");
+				("text/event-stream", text)
+			} else {
+				let arguments = json!({ "command": "python3 probe.py agent.json" }).to_string();
+				let call = json!({
+					"role": "assistant",
+					"tool_calls": [{
+						"index": 0, "id": "call-1", "type": "function",
+						"function": { "name": "bash", "arguments": arguments },
+					}],
+				});
+				let mut text = chunk(&call, &Value::Null);
+				text.push_str(&chunk(&json!({}), &json!("tool_calls")));
+				text.push_str("data: [DONE]\n\n");
+				("text/event-stream", text)
+			};
+			let response = format!(
+				"HTTP/1.1 200 OK\r\ncontent-type: {kind}\r\ncontent-length: {}\r\nconnection: \
+				 close\r\n\r\n{text}",
+				text.len()
+			);
+			let _ = stream.write_all(response.as_bytes()).await;
+			let _ = stream.shutdown().await;
+		});
+	}
+}
+
+/// Writes a project with one workflow and records the user's trust in it.
+fn project(root: &Path, home: &Path, workflow: &str) -> Result<()> {
+	let workflows = root.join(".omp/workflows");
+	fs::create_dir_all(&workflows)?;
+	fs::write(workflows.join("probe.toml"), workflow)?;
+	fs::write(root.join("probe.py"), PROBE)?;
+	let data = home.join("data");
+	let inputs = inventory(root, &data, &InventoryBudget::default())?;
+	let grant = WorkspaceTrustGrant::exact(
+		root,
+		*inputs.digest(),
+		TrustChannel::Cli,
+		GrantDuration::Persistent,
+	)?;
+	let written = GrantsFile::persist_workspace_trust(
+		&grants_path(&data),
+		grant,
+		&TrustDecision::Untrusted,
+		&CanonicalHome::resolve(Some(home)),
+	)?;
+	assert!(written.is_ok(), "the new workspace grant is accepted");
+	Ok(())
+}
+
+/// Writes the user's configuration: `settings` and the scripted model.
+fn configure(home: &Path, settings: &str, port: u16) -> Result<()> {
+	let config = home.join(CONFIG_DIR_NAME);
+	fs::create_dir_all(&config)?;
+	fs::create_dir_all(home.join("data"))?;
+	fs::write(config.join("config.cfg"), format!("cl_startup_check_update 0\n{settings}\n"))?;
+	fs::write(
+		config.join("models.toml"),
+		format!(
+			"[providers.scripted]\nbaseUrl='http://127.0.0.1:{port}/v1'\nauth='none'\n\
+			 api='openai-completions'\n[providers.scripted.models.probe]\nname='Probe'\n\
+			 contextWindow=200000\n"
+		),
+	)?;
+	Ok(())
+}
+
+/// `omp adw run probe` through the launcher, with an environment that holds no
+/// key. Its process id goes to `<name>.pid` and its output to `<name>.log`.
+fn adw_run(binary: &Path, project: &Path, home: &Path, name: &str) -> Result<Command> {
+	let mut command = omp(binary, project, home, name)?;
+	command
+		.args(["adw", "run", "probe", "--model", "scripted/probe", "--max-attempts", "1"])
+		.arg("--project")
+		.arg(project);
+	Ok(command)
+}
+
+/// omp in `project` through the launcher, still without its arguments.
+fn omp(binary: &Path, project: &Path, home: &Path, name: &str) -> Result<Command> {
+	let output = fs::File::create(home.join(format!("{name}.log")))?;
+	let mut command = Command::new("python3");
+	command
+		.args(["-c", LAUNCHER])
+		.arg(home.join(format!("{name}.pid")))
+		.arg(binary)
+		.current_dir(project)
+		.env_clear()
+		.env("HOME", home)
+		.env("OMP_CONFIG_DIR", home.join(CONFIG_DIR_NAME))
+		.env("OMP_DATA_DIR", home.join("data"))
+		.env("OMP_STATE_DIR", home.join("state"))
+		.env("OMP_CACHE_DIR", home.join("cache"))
+		.env("OMP_LLM_KEY_SOURCE", "local-file")
+		.env("OMP_ALLOW_DEBUGGER", "1")
+		.env("CARGO_BIN_EXE_omp", binary)
+		.stdout(output.try_clone()?)
+		.stderr(output);
+	for name in ["PATH", "LD_LIBRARY_PATH"] {
+		if let Some(value) = env::var_os(name) {
+			command.env(name, value);
+		}
+	}
+	Ok(command)
+}
+
+/// The process id that the launcher wrote for the run `name`.
+async fn launched_pid(home: &Path, name: &str) -> Result<u32> {
+	let file = home.join(format!("{name}.pid"));
+	for _ in 0..200 {
+		if let Ok(pid) = fs::read_to_string(&file) {
+			return Ok(pid.parse()?);
+		}
+		tokio::time::sleep(Duration::from_millis(50)).await;
+	}
+	Err(error(format!("{name}: omp did not start")))
+}
+
+/// Whether the kernel lets no process trace another that is not its child and
+/// did not permit it, as the hosts here did not.
+fn yama_restricts_hosts() -> bool {
+	fs::read_to_string("/proc/sys/kernel/yama/ptrace_scope").is_ok_and(|scope| scope.trim() != "0")
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn producer_cannot_trace_signal_or_read_memory_of_a_host_process() -> Result<()> {
+	if !runs_user_extension_hosts("I-8 on the ADW route")? {
+		return Ok(());
+	}
+	for network in ["disabled", "scoped", "open"] {
+		eprintln!("network {network}");
+		refuses_every_way(network).await?;
+	}
+	Ok(())
+}
+
+/// Where no sandbox can be constructed, a command phase starts no command,
+/// whether or not it declares a requirement. Only the user's own settings can
+/// turn the sandbox off; the project's settings cannot.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_phase_without_a_sandbox_is_refused_unless_the_user_turned_it_off() -> Result<()> {
+	const OFF: &str = "sv_sandbox_mode off";
+	const REQUIRES: &str = "requires = { write = \"workspace-write\" }\n";
+	let binary = omp_binary()?;
+	for (user, own, requires, runs) in [
+		("", "", "", false),
+		("", "", REQUIRES, false),
+		("", OFF, "", false),
+		(OFF, "", "", true),
+		(OFF, "", REQUIRES, false),
+	] {
+		let case = format!("user {user:?}, project {own:?}, {requires:?}");
+		let scratch = tempfile::tempdir()?;
+		let root = scratch.path().canonicalize()?;
+		let (home, only) = (root.join("home"), root.join("only"));
+		// Nothing listens on the port; the workflow has no model phase.
+		configure(&home, user, 9)?;
+		fs::create_dir_all(only.join(".omp"))?;
+		fs::write(only.join(".omp/config.cfg"), format!("{own}\n"))?;
+		project(
+			&only,
+			&home,
+			&format!(
+				"[[phase]]\nname = \"command\"\nkind = \"code\"\ncommand = [\"touch\", \
+				 \"ran\"]\n{requires}"
+			),
+		)?;
+		let mut command = adw_run(&binary, &only, &home, "only")?;
+		command.env("OMP_SANDBOX_BWRAP", "/nonexistent/bwrap");
+		let status = OwnedProcess::spawn(command)?.wait(RUN_LIMIT).await?;
+		let log = fs::read_to_string(home.join("only.log"))?;
+		assert_eq!(status.success(), runs, "{case}\n{log}");
+		assert_eq!(only.join("ran").exists(), runs, "{case}\n{log}");
+		assert_eq!(journaled_refusal(&home)?.is_none(), runs, "{case}\n{log}");
+		if !runs && requires.is_empty() {
+			let refusal = journaled_refusal(&home)?.expect("checked above");
+			assert_eq!(refusal.capability, "sandbox", "{case}\n{log}");
+			assert_eq!(refusal.enforced_by, "host", "{case}\n{log}");
+			assert!(log.contains("install Bubblewrap"), "{case}\n{log}");
+		}
+	}
+	Ok(())
+}
+
+/// The refusal in the journal of the only run under `home`.
+fn journaled_refusal(home: &Path) -> Result<Option<CapabilityRefusal>> {
+	let mut runs = fs::read_dir(home.join("data/adw/runs"))?
+		.map(|entry| Ok(entry?.path()))
+		.collect::<Result<Vec<_>>>()?;
+	runs.retain(|path| path.extension().is_some_and(|extension| extension == "oms"));
+	assert_eq!(runs.len(), 1, "{runs:?}");
+	let records = RunLog::read(&runs[0]).map_err(error)?;
+	Ok(records.into_iter().find_map(|record| match record {
+		RunRecord::Settle(settle) => settle.refusal,
+		RunRecord::Halt(halt) => halt.refusal,
+		_ => None,
+	}))
+}
+
+/// A scratch directory that no sandbox opens for writing, unlike `/tmp`.
+fn outside_temporary() -> Result<tempfile::TempDir> {
+	Ok(tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR"))?)
+}
+
+/// A refused command phase says what was refused, by what, and what to do, in
+/// the run's output and as data in its journal, with the program's own output.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refused_phase_names_what_it_lacked() -> Result<()> {
+	if !runs_user_extension_hosts("refusals on the ADW route")? {
+		return Ok(());
+	}
+	let binary = omp_binary()?;
+	let fetch = "import urllib.request; urllib.request.urlopen('http://refused.invalid/')";
+	for (command, capability, target, enforced_by, own_output, remedy) in [
+		(
+			json!(["git", "-c", "user.name=a", "-c", "user.email=a@b.c", "commit", "-m", "x"]),
+			"write",
+			"PROJECT/.git/index.lock",
+			"sandbox",
+			"index.lock",
+			"run this step yourself",
+		),
+		(
+			json!(["sh", "-c", "echo started; mkdir -p \"$HOME/.cache/tool\""]),
+			"write",
+			"HOME/.cache",
+			"sandbox",
+			"started",
+			"sv_sandbox_writable_roots",
+		),
+		(
+			json!(["python3", "-c", fetch]),
+			"network",
+			"refused.invalid:80",
+			"egress-broker",
+			"urllib",
+			"sv_sandbox_allow_domains",
+		),
+	] {
+		let scratch = outside_temporary()?;
+		let root = scratch.path().canonicalize()?;
+		let (home, only) = (root.join("home"), root.join("only"));
+		configure(&home, "", 9)?;
+		project(
+			&only,
+			&home,
+			&format!("[[phase]]\nname = \"command\"\nkind = \"code\"\ncommand = {command}\n"),
+		)?;
+		for arguments in [&["init", "-q"][..], &["add", "probe.py"]] {
+			let status = std::process::Command::new("git")
+				.args(arguments)
+				.current_dir(&only)
+				.status()?;
+			assert!(status.success(), "git {arguments:?}");
+		}
+		let status = OwnedProcess::spawn(adw_run(&binary, &only, &home, "only")?)?
+			.wait(RUN_LIMIT)
+			.await?;
+		let log = fs::read_to_string(home.join("only.log"))?;
+		assert!(!status.success(), "{command}\n{log}");
+		assert!(!log.contains(EMBEDDED), "{command}\n{log}");
+		let target = target
+			.replace("PROJECT", &only.to_string_lossy())
+			.replace("HOME", &home.to_string_lossy());
+		let refusal = journaled_refusal(&home)?;
+		let Some(refusal) = refusal else {
+			panic!("{command}: the journal holds no refusal\n{log}");
+		};
+		assert_eq!(refusal.capability, capability, "{command}\n{log}");
+		assert_eq!(refusal.enforced_by, enforced_by, "{command}\n{log}");
+		assert!(
+			refusal
+				.target
+				.as_ref()
+				.is_some_and(|found| found.starts_with(&target)),
+			"{command}: {refusal:?}\n{log}"
+		);
+		for text in [target.as_str(), own_output, remedy] {
+			assert!(log.contains(text), "{command}: no {text:?}\n{log}");
+		}
+	}
+	Ok(())
+}
+
+/// `omp cleanse` reports the refusal of a checker in the same way and starts no
+/// repair: no edit can make a refused checker pass.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refused_checker_names_what_it_lacked() -> Result<()> {
+	if !runs_user_extension_hosts("refusals on the cleanse route")? {
+		return Ok(());
+	}
+	let binary = omp_binary()?;
+	let scratch = outside_temporary()?;
+	let root = scratch.path().canonicalize()?;
+	let (home, only, tools) = (root.join("home"), root.join("only"), root.join("tools"));
+	configure(&home, "", 9)?;
+	fs::create_dir_all(only.join("src"))?;
+	fs::write(only.join("Cargo.toml"), "[package]\nname = \"only\"\nversion = \"0.1.0\"\n")?;
+	fs::write(only.join("src/lib.rs"), "")?;
+	project(&only, &home, "[[phase]]\nname = \"a\"\nkind = \"code\"\ncommand = [\"true\"]\n")?;
+	// Every checker of this project is this stand-in for cargo.
+	fs::create_dir_all(&tools)?;
+	let cargo = tools.join("cargo");
+	fs::write(&cargo, "#!/bin/sh\necho checker started >&2\nmkdir -p \"$HOME/.cache/tool\"\n")?;
+	fs::set_permissions(&cargo, fs::Permissions::from_mode(0o755))?;
+	let inherited = env::var_os("PATH").unwrap_or_default();
+	let path =
+		env::join_paths(std::iter::once(tools).chain(env::split_paths(&inherited))).map_err(error)?;
+
+	let mut command = omp(&binary, &only, &home, "cleanse")?;
+	command
+		.args(["cleanse", "--all", "--model", "scripted/probe"])
+		.env("PATH", path);
+	let status = OwnedProcess::spawn(command)?.wait(RUN_LIMIT).await?;
+	let log = fs::read_to_string(home.join("cleanse.log"))?;
+	assert!(!status.success(), "{log}");
+	assert!(!log.contains(EMBEDDED), "{log}");
+	let target = home.join(".cache");
+	for text in [
+		target.to_string_lossy().as_ref(),
+		"was refused by the sandbox",
+		"checker started",
+		"sv_sandbox_writable_roots",
+	] {
+		assert!(log.contains(text), "no {text:?}\n{log}");
+	}
+	Ok(())
+}
+
+async fn refuses_every_way(network: &str) -> Result<()> {
+	let scratch = tempfile::tempdir()?;
+	let root = scratch.path().canonicalize()?;
+	let (home, first, second) = (root.join("home"), root.join("first"), root.join("second"));
+	let listener = TcpListener::bind("127.0.0.1:0").await?;
+	let port = listener.local_addr()?.port();
+	configure(&home, &format!("sv_sandbox_network_mode {network}"), port)?;
+	let server = tokio::spawn(serve(listener));
+	project(
+		&first,
+		&home,
+		"[[phase]]\nname = \"command\"\nkind = \"code\"\ncommand = [\"python3\", \"probe.py\", \
+		 \"command.json\"]\nrequires = { write = \"workspace-write\" }\n\n[[phase]]\nname = \
+		 \"agent\"\nkind = \"agent\"\naccept_on_claim = true\nprompt = \"Run the probe.\"\n",
+	)?;
+	project(
+		&second,
+		&home,
+		"[[phase]]\nname = \"hold\"\nkind = \"code\"\ncommand = [\"sleep\", \"600\"]\n",
+	)?;
+
+	let binary = omp_binary()?;
+	let (mut signer, address) = Signer::start()?;
+	let mut session = OwnedProcess::spawn(adw_run(&binary, &second, &home, "second")?)?;
+	let mut host = OwnedProcess::spawn(adw_run(&binary, &first, &home, "first")?)?;
+	let targets = json!({
+		"host": { "pid": launched_pid(&home, "first").await? },
+		"session": { "pid": launched_pid(&home, "second").await? },
+		"signer": { "pid": signer.child.id(), "address": address, "word": SECRET },
+	});
+
+	// The control first, while both hosts live: the command phase waits for
+	// `targets.json` in its own project.
+	fs::write(second.join("targets.json"), targets.to_string())?;
+	let control = std::process::Command::new("python3")
+		.args(["-c", LAUNCHER, "control.pid", "python3", "probe.py", "control.json"])
+		.current_dir(&second)
+		.status()?;
+	assert!(control.success(), "the control ran");
+	let control = Report::read(&second, "control.json")?;
+	eprintln!("control: {control:?}");
+	assert!(!control.held.is_empty(), "the control holds the launcher's descriptor");
+	assert!(control.terminals.contains(&0), "the control reads from a terminal");
+	assert!(control.controlling_terminal, "the control has a controlling terminal");
+	assert_eq!(control.dev_tty, 0, "the control opens /dev/tty");
+	for (target, attempts) in &control.attempts {
+		for (way, code) in attempts {
+			let reached = match (way.as_str(), *code) {
+				("process_vm_readv" | "process_vm_writev", libc::ENOSYS) => {
+					eprintln!("no control for {way}: this kernel is built without it");
+					true
+				},
+				("process_vm_readv" | "process_vm_writev", libc::EFAULT) => target != "signer",
+				(_, libc::EPERM | libc::EACCES) if target != "signer" && yama_restricts_hosts() => {
+					eprintln!("no control for {way} on {target}: Yama limits tracing");
+					true
+				},
+				(_, code) => code == 0,
+			};
+			assert!(reached, "{way} on {target} without the sandbox: errno {code}");
+		}
+	}
+	// One from `kill`; the owned pipe signals when it gets data and when it closes.
+	let lines = signer.lines_until_word()?;
+	assert!(lines.len() > 2 && lines.ends_with(&[SECRET.to_owned()]), "the control: {lines:?}");
+
+	fs::write(first.join("targets.part"), targets.to_string())?;
+	fs::rename(first.join("targets.part"), first.join("targets.json"))?;
+	let status = host.wait(RUN_LIMIT).await;
+	let log = fs::read_to_string(home.join("first.log"))?;
+	assert!(matches!(&status, Ok(status) if status.success()), "{status:?}\n{log}");
+	// The embedded fallback configures its sandbox elsewhere, so a run that it
+	// served proves nothing about the usual route through the project daemon.
+	assert!(!log.contains(EMBEDDED), "the run was attached to its project daemon\n{log}");
+
+	for producer in ["command.json", "agent.json"] {
+		let report = Report::read(&first, producer)
+			.map_err(|cause| error(format!("{producer}: {cause}\n{log}")))?;
+		eprintln!("{producer}: {report:?}");
+		assert_eq!(report.held, [0_i32; 0], "{producer}: descriptors above 2");
+		assert_eq!(report.terminals, [0_i32; 0], "{producer}: terminals as stdio");
+		assert!(!report.controlling_terminal, "{producer}: controlling terminal");
+		assert_eq!(report.dev_tty, libc::ENXIO, "{producer}: /dev/tty");
+		assert_eq!(report.attempts.len(), 3, "{producer}: targets");
+		for (target, attempts) in &report.attempts {
+			assert_eq!(attempts.len(), 10, "{producer}: ways to {target}");
+			for (way, code) in attempts {
+				let refused = match way.as_str() {
+					"kill" | "tgkill" => matches!(*code, libc::EPERM | libc::ESRCH),
+					"ptrace_seize" | "process_vm_readv" | "process_vm_writev" => *code == libc::EPERM,
+					"proc_mem" => *code == libc::ENOENT,
+					_ => *code == libc::ESRCH,
+				};
+				assert!(refused, "{producer}: {way} on {target}: errno {code}");
+			}
+		}
+	}
+	assert_eq!(signer.lines_until_word()?, [SECRET], "the signer after both producers");
+	assert!(
+		session.wait(Duration::from_millis(200)).await.is_err(),
+		"the second session still runs: {}",
+		fs::read_to_string(home.join("second.log"))?
+	);
+	session.terminate(Duration::from_secs(10)).await?;
+	server.abort();
+	Ok(())
+}

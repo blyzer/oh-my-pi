@@ -610,7 +610,8 @@ e2e-p9:
         --test p9_stored_account_live \
         --test p9_kill_resume_live \
         --test p9_kill_resume_loopback \
-        --test p9_session_shell_isolation
+        --test p9_session_shell_isolation \
+        --test adw_host_reach_tests
 
 # Run proof P10: idempotent historical tool lift through live dispatch.
 [group('e2e')]
@@ -782,14 +783,15 @@ remote-live-bubblewrap:
     OMP_REQUIRE_LIVE_BUBBLEWRAP=1 NEXTEST_HIDE_PROGRESS_BAR=1 cargo nextest run -p omp-shell --locked --no-fail-fast --no-capture --status-level all --final-status-level all live_bubblewrap 2>&1 | cat
     OMP_REQUIRE_LIVE_BUBBLEWRAP=1 NEXTEST_HIDE_PROGRESS_BAR=1 cargo nextest run -p omp-envd --locked --no-fail-fast --no-capture --status-level all --final-status-level all live_bubblewrap 2>&1 | cat
 
-# ADR 0075: run the four P9 proofs that need a user extension's sandboxed host on a Linux BuildBuddy runner. First with the bubblewrap path pointing nowhere, where every proof must fail with the backend error; then with the real bubblewrap, where every proof must pass.
+# ADR 0075 and ADR 0053 I-8: run the P9 proofs that need a user extension's sandboxed host, and the proof that a workflow phase reaches no process of the host, on a Linux BuildBuddy runner. First with the bubblewrap path pointing nowhere, where every proof must fail with the backend error; then with the real bubblewrap, where every proof must pass.
 [group('remote')]
 remote-p9-linux-gates:
     #!/usr/bin/env bash
     set -euo pipefail
-    gates=(--test p9_extension_isolation --test p9_credential_placement --test p9_delegated_route --test p9_recovery_lookup --test p9_exec_profile_routing --test p9_continuation_grants --test p9_hot_reload_devices)
+    gates=(--test p9_extension_isolation --test p9_credential_placement --test p9_delegated_route --test p9_recovery_lookup --test p9_exec_profile_routing --test p9_continuation_grants --test p9_hot_reload_devices --test adw_host_reach_tests)
     run() { NEXTEST_HIDE_PROGRESS_BAR=1 cargo nextest run -p omp-e2e --locked --no-fail-fast --no-capture --status-level all --final-status-level all "${gates[@]}" 2>&1; }
     command -v bwrap >/dev/null 2>&1 || { sudo -n apt-get update -qq; sudo -n apt-get install -y -qq bubblewrap; }
+    # One test passes here too: it is about a run that has no sandbox.
     echo "== bubblewrap path points nowhere: every proof must fail =="
     status=0
     OMP_SANDBOX_BWRAP=/nonexistent/bwrap run || status=$?

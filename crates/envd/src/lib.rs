@@ -67,6 +67,8 @@ mod journal_runtime;
 /// and `codex_app_server`.
 pub mod line_reader;
 #[cfg(test)]
+mod local_backend_tests;
+#[cfg(test)]
 mod loopback_upstream;
 pub mod lsp_settings;
 mod managed_skills;

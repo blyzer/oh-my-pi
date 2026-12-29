@@ -1007,6 +1007,9 @@ impl EnvServer {
 			&shell_settings,
 			workspace_trust,
 		);
+		// `ProjectEnvironment::exec_host` hands this host to a workflow's command
+		// phase, whose posture is read from the same settings.
+		exec.configure_sandbox(&sandbox_settings, &root);
 		host_settings.tools = host_settings
 			.tools
 			.with_workspace_trust(workspace_trust)

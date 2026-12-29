@@ -807,6 +807,14 @@ jobs:
       - name: Run tool source routing check
         run: cargo nextest run --profile ci -p omp-e2e --test tool_sources --locked
 
+      # Without OMP_E2E_HOSTED_BWRAP_LOOPBACK_SKIP this proof fails where Bubblewrap does not work.
+      # Ubuntu 24.04 takes the capabilities that Bubblewrap needs from an unprivileged user
+      # namespace; the setting gives them back, for the rest of this job.
+      - name: Prove that a workflow phase reaches no process of the host
+        run: |
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          cargo nextest run --profile ci -p omp-e2e --test adw_host_reach_tests --locked
+
       # The saved entry also seeds p7_linux, so it carries P7's test binaries.
       - name: Build P7 binaries for the shared cache
         if: github.event_name == 'push' && steps.cargo-cache.outputs.cache-hit != 'true'

@@ -163,7 +163,7 @@ The contract names what a boundary must guarantee for one execution path. It doe
 | I-4 | The path holds no terminal of the operator. | `tty.detach`, built by S3a and claimed by Bubblewrap only. It does not cover descriptors 0 to 2 (5.1a). |
 | I-5 | Containment: every process of the path, descendants included, started inside the boundary. A tool that starts a process outside it breaks the path. | A fact of the dispatch, from the tool roster and the launch route |
 | I-6 | The backend, its version, the operating system and the architecture are recorded. | The dispatch record (10.4) |
-| I-8 | **REQUIRED (owner, fourth form); unproven, so OPEN.** No process of the path can trace, signal, or read or write the memory of a process outside the boundary: the host, the signing component, another session. This includes access through a descriptor that the path inherited. | `proc.isolate`, built by S3a and claimed by Bubblewrap only; inheritance is sealed at the spawn site (5.1a). Not yet requested or recorded on the ADW route. |
+| I-8 | **REQUIRED (owner, fourth form); unproven, so OPEN.** No process of the path can trace, signal, or read or write the memory of a process outside the boundary: the host, the signing component, another session. This includes access through a descriptor that the path inherited. | `proc.isolate`, built by S3a and claimed by Bubblewrap only; inheritance is sealed at the spawn site (5.1a). Not yet requested or recorded on the ADW route. Evidence and proposed verdict for each combination: 5.1a, table of 2026-12-29. |
 | I-7 | Fail closed: a missing capability, a caveat on a required capability, an unknown backend or an unproven combination gives `Unresolved`. | The host check (10.5) |
 
 **Proven.** A combination (operating system, architecture, backend) is proven when the negative tests of section 12 passed live on it, in a recorded run, and a code change that cites that run adds the combination to a table compiled into the host. The table is not a setting. This follows the closed-enum rule that the tree uses for executors (`crates/driver/src/delegated_host.rs:23`). ARM64 and AMD64 are separate rows. The seccomp filter is compiled for the architecture of the running build (`crates/sandbox/src/backends/landlock.rs:523`, `:622`); no run on either architecture was made here.
@@ -174,7 +174,43 @@ The host records what it configured, not what the path reports about itself.
 
 ### 5.1a I-8, OPEN: no trace, signal or memory access from a producer to host processes
 
-**Status: OPEN. No eligible path is proven.** S3a is built and has a reported live run on x86_64; ARM64, the whole route through `omp adw run` and Seatbelt are not proven (next subsection). I-8 is a requirement by the owner's words (fourth form): "Isolation from host processes is required, with the system-call filter on in every network mode". It stays open because it is unproven, not because it is undecided. This section was rewritten on 2026-12-27 (revision 5) with a source trace and three throwaway probes. It changes no production code and proves no combination: no probe ran omp's own launcher, and ARM64 was not run.
+**Status: OPEN. This section proposes a verdict for each combination and closes none**; the parent has the proposals reviewed. S3a is built. On 2026-12-29 the probes ran through omp's own launcher and through a real `omp adw run`, on AMD64 and ARM64, and on macOS. I-8 is a requirement by the owner's words (fourth form): "Isolation from host processes is required, with the system-call filter on in every network mode". The text below the table is the record of 2026-12-27 (revision 5 and 7), corrected where the table answers it.
+
+#### Evidence per combination (2026-12-29)
+
+Base commit `1dc611e423` plus the uncommitted files of branch `feat/adr0053-i8-proof`: `crates/sandbox/tests/process_isolation.rs`, `crates/e2e/tests/adw_host_reach_tests.rs` and the fix in `crates/envd/src/server/session.rs`. The commit that lands them replaces this line. All dates are 2026-12-29. "Control" is the same call without the sandbox, on the same target.
+
+| Combination | Backend, kernel | Probe | Result | Command to repeat |
+|---|---|---|---|---|
+| Linux AMD64, launcher, networks `Disabled`, `Outbound`, `Enabled` | Bubblewrap 0.8.0, Linux 5.15.0, no Yama | `ptrace` attach and seize; `process_vm_readv` and `writev`; `/proc/<pid>/mem` read and write; `kill`, `sigqueue`, `tkill`, `tgkill`, `tgsigqueue`; `pidfd_open`, `pidfd_send_signal`, `pidfd_getfd`; `F_SETOWN` with `F_SETSIG`; `TIOCSTI` on a held terminal; `/dev/tty`; inherited descriptors | 10 of 10 tests pass; every probe refused, every control succeeds (invocation `b8345d41-bbcc-4acf-bc24-c07d47ac4e9d`) | A, with `omp-sandbox process_isolation` |
+| Linux ARM64, launcher, the same networks | Bubblewrap 0.9.0, Linux 6.18.35 (VM) | The same | 10 of 10 tests pass. **No control for `process_vm_readv` and `writev`**: this kernel answers `ENOSYS` to everyone. Inside the sandbox the answer is `EPERM`, so the filter stops the call before the kernel sees it. That a kernel which has the call would be stopped is proven on AMD64 only. **No control for `TIOCSTI`** either: this kernel refuses it to everyone (`EIO`), so it proves nothing here; that the child has no controlling terminal does have a control. | `just linux-vm omp-sandbox 'binary(process_isolation)'` |
+| Linux ARM64, launches of envd (shell, commands, extension host) | As the row above | Inherited descriptors: an undeclared one, a directory, a host process's memory, a read-only file | 6 of 6 live tests pass | `OMP_LINUX_VM_NEXTEST_ARGS="--lib" just linux-vm omp-envd 'test(/live_bubblewrap_(sandboxed_commands_do_not\|shell_cannot\|host_inherits\|command_sandbox)/)'` |
+| Linux AMD64, whole route, `sv_sandbox_network_mode` `disabled`, `scoped`, `open` | As the first row | A real `omp adw run` with a scripted model behind loopback HTTP. A command phase and an agent phase (through `bash`) each try 10 ways on the host, on the host of a second session and on a stand-in for the signer, both hosts started with `OMP_ALLOW_DEBUGGER` so that only the sandbox can refuse. Also: descriptors above 2, terminals among 0 to 2, the controlling terminal | **Only with the fix below**: all refused, no descriptor above 2, no terminal. The control reaches all three (invocation `92ede02a-c384-47b1-a5e0-40a596f1762b`). Repeated with hosts and control started through one launcher: the control has descriptor 3 open, reads from a terminal and has it as its controlling terminal; both producers have none of these, and the run was attached to its project daemon (invocation `aebf7c5d-9389-4dd8-aa1b-6daa45393919`) | A, with `omp-e2e adw_host_reach_tests` |
+| Linux ARM64, whole route, the same networks | As the second row | The same | **Without the fix the command phase reached all three processes** (signal, trace, memory of the signer) and the run accepted it, also with `requires = { write = "workspace-write" }`; the agent phase was confined. With the fix: all refused. The control had no controlling terminal here, so that point rests on AMD64; `process_vm_*` as in the second row | `OMP_LINUX_VM_NEXTEST_ARGS="--test adw_host_reach_tests" just linux-vm omp-e2e` |
+| macOS ARM64, launcher, the three networks | Seatbelt, macOS 27.3.1, SIP on, developer mode off | `kill`, `task_name_for_pid`, `proc_pidinfo`, inherited descriptors | Refused; every control succeeds | B |
+| | | `task_for_pid`, `ptrace` | Refused, **without a control that succeeds**: the system refuses an ordinary process too. For the task port the kernel's own answer about the profile differs (`sandbox_check` of `mach-priv-task-port`: 0 without, 1 with the profile). For `ptrace` nothing tells the profile from the system | B |
+| | | A kept controlling terminal | **Not met.** The child opens `/dev/tty`, writes to it and changes its window size, for which the kernel signals the terminal's foreground processes. `TIOCSTI` is refused (`EPERM`) | B |
+| macOS, whole route | | | NOT RUN: only `omp-sandbox` was built on the Mac | |
+
+Command A: `just remote remote-plain-test <crate>` runs the whole crate, but a live test that skips passes there. The runs above used a temporary recipe in a private clone, `OMP_REQUIRE_LIVE_BUBBLEWRAP=1 cargo nextest run -p <crate> --test <file> --locked --no-capture`. Command B: `cargo nextest run -p omp-sandbox --locked --test process_isolation`, on a Mac. The filter `process_isolation` without `binary(...)` matches test names: it ran one test that holds no probe, and exited 0.
+
+**The defect that the route probe found.** `ProjectEnvironment::exec_host` returns the process host of the session. `EnvServer::open_session_host_with_protected_write_paths` never gave that host the sandbox settings, while the two other constructors do. So where omp attached to a project daemon, the normal case, a command phase ran without a sandbox, although a phase that requires `workspace-write` was admitted. It is a regression: `9dd09d888f` (2026-10-11) had confined command phases, and `a7e46e393c` (2026-10-17) moved them to this host. By source only, not run: the checkers of `omp cleanse` use the same host (`crates/driver/src/cleanse/production.rs:298`), and the driver's own confinement test missed this because the embedded fallback, which has the settings, serves it. The fix is one call in `crates/envd/src/server/session.rs`. Its expected effect on users: a command phase or checker that writes outside the workspace, or needs a network host that nobody approved, is refused from now on.
+
+Two more changes close the gap behind the defect. The local backend checks a phase's `requires` against the host that runs the command (`ExecHost::confinement`), no longer only against the posture that the settings describe; with the one call removed, the route test ends in `Unplaceable`, `required: WorkspaceWrite, resolved: Unconfined`. And where the default sandbox cannot be constructed, `omp adw run` and `omp cleanse` start no command, whether or not a phase has `requires` (owner's decision of 2026-12-29). Only `sv_sandbox_mode off` in the user's own settings lets commands run without one; the same line in the project's settings does not. Each refusal is data: what was missing, what enforced it, in the run's journal and in its output.
+
+**What the plan claims on the route.** Nothing: a plan enforces what was requested, and no code outside the tests calls `require_process_isolation` or `require_tty_detach`. The flags and the filter are there all the same, which is why the probes fail. The route neither asks for the two capabilities nor records them.
+
+**An inherited open memory descriptor has one layer only.** Without the seal, a sandboxed child reads a host process through an inherited descriptor of its `/proc/<pid>/mem`, on both architectures. With the seal the descriptor is closed. `PreparedSandbox::command` is not sealed; its caller must seal.
+
+**Proposed verdicts.**
+
+| Combination | Proposal |
+|---|---|
+| Bubblewrap, AMD64 | The behaviour of I-8 is met on the command phase and the agent phase, once the fix lands. The requirement text also wants the capability stated in the plan: not met. |
+| Bubblewrap, ARM64 | The same, with `process_vm_*` shown at the filter only and `TIOCSTI` not shown. |
+| Seatbelt | Not met: the kept terminal; `ptrace` has no proof of its own; the backend claims neither capability. Ineligible. |
+
+**What is left, and which slice it needs.** The request and the record of `proc.isolate` and `tty.detach` on the ADW route belong to the rest of S3 and to the dispatch record of S2; neither has a go-ahead. The real signing component comes with S4; the probe used a stand-in. No slice covers the Seatbelt terminal rule. Not probed: the verification phase, a delegated executor (S9), a remote executor (S11), a process with root or `CAP_SYS_PTRACE`, and a descriptor that another thread opens between the seal and the exec.
 
 Why it matters: a producer that can attach to the `omp adw run` host, or to a signing component, needs to write no file.
 
@@ -211,11 +247,7 @@ Read in a worktree before the change was committed; it landed as `312a1f23b0`. L
 - `bubblewrap_filter_is_installed_in_every_network_mode`, `plan_without_proc_isolate_reports_unresolved`, `plan_without_tty_detach_reports_unresolved`, `tty_detach_masks_the_console_only_when_required` (`crates/sandbox/tests/bubblewrap.rs:90`, `:164`, `:169`, `:174`)
 - envd, through the shell: `live_bubblewrap_sandboxed_commands_do_not_inherit_an_undeclared_descriptor`, `live_bubblewrap_shell_cannot_pass_a_directory_descriptor`, `live_bubblewrap_shell_cannot_turn_a_read_only_descriptor_into_a_write`, `live_bubblewrap_shell_cannot_pass_host_process_memory` (`crates/envd/src/exec_sandbox.rs:2219`, `:3519`, `:3569`, `:3666`); the extension host: `live_bubblewrap_host_inherits_only_declared_descriptors` (`crates/envd/src/exthost/spawn.rs:1413`)
 
-**Still not proven. I-8 stays OPEN until all three are.**
-
-1. ARM64. The run was x86_64.
-2. The whole route through `omp adw run`. No test runs a phase and attacks the host, and the ADW route does not request or record the two capabilities.
-3. Seatbelt. It claims neither capability. `seatbelt_child_cannot_signal_or_name_the_task_of_a_host_process` exists (`process_isolation.rs:677`) and is a macOS test, so it was not in the Linux run; no run of it was reported.
+What was missing then (ARM64, the whole route, Seatbelt) is in the table of 2026-12-29 above.
 
 **Open follow-ups.** The first was checked in the worktree; the others are recorded as the orchestrating agent reported them and were not traced by this author.
 
@@ -309,7 +341,9 @@ The first remote run is void for the signal tests (section 18). ARM64: NOT RUN; 
 | Under the Seatbelt profile a process cannot open another pseudo-terminal by its device path, and cannot inject input into its controlling terminal | Probes 1 and 2 | One macOS version. The profile allows `file-ioctl` on `/dev/tty`, so the refusal of `TIOCSTI` comes from elsewhere and is not a stated guarantee. |
 | A command phase's child has pipes for stdio and no controlling terminal | Source only | Not observed in a run. |
 
-#### What is not proven
+#### What was not proven on 2026-12-27
+
+The table of 2026-12-29 answers points 1, 2, 6 and 7 and narrows 3 to 5; what is left stands under that table.
 
 1. Anything through omp's own launcher: its argument list, its hidden helper, the filter as installed. No live test attacks a host process.
 2. ARM64, on Linux.
@@ -338,7 +372,7 @@ The sandbox crate only; no ADW code.
 
 #### Named negative tests
 
-After S3a: every test of this list exists under its name except three. `seatbelt_child_with_a_controlling_terminal_cannot_write_to_it` and `adw_command_child_has_no_controlling_terminal_and_only_pipes` are not built, and `producer_cannot_trace_signal_or_read_memory_of_a_host_process`, the test of the whole route, is not built.
+State on 2026-12-29: `producer_cannot_trace_signal_or_read_memory_of_a_host_process` exists (`crates/e2e/tests/adw_host_reach_tests.rs`) and also covers what `adw_command_child_has_no_controlling_terminal_and_only_pipes` was to show, except that descriptors 0 to 2 are pipes: it checks that none is a terminal. `seatbelt_child_with_a_controlling_terminal_cannot_write_to_it` would fail, so `seatbelt_child_with_a_controlling_terminal_still_reaches_it` pins today's behaviour instead. The new probes are in `bubblewrap_child_cannot_seize_write_or_signal_a_host_process_by_other_ways`, `bubblewrap_child_cannot_type_into_a_terminal_that_it_holds`, `inherited_descriptors_of_a_host_process_are_useless_only_behind_the_seal`, `seatbelt_child_cannot_trace_or_open_the_task_of_a_host_process` and `seatbelt_child_inherits_only_declared_descriptors`.
 
 - `bubblewrap_child_cannot_signal_a_host_process` (network `Disabled`, `Outbound`, `Enabled`)
 - `bubblewrap_child_cannot_trace_or_read_memory_of_a_host_process` (`ptrace`, `process_vm_readv`, `/proc/<pid>/mem`, `pidfd_open`)
@@ -674,7 +708,7 @@ Each needs its own owner go-ahead. Sizes are relative. This file authorizes none
 | S0 | Pin today's behaviour: a test that shows `write` reaching `<data>/adw`. | `crates/envd/src/tool_document.rs` tests | none | small; pushed |
 | S1 | Add `<data>/adw` to the protected set; create the tree `0700` and files `0600`. | `crates/envd/src/exec_settings/sandbox.rs`, `crates/app/src/adw_cmd.rs`, `crates/journal/src/lib.rs` | S0 | small; pushed. The owner, fourth form: "The journal protection already pushed stays for ordinary runs". |
 | S2 | The isolation profile, the proven table and the dispatch identity record. | `crates/sandbox/src/`, `crates/driver/src/adw/production.rs`, `crates/journal/src/runlog.rs` | S1; the OV-2 text | medium |
-| S3 | Boundary work for Linux with Bubblewrap, on ARM64 and AMD64: containment of tool-started processes, no operator terminal, host IPC closed, and I-8; each with its live negative test. Its first part is slice S3a of 5.1a, which touches the sandbox crate only: AUTHORIZED by the owner (fourth form), built on branch `feat/sandbox-proc-isolate` and about to land. The rest of S3 has no go-ahead; it includes the request and the record of the two capabilities on the ADW route, ARM64, and the six follow-ups of 5.1a. | `crates/sandbox/src/backends/`, `crates/driver/src/adw/production.rs`, `crates/tools/src/` | S2 | large |
+| S3 | Boundary work for Linux with Bubblewrap, on ARM64 and AMD64: containment of tool-started processes, no operator terminal, host IPC closed, and I-8; each with its live negative test. Its first part is slice S3a of 5.1a, which touches the sandbox crate only: AUTHORIZED by the owner (fourth form), built on branch `feat/sandbox-proc-isolate` and about to land. The rest of S3 has no go-ahead; it includes the request and the record of the two capabilities on the ADW route and the six follow-ups of 5.1a. ARM64 and the whole route were probed on 2026-12-29 (5.1a). | `crates/sandbox/src/backends/`, `crates/driver/src/adw/production.rs`, `crates/tools/src/` | S2 | large |
 | S4 | The authorization contract, the host verifier, the test-only authenticator with its two guards (6.4), and the FIDO2 user-verification backend, with separate-device signing. | not designed in detail | an owner decision (questions 1 to 3) | large |
 | S5 | The protected trust registry: signed registry, the anchor with `min_generation`, enrol and revoke verbs, the administrator step of a revocation. | not designed in detail | S4 | medium |
 | S6 | `omp adw approve`, `revoke`, `decline`; added to the protected touch. | `crates/app/src/adw_cmd.rs`, `crates/app/src/cli.rs`, `crates/envd/src/admission.rs` | S4, S5; D5-G3 store release; the OV-2 amendment | medium |

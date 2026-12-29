@@ -119,6 +119,7 @@ const fn settle(attempt: u32, status: SettleStatus) -> RunRecord {
 		criteria: None,
 		confidence: None,
 		probability: None,
+		refusal: None,
 	})
 }
 
@@ -218,7 +219,7 @@ fn a_halted_run_can_be_resumed() {
 	let directory = tempdir().expect("tempdir");
 	let path = directory.path().join("run.oms");
 	let mut log = RunLog::create(&path, start("d1")).expect("create");
-	log.append(&RunRecord::Halt(RunHalt { reason: Str::new_static("cancelled") }))
+	log.append(&RunRecord::Halt(RunHalt { reason: Str::new_static("cancelled"), refusal: None }))
 		.expect("halt");
 	drop(log);
 	let (mut reopened, records) = RunLog::open(&path, "d1").expect("open");
@@ -599,7 +600,8 @@ fn a_record_is_kept_by_the_log_only_after_its_write_succeeds() {
 	// A write the journal refuses: data over its hard cap. The crate has no
 	// failure seam, and this is a real refusal by the journal write.
 	let oversized = RunRecord::Halt(RunHalt {
-		reason: Str::new("x".repeat(omp_journal::sse::DATA_HARD_CAP + 1)),
+		reason:  Str::new("x".repeat(omp_journal::sse::DATA_HARD_CAP + 1)),
+		refusal: None,
 	});
 	assert!(log.append(&oversized).is_err());
 	let kept = vec![RunRecord::Start(start("digest")), dispatch.clone()];

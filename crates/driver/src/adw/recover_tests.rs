@@ -99,6 +99,7 @@ fn judged_rejection() -> PhaseResult {
 		}]),
 		confidence:   Some(800),
 		probability:  Some(250),
+		refusal:      None,
 	}
 }
 
@@ -156,6 +157,7 @@ impl AdwHost for Shipper {
 			criteria:     None,
 			confidence:   None,
 			probability:  None,
+			refusal:      None,
 		}))
 	}
 
@@ -180,6 +182,7 @@ impl AdwHost for Shipper {
 				criteria:     None,
 				confidence:   None,
 				probability:  None,
+				refusal:      None,
 			}),
 			Gate::Rejects => Some(PhaseResult {
 				accepted:     false,
@@ -191,6 +194,7 @@ impl AdwHost for Shipper {
 				criteria:     None,
 				confidence:   None,
 				probability:  None,
+				refusal:      None,
 			}),
 			Gate::Judges => Some(judged_rejection()),
 		}))

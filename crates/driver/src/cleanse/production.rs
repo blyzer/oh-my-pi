@@ -54,6 +54,9 @@ pub trait CleansePresentation: Send + Sync + 'static {
 		&'a self,
 		cancel: &'a CancellationToken,
 	) -> Pin<Box<dyn Future<Output = Result<Option<Str>, PresentationError>> + 'a>>;
+	/// Shows how the environment runs the checkers' commands, when the user must
+	/// know it.
+	fn notice(&self, text: Str);
 }
 
 /// Production cleanse failure.
@@ -84,6 +87,15 @@ pub enum ProductionError {
 	/// The execution backend failed.
 	#[error("cleanse execution backend failed")]
 	Execution(#[source] ExecutionError),
+	/// The sandbox or the host refused a checker's command.
+	#[error("checker `{checker}` was refused")]
+	Refused {
+		/// The checker whose command was refused.
+		checker: Str,
+		/// What it lacked and what enforced it.
+		#[source]
+		refusal: omp_exec::Refusal,
+	},
 	/// The project blob store could not retain a checker's output.
 	#[error("cleanse could not retain checker output")]
 	Logs(#[from] omp_journal::blob::Error),
@@ -181,18 +193,25 @@ impl ProductionCleanseHost {
 			.get_or_try_init(|| async {
 				let state_dir = omp_env::project_state::directory(&self.data_dir, &self.root)?;
 				std::fs::create_dir_all(&state_dir)?;
-				omp_envd::ProjectEnvironment::attach(&self.root, &state_dir, omp_envd::AttachOptions {
-					py_eval:            false,
-					approval_mode:      None,
-					trusted_extensions: Vec::new(),
-					contributed_values: Vec::new(),
-					con:                Arc::clone(&self.ctx),
-					bridges:            omp_envd::RegistryBridges::default(),
-					spawn_idle_timeout: None,
-					spawn_policy:       None,
-				})
-				.await
-				.map_err(ProductionError::from)
+				let environment = omp_envd::ProjectEnvironment::attach(
+					&self.root,
+					&state_dir,
+					omp_envd::AttachOptions {
+						py_eval:            false,
+						approval_mode:      None,
+						trusted_extensions: Vec::new(),
+						contributed_values: Vec::new(),
+						con:                Arc::clone(&self.ctx),
+						bridges:            omp_envd::RegistryBridges::default(),
+						spawn_idle_timeout: None,
+						spawn_policy:       None,
+					},
+				)
+				.await?;
+				if let Some(notice) = environment.fallback_notice.clone() {
+					self.presentation.notice(notice);
+				}
+				Ok(environment)
 			})
 			.await
 	}
@@ -238,6 +257,59 @@ impl ProductionCleanseHost {
 	/// resolve, so a diagnostic cites them instead of carrying a cut excerpt.
 	fn retain(&self, stdout: &[u8], stderr: &[u8]) -> Result<CheckLogs, ProductionError> {
 		Ok(CheckLogs { stdout: self.logs.put(stdout)?, stderr: self.logs.put(stderr)? })
+	}
+
+	/// Records the refusal of a checker in the run's journal and returns it as
+	/// the run's failure: no repair can make a refused checker pass.
+	fn refused(
+		&self,
+		checker: &Checker,
+		refusal: &omp_exec::Refusal,
+		stdout: &[u8],
+		stderr: &[u8],
+	) -> ProductionError {
+		let record = serde_json::json!({
+			"checker": checker.id.as_str(),
+			"refusal": crate::refusal::record(refusal),
+		});
+		if let Err(error) = self.journal_node("cleanse.refusal", "cleanse-refusal", &record) {
+			return error;
+		}
+		self.presentation.notice(crate::refusal::explain(
+			checker.id.as_str(),
+			refusal,
+			stdout,
+			stderr,
+		));
+		ProductionError::Refused { checker: checker.id.clone(), refusal: refusal.clone() }
+	}
+
+	fn journal_node(
+		&self,
+		label: &'static str,
+		tag: &'static str,
+		data: &impl serde::Serialize,
+	) -> Result<(), ProductionError> {
+		let mut session = self.journal.lock();
+		let cause = session
+			.head()
+			.ok_or(omp_session::SessionError::NoActiveTurn)?;
+		let data = serde_json::value::to_raw_value(data)?;
+		let parent = session.dom().meta();
+		let after = session.dom().children(parent).last().copied();
+		session.patch(Txn {
+			cause,
+			label: Some(Str::new_static(label)),
+			ops: vec![Op::Ins {
+				parent,
+				after,
+				node: NodeSpec::new(Tag::Custom(Str::new_static(tag))).with_prop(
+					omp_dom::PropKey::Custom(Str::new_static("data")),
+					omp_dom::Value::Json(data),
+				),
+			}],
+		})?;
+		Ok(())
 	}
 }
 
@@ -345,6 +417,9 @@ impl CheckerRunner for ProductionCleanseHost {
 
 			let mut run = match backend.start(request).await {
 				Ok(run) => run,
+				Err(ExecutionError::Refused { refusal }) => {
+					return Err(self.refused(&checker, &refusal, b"", b""));
+				},
 				Err(error) if matches!(&error, ExecutionError::Infrastructure { .. }) => {
 					// The command never started, so this is not a sandbox denial: name the
 					// failure and every cause it carries. The run's only output is this
@@ -405,6 +480,9 @@ impl CheckerRunner for ProductionCleanseHost {
 							let _ = tx.send(output.clone());
 						}
 						return Ok(output);
+					},
+					Some(ExecutionEvent::Settled(Err(ExecutionError::Refused { refusal }))) => {
+						return Err(self.refused(&checker, &refusal, &stdout, &stderr));
 					},
 					Some(ExecutionEvent::Settled(Err(error))) => {
 						return Err(ProductionError::Execution(error));
@@ -508,26 +586,7 @@ impl CleanseHost for ProductionCleanseHost {
 	}
 
 	fn journal_remainder(&self, report: &Report) -> Result<(), Self::Error> {
-		let mut session = self.journal.lock();
-		let cause = session
-			.head()
-			.ok_or(omp_session::SessionError::NoActiveTurn)?;
-		let data = serde_json::value::to_raw_value(&format!("{report:?}"))?;
-		let parent = session.dom().meta();
-		let after = session.dom().children(parent).last().copied();
-		session.patch(Txn {
-			cause,
-			label: Some(Str::new_static("cleanse.remainder")),
-			ops: vec![Op::Ins {
-				parent,
-				after,
-				node: NodeSpec::new(Tag::Custom(Str::new_static("cleanse-remainder"))).with_prop(
-					omp_dom::PropKey::Custom(Str::new_static("data")),
-					omp_dom::Value::Json(data),
-				),
-			}],
-		})?;
-		Ok(())
+		self.journal_node("cleanse.remainder", "cleanse-remainder", &format!("{report:?}"))
 	}
 }
 
@@ -561,6 +620,8 @@ mod tests {
 		) -> Pin<Box<dyn Future<Output = Result<Option<Str>, PresentationError>> + 'a>> {
 			Box::pin(std::future::ready(Ok(None)))
 		}
+
+		fn notice(&self, _: Str) {}
 	}
 
 	#[test]

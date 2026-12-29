@@ -251,26 +251,33 @@ impl ProductionAdwHost {
 			.get_or_try_init(|| async {
 				let state_dir = omp_env::project_state::directory(&self.data_dir, &self.root)?;
 				fs::create_dir_all(&state_dir)?;
-				omp_envd::ProjectEnvironment::attach(&self.root, &state_dir, omp_envd::AttachOptions {
-					py_eval:            false,
-					approval_mode:      None,
-					trusted_extensions: Vec::new(),
-					contributed_values: Vec::new(),
-					con:                Arc::clone(&self.ctx),
-					bridges:            omp_envd::RegistryBridges {
-						content: omp_envd::ActiveContentInputs {
-							workspace_trust: self.workspace_trust.trust(),
-							..omp_envd::ActiveContentInputs::default()
+				let environment = omp_envd::ProjectEnvironment::attach(
+					&self.root,
+					&state_dir,
+					omp_envd::AttachOptions {
+						py_eval:            false,
+						approval_mode:      None,
+						trusted_extensions: Vec::new(),
+						contributed_values: Vec::new(),
+						con:                Arc::clone(&self.ctx),
+						bridges:            omp_envd::RegistryBridges {
+							content: omp_envd::ActiveContentInputs {
+								workspace_trust: self.workspace_trust.trust(),
+								..omp_envd::ActiveContentInputs::default()
+							},
+							..omp_envd::RegistryBridges::default()
 						},
-						..omp_envd::RegistryBridges::default()
+						spawn_idle_timeout: None,
+						spawn_policy:       CfgFiles::new(Some(&self.root))
+							.ok()
+							.and_then(|files| files.daemon_policy(self.workspace_trust.trust()).ok()),
 					},
-					spawn_idle_timeout: None,
-					spawn_policy:       CfgFiles::new(Some(&self.root))
-						.ok()
-						.and_then(|files| files.daemon_policy(self.workspace_trust.trust()).ok()),
-				})
-				.await
-				.map_err(ProductionError::from)
+				)
+				.await?;
+				if let Some(notice) = &environment.fallback_notice {
+					eprintln!("{notice}");
+				}
+				Ok(environment)
 			})
 			.await
 	}
@@ -510,6 +517,9 @@ impl ProductionAdwHost {
 		};
 		let mut run = match backend.start(request).await {
 			Ok(run) => run,
+			Err(ExecutionError::Refused { refusal }) => {
+				return Ok(refused(binary, &refusal, b"", b""));
+			},
 			Err(error) if matches!(&error, ExecutionError::Infrastructure { .. }) => {
 				// The command never started, so this is not a sandbox denial: name the
 				// failure and every cause it carries (a refused relay, a launch error).
@@ -530,6 +540,7 @@ impl ProductionAdwHost {
 					criteria:     None,
 					confidence:   None,
 					probability:  None,
+					refusal:      None,
 				});
 			},
 			Err(error) => return Err(ProductionError::Execution(error)),
@@ -560,8 +571,7 @@ impl ProductionAdwHost {
 								reason: None,
 								criteria: None,
 								confidence: None,
-								probability: None,
-							});
+								probability: None, refusal: None });
 					 },
 				 };
 			match event {
@@ -582,6 +592,7 @@ impl ProductionAdwHost {
 						criteria:     None,
 						confidence:   None,
 						probability:  None,
+						refusal:      None,
 					});
 				},
 				Some(ExecutionEvent::Settled(Ok(result))) => {
@@ -599,7 +610,11 @@ impl ProductionAdwHost {
 						criteria:     None,
 						confidence:   None,
 						probability:  None,
+						refusal:      None,
 					});
+				},
+				Some(ExecutionEvent::Settled(Err(ExecutionError::Refused { refusal }))) => {
+					return Ok(refused(binary, &refusal, &stdout, &stderr));
 				},
 				Some(ExecutionEvent::Settled(Err(error))) => {
 					return Err(ProductionError::Execution(error));
@@ -612,6 +627,22 @@ impl ProductionAdwHost {
 				},
 			}
 		}
+	}
+}
+
+/// The rejection of a phase whose command was refused.
+fn refused(binary: &str, refusal: &omp_exec::Refusal, stdout: &[u8], stderr: &[u8]) -> PhaseResult {
+	PhaseResult {
+		accepted:     false,
+		feedback:     crate::refusal::explain(binary, refusal, stdout, stderr),
+		verdict:      None,
+		independent:  None,
+		independence: None,
+		reason:       None,
+		criteria:     None,
+		confidence:   None,
+		probability:  None,
+		refusal:      Some(crate::refusal::record(refusal)),
 	}
 }
 
@@ -816,6 +847,7 @@ impl AdwHost for ProductionAdwHost {
 							criteria:     None,
 							confidence:   None,
 							probability:  None,
+							refusal:      None,
 						})
 					},
 					Err(_) => Ok(PhaseResult {
@@ -832,6 +864,7 @@ impl AdwHost for ProductionAdwHost {
 						criteria:     None,
 						confidence:   None,
 						probability:  None,
+						refusal:      None,
 					}),
 				}
 			},
@@ -962,6 +995,7 @@ fn judge(kind: PhaseKind, answer: &str) -> PhaseResult {
 			criteria:     None,
 			confidence:   None,
 			probability:  None,
+			refusal:      None,
 		};
 	}
 	verdict::settle(answer, &[])
@@ -982,6 +1016,7 @@ fn judge_delegated(kind: PhaseKind, answer: &str) -> PhaseResult {
 			criteria:     None,
 			confidence:   None,
 			probability:  None,
+			refusal:      None,
 		};
 	}
 	judge(kind, answer)
@@ -1044,6 +1079,7 @@ fn judge_with_verification(
 					criteria:     None,
 					confidence:   None,
 					probability:  None,
+					refusal:      None,
 				},
 				GateVerdict::Fail => {
 					let failed: Vec<&str> = assessment
@@ -1062,6 +1098,7 @@ fn judge_with_verification(
 						criteria:     None,
 						confidence:   None,
 						probability:  None,
+						refusal:      None,
 					}
 				},
 				GateVerdict::Inconclusive => {
@@ -1084,6 +1121,7 @@ fn judge_with_verification(
 						criteria:     None,
 						confidence:   None,
 						probability:  None,
+						refusal:      None,
 					}
 				},
 			},
@@ -1105,6 +1143,7 @@ fn judge_with_verification(
 					criteria:     None,
 					confidence:   None,
 					probability:  None,
+					refusal:      None,
 				}
 			},
 		};
@@ -1130,6 +1169,7 @@ fn judge_with_verification(
 			criteria:     None,
 			confidence:   None,
 			probability:  None,
+			refusal:      None,
 		};
 	}
 
@@ -1147,6 +1187,7 @@ fn judge_with_verification(
 		criteria:     None,
 		confidence:   None,
 		probability:  None,
+		refusal:      None,
 	}
 }
 
@@ -1733,6 +1774,7 @@ requires = { network = "disabled" }
 				criteria:     None,
 				confidence:   None,
 				probability:  None,
+				refusal:      None,
 			},
 			Err(error) => panic!("dispatch: {error:?}"),
 		}

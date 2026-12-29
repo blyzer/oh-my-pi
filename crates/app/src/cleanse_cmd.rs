@@ -41,6 +41,10 @@ impl CleansePresentation for TerminalCleansePresentation {
 			pickers::prompt_cleanse_request().map_err(|error| Box::new(error) as PresentationError)
 		})
 	}
+
+	fn notice(&self, text: Str) {
+		eprintln!("{text}");
+	}
 }
 
 /// Runs the driver-owned cleanse workflow through terminal pickers.

@@ -129,7 +129,7 @@ pub async fn resume_with<H: AdwHost>(
 						reason: reason.clone(),
 					}))?;
 				}
-				log.append(&RunRecord::Halt(RunHalt { reason: reason.clone() }))?;
+				log.append(&RunRecord::Halt(RunHalt { reason: reason.clone(), refusal: None }))?;
 				return Ok(halted(Vec::new(), Some(reason)));
 			},
 		}
@@ -272,6 +272,7 @@ fn settle_attempt<E: StdError + 'static>(
 		criteria: result.criteria.clone(),
 		confidence: result.confidence,
 		probability: result.probability,
+		refusal: result.refusal.clone(),
 	}))?;
 	failpoint::crash(failpoints, Failpoint::AfterSettleAppend)?;
 	let outcome = if result.accepted {

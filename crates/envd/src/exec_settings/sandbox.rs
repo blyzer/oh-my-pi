@@ -412,6 +412,11 @@ pub struct SandboxSettings {
 	/// hard error; the shipped default degrades to unsandboxed commands under
 	/// approval.
 	pub explicit:              bool,
+	/// Whether the user's own settings say `sv_sandbox_mode off`. A project or a
+	/// director that says so does not count: only the user may let commands run
+	/// without a sandbox.
+	#[serde(skip)]
+	pub off_by_user:           bool,
 }
 
 impl Default for SandboxSettings {
@@ -444,6 +449,7 @@ impl Default for SandboxSettings {
 			write_deny:            Vec::new(),
 			protected_write_paths: Vec::new(),
 			explicit:              false,
+			off_by_user:           false,
 		}
 	}
 }
@@ -538,6 +544,8 @@ impl SandboxSettings {
 			explicit:              ctx
 				.vars()
 				.any(|var| var.name.starts_with("sv_sandbox_") && ctx.is_user_set(var.name)),
+			off_by_user:           SV_SANDBOX_MODE.get(ctx) == ExecSandboxMode::Off
+				&& ctx.is_user_set("sv_sandbox_mode"),
 		}
 	}
 }

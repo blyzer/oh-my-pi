@@ -216,6 +216,7 @@ impl ProductionAdwHost {
 						criteria:     None,
 						confidence:   None,
 						probability:  None,
+						refusal:      None,
 					});
 				},
 				Some(ExecutionEvent::Settled(Err(error))) => {

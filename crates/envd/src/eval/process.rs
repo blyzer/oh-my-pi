@@ -3281,7 +3281,8 @@ mod tests {
 				allow_localhost: true,
 				..crate::exec_settings::SandboxSettings::default()
 			},
-		);
+		)
+		.expect("a local workspace");
 		let snapshot = ShellPromptSnapshot {
 			sibling_tools:       Arc::from([]),
 			platform:            sf!("macos"),

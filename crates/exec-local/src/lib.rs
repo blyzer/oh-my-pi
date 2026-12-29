@@ -7,16 +7,20 @@ use std::{
 	time::Duration,
 };
 
-use omp_adw::Posture;
+use omp_adw::{PhaseName, Posture, Requirement};
 use omp_core::{Str, encoding::hex};
 use omp_exec::{
-	BackendCapabilities, BackendId, CacheSupport, CancelOutcome, CancelSupport, ExecError,
+	BackendCapabilities, BackendId, CacheSupport, CancelOutcome, CancelSupport, Enforcer, ExecError,
 	ExecEvent, ExecHost, ExecRun, ExecutionBackend, ExecutionError, ExecutionEvent, ExecutionId,
-	ExecutionRequest, ExecutionResult, ExecutionRun, Outcome, OutputFrame, OutputSpec,
-	ReattachHandle, ResumeSupport, Stream, Timing, TransferCounts,
+	ExecutionRequest, ExecutionResult, ExecutionRun, HostConfinement, MissingCapability, Outcome,
+	OutputFrame, OutputSpec, REFUSAL_PROP, ReattachHandle, Refusal, Rejection, ResumeSupport,
+	Stream, Timing, TransferCounts, Unplaceable,
 };
-use omp_proto::env::v1::{
-	EnvironmentDelta, ExecOutcome, ExecRequest, OpenSessionRequest, OutputRequest, Script,
+use omp_proto::{
+	env::v1::{
+		EnvironmentDelta, ExecOutcome, ExecRequest, OpenSessionRequest, OutputRequest, Script,
+	},
+	inference::v1::value::Kind,
 };
 use thiserror::Error;
 use url::Url;
@@ -60,6 +64,25 @@ impl<H: ExecHost> LocalBackend<H> {
 		};
 		Self { config: Arc::new(config), capabilities }
 	}
+
+	/// Refuses a request whose requirement this host does not meet.
+	///
+	/// The write and network scope come from the host that runs the command. The
+	/// configured posture only says what the settings ask for, and a host that
+	/// never received them confines nothing.
+	fn admit(&self, request: &ExecutionRequest) -> Result<(), ExecutionError> {
+		if request.requirement == Requirement::default() {
+			return Ok(());
+		}
+		let HostConfinement { write, network } = self.config.host.confinement();
+		let posture = Posture { write, network, ..self.config.enforced };
+		request
+			.requirement
+			.check(PhaseName::from_ref(request.id.as_str()), &posture)
+			.map_err(|error| ExecutionError::Unplaceable {
+				need: Unplaceable::NoBackend { rejections: Arc::new([Rejection::Posture { error }]) },
+			})
+	}
 }
 
 impl<H: ExecHost> ExecutionBackend for LocalBackend<H> {
@@ -78,6 +101,10 @@ impl<H: ExecHost> ExecutionBackend for LocalBackend<H> {
 		request: ExecutionRequest,
 	) -> impl Future<Output = Result<Self::Run, ExecutionError>> + Send + '_ {
 		async move {
+			if let Some(refusal) = self.config.host.command_refusal() {
+				return Err(ExecutionError::Refused { refusal });
+			}
+			self.admit(&request)?;
 			let cwd = resolve_cwd(&self.config.root, request.cwd.as_str()).map_err(config_error)?;
 			let cwd_uri = Url::from_directory_path(&cwd)
 				.map_err(|()| config_error(LocalError::InvalidCwd { cwd: request.cwd.clone() }))?
@@ -127,6 +154,7 @@ impl<H: ExecHost> ExecutionBackend for LocalBackend<H> {
 				id: request.id,
 				operation: None,
 				state: RunState::Queued,
+				settled: None,
 				timeout: request.timeout,
 			})
 		}
@@ -154,6 +182,8 @@ pub struct LocalRun<H: ExecHost> {
 	operation: Option<Str>,
 	state:     RunState,
 	timeout:   Duration,
+	/// The final event, held back while a last note goes out.
+	settled:   Option<ExecutionEvent>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -172,7 +202,7 @@ impl<H: ExecHost> ExecutionRun for LocalRun<H> {
 					self.state = RunState::WaitingStart;
 					return Some(ExecutionEvent::Queued);
 				},
-				RunState::Settled => return None,
+				RunState::Settled => return self.settled.take(),
 				RunState::WaitingStart | RunState::WaitingEvents => {},
 			}
 			match self.run.next_event().await? {
@@ -198,7 +228,13 @@ impl<H: ExecHost> ExecutionRun for LocalRun<H> {
 				ExecEvent::Exit(exit) => {
 					self.state = RunState::Settled;
 					let status = exit.status.unwrap_or_default();
-					Some(settle(&self.backend, &self.id, self.timeout, status))
+					let notes = failure_notes(&status);
+					let settled = settle(&self.backend, &self.id, self.timeout, status);
+					let Some(bytes) = notes else {
+						return Some(settled);
+					};
+					self.settled = Some(settled);
+					Some(ExecutionEvent::Output(OutputFrame { stream: Stream::Stderr, bytes }))
 				},
 			}
 		}
@@ -270,11 +306,44 @@ fn settle(
 		ExecOutcome::Cancelled => {
 			Err(ExecutionError::Cancelled { remote: omp_exec::RemoteCancel::Confirmed })
 		},
-		ExecOutcome::Denied | ExecOutcome::Unspecified => {
+		ExecOutcome::Denied => Err(ExecutionError::Refused { refusal: refusal(&status) }),
+		ExecOutcome::Unspecified => {
 			Err(ExecutionError::Infrastructure { source: Arc::new(LocalError::Failed) })
 		},
 	};
 	ExecutionEvent::Settled(event)
+}
+
+/// What the environment said about a command that failed, one note a line.
+fn failure_notes(
+	status: &omp_proto::env::v1::ExecStatusMsg,
+) -> Option<omp_core::CowBytes<'static>> {
+	if status.outcome == ExecOutcome::Exited as i32 || status.diags.is_empty() {
+		return None;
+	}
+	let mut notes = String::new();
+	for diag in &status.diags {
+		notes.push('\n');
+		notes.push_str(&diag.text);
+	}
+	notes.push('\n');
+	Some(omp_core::CowBytes::from(notes.into_bytes()))
+}
+
+/// The refusal that a denied run's status carries.
+fn refusal(status: &omp_proto::env::v1::ExecStatusMsg) -> Refusal {
+	status
+		.props
+		.as_ref()
+		.and_then(|props| props.fields.get(REFUSAL_PROP))
+		.and_then(|value| match value.kind.as_ref()? {
+			Kind::String(text) => serde_json::from_str(text).ok(),
+			_ => None,
+		})
+		.unwrap_or(Refusal {
+			missing:     MissingCapability::Unidentified,
+			enforced_by: Enforcer::Sandbox,
+		})
 }
 
 fn resolve_cwd(root: &Path, cwd: &str) -> Result<PathBuf, LocalError> {

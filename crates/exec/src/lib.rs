@@ -70,12 +70,13 @@ pub use cargo_just::{
 pub use deny::DEFAULT_UPLOAD_DENY;
 pub use digest::Digest;
 pub use error::{
-	CasOp, ExecutionError, ExecutionErrorKind, ForeignError, Rejection, RemoteCancel, Stage,
-	Unplaceable, fallback_eligible,
+	CasOp, Enforcer, ExecutionError, ExecutionErrorKind, ForeignError, MissingCapability, NoSandbox,
+	REFUSAL_PROP, Refusal, Rejection, RemoteCancel, Stage, Unplaceable, fallback_eligible,
 };
 pub use handle::{ReattachHandle, ReattachSchema, ResumeSupport};
 pub use host::{
-	ExecError, ExecEvent, ExecHost, ExecRun, IdentityError, LeaseError, ReadinessFault, StoreError,
+	ExecError, ExecEvent, ExecHost, ExecRun, HostConfinement, IdentityError, LeaseError,
+	ReadinessFault, StoreError,
 };
 pub use ids::{BackendId, CacheName, ExecutionId, ToolchainId};
 pub use place::{Placement, admit, place};

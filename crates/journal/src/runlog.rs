@@ -328,6 +328,25 @@ pub struct PhaseSettle {
 	/// when the verdict gave none.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub probability:  Option<u16>,
+	/// What a refused command lacked. Absent when nothing was refused, and on
+	/// every record written before this field existed.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub refusal:      Option<CapabilityRefusal>,
+}
+
+/// A command the sandbox or the host refused, as data.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CapabilityRefusal {
+	/// What was missing: `read`, `write`, `remove`, `network`, `sandbox`, a
+	/// posture scope (`write-scope`, `network-scope`, `approval-scope`), or
+	/// `unidentified`.
+	pub capability:  Str,
+	/// The path, the `host:port`, the required scope, or why there is no
+	/// sandbox. Absent when the refusal names none.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub target:      Option<Str>,
+	/// What refused it: `sandbox`, `egress-broker` or `host`.
+	pub enforced_by: Str,
 }
 
 /// Payload of `adw.phase.uncertain@1`.
@@ -345,7 +364,11 @@ pub struct PhaseUncertain {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RunHalt {
 	/// Why the run stopped. A halted run can be resumed (ADR 0051 R6).
-	pub reason: Str,
+	pub reason:  Str,
+	/// What a refused command lacked. Absent when nothing was refused, and on
+	/// every record written before this field existed.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub refusal: Option<CapabilityRefusal>,
 }
 
 /// Payload of `adw.run.done@1`.

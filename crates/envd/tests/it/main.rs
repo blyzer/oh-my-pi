@@ -16,7 +16,6 @@ mod docserver_terminal_stream;
 mod document_config_root;
 mod domain_control_router;
 mod durable_schedules;
-mod exec_local_backend;
 mod host_owner_backends;
 mod manifest_control_declarations;
 mod mcp_control_resolver;

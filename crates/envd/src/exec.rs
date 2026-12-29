@@ -29,10 +29,14 @@ use nix::{
 	sys::signal::{self, Signal},
 	unistd::Pid,
 };
+use omp_adw::{NetworkScope, WriteScope};
 use omp_cache::forge_cache::ForgeCache;
 use omp_contract::{ApprovalRoute, ApprovalScope, ApprovalSpec, TicketState};
 use omp_core::{Hash32, Str, encoding::hex, sf};
-use omp_exec::{ExecError, ExecEvent, IdentityError, LeaseError, ReadinessFault};
+use omp_exec::{
+	Enforcer, ExecError, ExecEvent, HostConfinement, IdentityError, LeaseError, MissingCapability,
+	NoSandbox, ReadinessFault, Refusal,
+};
 use omp_journal::blob::{BlobStage, BlobStore};
 use omp_proto::{
 	bounds::{FRAME_MAX_BYTES, FrameBoundsError, validate_worker_frame},
@@ -243,6 +247,50 @@ impl omp_exec::ExecRun for ExecRun {
 impl omp_exec::ExecHost for ExecHost {
 	type Run = ExecRun;
 
+	fn command_refusal(&self) -> Option<Refusal> {
+		let cause = match self.sandbox_state() {
+			admission::SandboxState::Active => return None,
+			admission::SandboxState::Off if self.inner.sandbox_off_by_user.load(Ordering::Acquire) => {
+				return None;
+			},
+			admission::SandboxState::Off => NoSandbox::NotConfigured,
+			admission::SandboxState::Unavailable { cause } => match cause {
+				admission::SandboxUnavailable::UnsupportedHost => NoSandbox::UnsupportedHost,
+				admission::SandboxUnavailable::BackendUnavailable => NoSandbox::BackendUnavailable,
+				admission::SandboxUnavailable::PolicyRejected => NoSandbox::PolicyRejected,
+			},
+		};
+		Some(Refusal {
+			missing:     MissingCapability::Sandbox { cause },
+			enforced_by: Enforcer::Host,
+		})
+	}
+
+	fn confinement(&self) -> HostConfinement {
+		let settings = self
+			.inner
+			.sandbox
+			.lock()
+			.as_ref()
+			.map(|config| config.settings.clone());
+		// A probe takes the same path as a session, but starts no egress broker.
+		match (settings, self.compiled_sandbox(true, SandboxConsumer::Probe)) {
+			(Some(settings), Ok(Some(_))) => HostConfinement {
+				write:   match settings.mode {
+					ExecSandboxMode::ReadOnly => WriteScope::ReadOnly,
+					ExecSandboxMode::WorkspaceWrite => WriteScope::WorkspaceWrite,
+					ExecSandboxMode::Off => WriteScope::Unconfined,
+				},
+				network: match settings.network_confinement() {
+					NetworkConfinement::Unconfined => NetworkScope::Unrestricted,
+					NetworkConfinement::Disabled => NetworkScope::Disabled,
+					NetworkConfinement::Scoped => NetworkScope::Scoped,
+				},
+			},
+			_ => HostConfinement::NONE,
+		}
+	}
+
 	fn open_session(
 		&self,
 		request: OpenSessionRequest,
@@ -322,6 +370,10 @@ struct HostInner {
 	persistence:            Mutex<Option<ProcessPersistence>>,
 	next_order:             AtomicU64,
 	sandbox:                Mutex<Option<SandboxConfig>>,
+	/// The user's own settings turned the sandbox off. A project cannot: its
+	/// configuration may only set project-scoped convars, and no sandbox convar
+	/// is one.
+	sandbox_off_by_user:    AtomicBool,
 	/// What the document server may not check, for the session note.
 	document_note:          Mutex<Option<Str>>,
 	/// Opt-in utility builtins (`sv_shell_builtins_extra`) that shells and
@@ -935,6 +987,7 @@ impl ExecHost {
 				persistence: Mutex::new(None),
 				next_order: AtomicU64::new(1),
 				sandbox: Mutex::new(None),
+				sandbox_off_by_user: AtomicBool::new(false),
 				document_note: Mutex::new(None),
 				extra_builtins: Mutex::new(Arc::from([])),
 				sandbox_approval_route: Mutex::new(None),
@@ -996,6 +1049,10 @@ impl ExecHost {
 			state:          OnceLock::new(),
 		});
 		*self.inner.sandbox.lock() = config;
+		self
+			.inner
+			.sandbox_off_by_user
+			.store(settings.off_by_user, Ordering::Release);
 	}
 
 	/// Sets what sandboxed sessions hear about the document server they share.
@@ -3408,7 +3465,7 @@ async fn run_session_command(
 	} else {
 		result
 	};
-	let (denial, network_marker, refusal_marker) = {
+	let (denial, named, network_marker, refusal_marker) = {
 		let sequencer = sequencer.lock();
 		let denial = classify_sandbox_denial(
 			sandbox_active,
@@ -3425,7 +3482,16 @@ async fn run_session_command(
 			.refusal_scan
 			.as_ref()
 			.is_some_and(NetworkMarkerScan::found);
-		(denial, marker, refused)
+		// Only the report names the path: an approval still needs an exact fact.
+		let named = denial
+			.as_ref()
+			.filter(|denial| denial.fact == SandboxDenialFact::Unknown)
+			.and(command.sandbox.as_deref())
+			.and_then(|sandbox| {
+				let diagnostic = sequencer.sandbox_diagnostic.as_deref().unwrap_or_default();
+				sandbox.named_refusal(diagnostic, shell.working_dir())
+			});
+		(denial, named, marker, refused)
 	};
 	// A command that succeeds may only have printed such a text.
 	let refusal_failed = refusal_marker && matches!(result.command_end(), CommandEnd::Failed);
@@ -3537,7 +3603,10 @@ async fn run_session_command(
 		push_network_diag(&command, network_trouble, CommandEnd::Failed);
 		finish_session_command(
 			&command,
-			RunTerminal::Denied { exit_code: denial.exit_code, fact: denial.fact },
+			RunTerminal::Denied {
+				exit_code: denial.exit_code,
+				fact:      named.unwrap_or(denial.fact),
+			},
 			started_at.elapsed(),
 			shell.working_dir(),
 		)
@@ -3849,11 +3918,17 @@ impl RunTerminal {
 		projection: Option<v1::OutputProjection>,
 	) -> ExecStatusMsg {
 		let props = match &self {
-			Self::Denied { fact, .. } => Some(WireValueMap {
-				fields: BTreeMap::from([(SANDBOX_DENIED_PATH_PROP.to_owned(), WireValue {
-					kind: Some(wire_value::Kind::String(sandbox_fact_label(fact).to_string())),
-				})]),
-			}),
+			Self::Denied { fact, .. } => {
+				let text = |text: String| WireValue { kind: Some(wire_value::Kind::String(text)) };
+				let mut fields = BTreeMap::from([(
+					SANDBOX_DENIED_PATH_PROP.to_owned(),
+					text(sandbox_fact_label(fact).to_string()),
+				)]);
+				if let Ok(refusal) = serde_json::to_string(&fact_refusal(fact)) {
+					fields.insert(omp_exec::REFUSAL_PROP.to_owned(), text(refusal));
+				}
+				Some(WireValueMap { fields })
+			},
 			_ => None,
 		};
 		let (outcome, exit_code, signal, aborted) = match self {
@@ -3882,6 +3957,27 @@ struct SandboxDenial {
 	exit_code: Option<i32>,
 	fact:      SandboxDenialFact,
 }
+/// The fact as the typed refusal that a run's caller records.
+fn fact_refusal(fact: &SandboxDenialFact) -> Refusal {
+	let shown = |path: &Path| sf!("{}", path.display());
+	let (missing, enforced_by) = match fact {
+		SandboxDenialFact::ReadPath(path) => {
+			(MissingCapability::Read { path: shown(path) }, Enforcer::Sandbox)
+		},
+		SandboxDenialFact::WritePath(path) => {
+			(MissingCapability::Write { path: shown(path) }, Enforcer::Sandbox)
+		},
+		SandboxDenialFact::RemoveEntry(path) => {
+			(MissingCapability::Remove { path: shown(path) }, Enforcer::Sandbox)
+		},
+		SandboxDenialFact::Network { host, port } => {
+			(MissingCapability::Network { host: host.clone(), port: *port }, Enforcer::EgressBroker)
+		},
+		SandboxDenialFact::Unknown => (MissingCapability::Unidentified, Enforcer::Sandbox),
+	};
+	Refusal { missing, enforced_by }
+}
+
 fn sandbox_fact_label(fact: &SandboxDenialFact) -> Str {
 	match fact {
 		SandboxDenialFact::ReadPath(path) => sf!("read {}", path.display()),

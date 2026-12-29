@@ -29,13 +29,13 @@ use std::{error::Error as StdError, future::Future, path::Path};
 pub use definition::{DefinitionError, PhaseSpec, WorkflowDefinition};
 pub use failpoint::{Failpoint, Failpoints};
 use omp_adw::{
-	NetworkScope, OnReject, Outcome, Phase, PhaseName, Posture, ReplayError, ReplayEvent, Run,
-	RunError, SelectedInput, Step, WriteScope,
+	NetworkScope, OnReject, Outcome, Phase, PhaseName, Posture, PostureError, ReplayError,
+	ReplayEvent, Run, RunError, SelectedInput, Step, WriteScope,
 };
 use omp_core::Str;
 use omp_journal::runlog::{
-	CriterionRecord, EffectKey, IndependenceRecord, InputVersion, PhaseDispatch, PhaseSettle,
-	RunDone, RunHalt, RunLog, RunLogError, RunRecord, SettleStatus,
+	CapabilityRefusal, CriterionRecord, EffectKey, IndependenceRecord, InputVersion, PhaseDispatch,
+	PhaseSettle, RunDone, RunHalt, RunLog, RunLogError, RunRecord, SettleStatus,
 };
 pub use recover::{Recovery, resume_with};
 use tokio_util::sync::CancellationToken;
@@ -70,6 +70,8 @@ pub struct PhaseResult {
 	pub confidence:   Option<u16>,
 	/// The judge's probability per thousand (ADR 0053 D4-G9).
 	pub probability:  Option<u16>,
+	/// What a refused command lacked. Absent when nothing was refused.
+	pub refusal:      Option<CapabilityRefusal>,
 }
 
 /// The disposition of one settled phase attempt.
@@ -430,7 +432,9 @@ async fn drive<H: AdwHost>(
 
 	loop {
 		if cancel.is_cancelled() {
-			append(&mut log, || RunRecord::Halt(RunHalt { reason: Str::new_static("cancelled") }))?;
+			append(&mut log, || {
+				RunRecord::Halt(RunHalt { reason: Str::new_static("cancelled"), refusal: None })
+			})?;
 			return Ok(cancelled(records));
 		}
 		let mut posture_error = None;
@@ -459,7 +463,9 @@ async fn drive<H: AdwHost>(
 					// panic so a future loader change degrades visibly.
 					let reason =
 						Str::from(format!("phase `{}` carries no execution detail", phase.name.as_str()));
-					append(&mut log, || RunRecord::Halt(RunHalt { reason: reason.clone() }))?;
+					append(&mut log, || {
+						RunRecord::Halt(RunHalt { reason: reason.clone(), refusal: None })
+					})?;
 					return Ok(halted(records, Some(reason)));
 				};
 				// The scheduler only resolves posture when a phase has requirements.
@@ -500,7 +506,10 @@ async fn drive<H: AdwHost>(
 					Ok(result) => result,
 					Err(_) if cancel.is_cancelled() => {
 						append(&mut log, || {
-							RunRecord::Halt(RunHalt { reason: Str::new_static("cancelled") })
+							RunRecord::Halt(RunHalt {
+								reason:  Str::new_static("cancelled"),
+								refusal: None,
+							})
 						})?;
 						return Ok(cancelled(records));
 					},
@@ -511,7 +520,7 @@ async fn drive<H: AdwHost>(
 				// retry the run will never dispatch.
 				if cancel.is_cancelled() {
 					append(&mut log, || {
-						RunRecord::Halt(RunHalt { reason: Str::new_static("cancelled") })
+						RunRecord::Halt(RunHalt { reason: Str::new_static("cancelled"), refusal: None })
 					})?;
 					return Ok(cancelled(records));
 				}
@@ -533,6 +542,7 @@ async fn drive<H: AdwHost>(
 						criteria: result.criteria.clone(),
 						confidence: result.confidence,
 						probability: result.probability,
+						refusal: result.refusal.clone(),
 					})
 				})?;
 				failpoint::crash::<H::Error>(failpoints, Failpoint::AfterSettleAppend)?;
@@ -574,13 +584,20 @@ async fn drive<H: AdwHost>(
 			// with an empty ready set means the graph cannot progress.
 			Step::Wait => {
 				let reason = Str::new_static("no phase can proceed");
-				append(&mut log, || RunRecord::Halt(RunHalt { reason: reason.clone() }))?;
+				append(&mut log, || {
+					RunRecord::Halt(RunHalt { reason: reason.clone(), refusal: None })
+				})?;
 				return Ok(halted(records, Some(reason)));
 			},
 			// Blocked on posture is resumable: the host's posture may change.
 			Step::Blocked { error } => {
 				let reason = Str::from(error.to_string());
-				append(&mut log, || RunRecord::Halt(RunHalt { reason: reason.clone() }))?;
+				append(&mut log, || {
+					RunRecord::Halt(RunHalt {
+						reason:  reason.clone(),
+						refusal: Some(posture_refusal(&error)),
+					})
+				})?;
 				return Ok(RunExit {
 					code: 1,
 					status: RunStatus::Blocked,
@@ -599,6 +616,27 @@ async fn drive<H: AdwHost>(
 				return Ok(halted(records, halt_reason));
 			},
 		}
+	}
+}
+
+/// The requirement the host does not meet, as the journal keeps it.
+fn posture_refusal(error: &PostureError) -> CapabilityRefusal {
+	let (capability, target) = match error {
+		PostureError::Unreported { .. } => ("posture", None),
+		PostureError::Write { required, .. } => {
+			("write-scope", Some(Str::from(required.to_string())))
+		},
+		PostureError::Network { required, .. } => {
+			("network-scope", Some(Str::from(required.to_string())))
+		},
+		PostureError::Approval { required, .. } => {
+			("approval-scope", Some(Str::from(required.to_string())))
+		},
+	};
+	CapabilityRefusal {
+		capability: Str::new_static(capability),
+		target,
+		enforced_by: Str::new_static("host"),
 	}
 }
 
@@ -623,10 +661,11 @@ fn host_failed<E: StdError + 'static>(
 ) -> Result<RunExit<E>, Error<E>> {
 	append(log, || {
 		RunRecord::Halt(RunHalt {
-			reason: Str::from(format!(
+			reason:  Str::from(format!(
 				"phase `{}` attempt {attempt} failed in its host",
 				phase.name.as_str()
 			)),
+			refusal: None,
 		})
 	})?;
 	records.push(PhaseRecord {
@@ -739,6 +778,7 @@ mod tests {
 				criteria:     None,
 				confidence:   None,
 				probability:  None,
+				refusal:      None,
 			}))
 		}
 	}
@@ -988,6 +1028,7 @@ mod tests {
 				criteria:     None,
 				confidence:   None,
 				probability:  None,
+				refusal:      None,
 			}))
 		}
 	}
@@ -1189,6 +1230,7 @@ mod tests {
 				criteria:     None,
 				confidence:   None,
 				probability:  None,
+				refusal:      None,
 			}))
 		}
 	}
@@ -1250,6 +1292,7 @@ mod tests {
 			criteria:     None,
 			confidence:   None,
 			probability:  None,
+			refusal:      None,
 		})
 	}
 
@@ -1464,8 +1507,11 @@ depends_on = ["build"]
 		let mut log = RunLog::create(&journal, start(&definition)).expect("create");
 		log.append(&dispatch("build", CONFINED)).expect("dispatch");
 		log.append(&settle("build")).expect("settle");
-		log.append(&RunRecord::Halt(RunHalt { reason: Str::new_static("stopped by the operator") }))
-			.expect("halt");
+		log.append(&RunRecord::Halt(RunHalt {
+			reason:  Str::new_static("stopped by the operator"),
+			refusal: None,
+		}))
+		.expect("halt");
 		drop(log);
 
 		let host = Scripted::new(project.path(), CONFINED);
@@ -1574,6 +1620,7 @@ depends_on = ["build"]
 				criteria:     None,
 				confidence:   None,
 				probability:  None,
+				refusal:      None,
 			}))
 		}
 	}

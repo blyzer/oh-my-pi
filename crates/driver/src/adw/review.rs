@@ -190,7 +190,7 @@ mod tests {
 	}
 
 	fn halt() -> RunRecord {
-		RunRecord::Halt(RunHalt { reason: Str::new_static("cancelled") })
+		RunRecord::Halt(RunHalt { reason: Str::new_static("cancelled"), refusal: None })
 	}
 
 	fn review(event: ReviewEvent) -> RunRecord {
