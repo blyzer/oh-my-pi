@@ -101,12 +101,19 @@ impl Placed<'_> {
 pub struct HttpEgressHost {
 	client:    omp_http::Client,
 	placement: Arc<PlacementAuthority>,
+	/// Sends nothing: the session must not use the network.
+	offline:   bool,
 }
 
 impl HttpEgressHost {
 	pub(crate) fn new() -> Self {
 		let client = omp_http::no_redirect_client();
-		Self { client, placement: Arc::new(PlacementAuthority::default()) }
+		Self { client, placement: Arc::new(PlacementAuthority::default()), offline: false }
+	}
+
+	/// Refuses every request from now on.
+	pub(crate) const fn go_offline(&mut self) {
+		self.offline = true;
 	}
 
 	/// The credential authority this host places keys with, bound at
@@ -127,6 +134,9 @@ impl HttpEgressHost {
 		placement: Option<PlacementRequest<'_>>,
 		scopes: &omp_ext::scope::ScopeGrants,
 	) -> Result<pb::HttpResponse, HttpEgressError> {
+		if self.offline {
+			return Err(HttpEgressError::Offline);
+		}
 		if let Ok(url) = Url::parse(&request.url)
 			&& let Some(host) = url.host_str()
 		{
@@ -286,6 +296,9 @@ fn echoes_placed_value(headers: &[pb::HttpHeader], body: &[u8], value: &[u8]) ->
 pub enum HttpEgressError {
 	#[error("invalid HTTP egress request: {0}")]
 	InvalidArgument(#[source] HttpEgressInvalidArgument),
+	/// The session must not use the network, whatever the extension was granted.
+	#[error("this session must not use the network, so omp sent nothing")]
+	Offline,
 	#[error("HTTP egress request timed out")]
 	TimedOut,
 	#[error("HTTP egress response exceeds the bounded frame limit")]

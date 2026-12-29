@@ -23,7 +23,7 @@ use omp_journal::{
 	idempotency::IdempotencyKey,
 	runlog::{
 		CapabilityRefusal, Confinement, CriterionRecord, EffectKey, EvidenceRef, PhaseDispatch,
-		RunHalt, RunLog, RunRecord, RunStart, SettleStatus,
+		PhaseSettle, RunDone, RunHalt, RunLog, RunRecord, RunStart, SettleStatus,
 	},
 };
 use parking_lot::Mutex;
@@ -563,6 +563,87 @@ async fn an_unmet_requirement_of_a_later_command_stops_the_run_before_any_dispat
 		.expect("run");
 	assert_eq!(exit.status, RunStatus::Blocked);
 	assert!(host.seen.lock().is_empty(), "nothing was dispatched");
+}
+
+/// A phase that requires isolation counts as passed only when the journal says
+/// that omp enforced it. Otherwise resume stops with the reason and runs
+/// nothing: not the phase after it, and not the phase again.
+#[tokio::test]
+async fn a_pass_without_the_required_isolation_does_not_count_on_resume() {
+	for (confinement, done, counts) in [
+		(Some(Confinement::OmpConfined), false, true),
+		(Some(Confinement::PartlyConfined), false, false),
+		(Some(Confinement::Unconfined), false, false),
+		(Some(Confinement::UnverifiedExternal), false, false),
+		// A journal from before omp recorded it.
+		(None, false, false),
+		(Some(Confinement::OmpConfined), true, true),
+		(Some(Confinement::PartlyConfined), true, false),
+	] {
+		let mut world = World::new(&[]);
+		let root = world.project.path().to_path_buf();
+		fs::write(
+			root.join(WORKFLOWS_DIR).join("ship.toml"),
+			"[[phase]]\nname = \"build\"\nkind = \"agent\"\nprompt = \"b\"\nrequires = { write = \
+			 \"read-only\" }\n\n[[phase]]\nname = \"review\"\nkind = \"agent\"\nprompt = \
+			 \"r\"\ndepends_on = [\"build\"]\n",
+		)
+		.expect("workflow file");
+		world.definition = definition::load(&root, "ship").expect("definition");
+		let mut log = world.create();
+		let recorded = if done {
+			&["build", "review"][..]
+		} else {
+			&["build"]
+		};
+		for phase in recorded {
+			log.append(&RunRecord::Dispatch(PhaseDispatch {
+				phase: Str::new_static(phase),
+				attempt: 1,
+				inputs: Vec::new(),
+				executor: Str::new_static("native"),
+				posture: encode_posture(CONFINED),
+				effects: Vec::new(),
+				confinement,
+				unconfined_programs: Vec::new(),
+			}))
+			.expect("dispatch");
+			log.append(&RunRecord::Settle(PhaseSettle {
+				phase:        Str::new_static(phase),
+				attempt:      1,
+				status:       SettleStatus::Accepted,
+				feedback:     Str::default(),
+				verdict:      None,
+				independent:  None,
+				independence: None,
+				reason:       None,
+				criteria:     None,
+				confidence:   None,
+				probability:  None,
+			}))
+			.expect("settle");
+		}
+		if done {
+			log.append(&RunRecord::Done(RunDone { accepted: true }))
+				.expect("done");
+		}
+		drop(log);
+
+		let host = world.host(Gate::None);
+		let exit = world.resume(&host, None, None).await.expect("resume");
+		let case = format!("{confinement:?}, done {done}: {exit:?}");
+		let ran = host.seen.lock().clone();
+		if counts {
+			assert_eq!(exit.status, RunStatus::Accepted, "{case}");
+			assert_eq!(ran.len(), usize::from(!done), "{case}");
+			continue;
+		}
+		assert_eq!(exit.status, RunStatus::Blocked, "{case}");
+		assert_ne!(exit.code, 0, "{case}");
+		assert!(ran.is_empty(), "{case}: ran {ran:?}");
+		let reason = exit.reason.as_deref().unwrap_or_default();
+		assert!(reason.contains("phase `build` requires isolation"), "{case}");
+	}
 }
 
 /// A refused attempt that declared an effect may have had it before the

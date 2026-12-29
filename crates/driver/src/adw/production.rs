@@ -23,7 +23,7 @@ use omp_adw::{
 };
 use omp_agent::delegated::{DenyAll, ExecutorId, TurnEnd};
 use omp_contract::posture::{ApprovalMode, effective_approval_mode};
-use omp_core::{Hash32, Str, StrMut, sf};
+use omp_core::{Hash32, Str, StrMut, dirs::DataDirError, sf};
 use omp_env::EnvClient;
 use omp_envd::{
 	admission::probe_sandbox,
@@ -50,8 +50,8 @@ use tokio::sync::OnceCell;
 use tokio_util::sync::CancellationToken;
 
 use super::{
-	AdwHost, PhaseResult, PhaseSpec, RefusedCommand, WorkflowDefinition, independence,
-	needs_isolation,
+	AdwHost, PhaseResult, PhaseSpec, RefusedCommand, WorkflowDefinition, bounds_network,
+	independence, needs_isolation,
 	remote::{AdwExecPolicy, AdwRemoteError, SV_EXEC_FALLBACK_LOCAL, SV_EXEC_POLICY, eligible},
 	verdict,
 };
@@ -300,6 +300,7 @@ impl ProductionAdwHost {
 				gateway: self.gateway.clone(),
 				no_tools: self.gateway.is_some(),
 				confined: needs_isolation(phase.requires),
+				offline: bounds_network(phase.requires),
 				..child_kernel_options(&self.workspace_trust, model_override)
 			})
 			.await?;
@@ -830,7 +831,17 @@ impl AdwHost for ProductionAdwHost {
 				workspace_trust: trust,
 				..omp_envd::ActiveContentInputs::default()
 			};
-			omp_envd::unconfined::programs(&root, &ctx, &content)
+			let mut programs = omp_envd::unconfined::programs(&root, &ctx, &content)?;
+			// As `child_kernel_options`: the extensions of the user, and none of
+			// the workspace.
+			let home = omp_core::dirs::home_dir().ok_or(DataDirError::HomeUnset)?;
+			let disabled = crate::discovery::CL_DISABLED_EXTENSIONS.get(&ctx);
+			programs.extend(
+				crate::discovery::native::user_extension_ids(&root, &home, &disabled)
+					.into_iter()
+					.map(|id| sf!("extension host {id}")),
+			);
+			Ok::<_, DataDirError>(programs)
 		})
 		.await
 		.map_err(io::Error::other)?

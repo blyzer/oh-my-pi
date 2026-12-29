@@ -58,9 +58,16 @@ different accounts cannot overwrite one another's JSON count keys.
 `[omp-confined]`. An agent or review phase gets that only when it sets
 `requires.write` or `requires.network`. It then runs without MCP servers,
 language servers, debug adapters, direnv, the browser, subagents and Python
-cells, because those run outside omp's sandbox. Without the requirement it keeps
-them and is reported as `[partly-confined; not confined: …]` with their names.
+cells, because those run outside omp's sandbox. Its file tools can change only
+what the sandbox lets `bash` change. With `requires.network` it also has no web
+search, web page, forge or SSH access and no image generation, because omp sends
+those requests outside the sandbox. Without the requirement it keeps them and is
+reported as `[partly-confined; not confined: …]` with the names of the programs.
 In both cases its `bash` commands are sandboxed.
+
+`omp adw resume` does not count a phase with such a requirement as passed unless
+its journal says `omp-confined`. The run then stops with the reason and has to be
+started again.
 
 A write that the sandbox denies to an ordinary program, such as `git commit` or
 a write to the home directory, fails like any other command. With

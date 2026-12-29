@@ -260,8 +260,10 @@ impl EnvServer {
 	/// Opens a local environment host with owner-supplied sandbox deny paths.
 	///
 	/// Under a confined roster (`SelectedRoster::is_confined`) the host starts
-	/// no program outside the exec sandbox, and leaves the process records of
-	/// the project's daemon alone.
+	/// no program outside the exec sandbox, holds its own file changes to that
+	/// sandbox's write boundary, and leaves the process records of the project's
+	/// daemon alone. Under an offline one it sends no request for a tool or an
+	/// extension.
 	pub(crate) async fn open_local_with_protected_write_paths(
 		root: &Path,
 		state_dir: &Path,
@@ -275,6 +277,9 @@ impl EnvServer {
 		let confined = bridges
 			.selected_roster
 			.is_some_and(omp_tools::roster::SelectedRoster::is_confined);
+		let offline = bridges
+			.selected_roster
+			.is_some_and(omp_tools::roster::SelectedRoster::is_offline);
 		if confined
 			&& let Some(extension) = ext_host_config
 				.extensions
@@ -419,6 +424,12 @@ impl EnvServer {
 			workspace_trust,
 		);
 		exec.configure_sandbox(&sandbox_settings, workspace.root());
+		if confined {
+			// The sandbox holds what `bash` runs. The file tools write from this
+			// process, so they ask the same policy.
+			let sandbox = exec.child_sandbox().map_err(EnvdError::state)?;
+			documents.set_write_boundary(WriteBoundary::new(sandbox));
+		}
 		let mcp_settings = McpSettings::from_con(con, workspace_trust);
 		mcp.start_native_configs(mcp_settings.project_config)
 			.await
@@ -503,7 +514,7 @@ impl EnvServer {
 			session_id.clone(),
 			ext_hosts.session_generation(),
 		);
-		Ok(Self::new(
+		let mut host = Self::new(
 			identity,
 			Some(EnvironmentAuthorities {
 				documents,
@@ -543,7 +554,11 @@ impl EnvServer {
 			control_bindings.forge_devices,
 			#[cfg(feature = "cap-ci")]
 			control_bindings.ci_devices,
-		))
+		);
+		if offline {
+			host.http_egress.go_offline();
+		}
+		Ok(host)
 	}
 
 	/// Opens project resources through the owner-local document authority.

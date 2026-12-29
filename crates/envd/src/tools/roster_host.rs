@@ -21,8 +21,8 @@ use omp_tools::{
 	grep::SearchPolicy,
 	read::{ReadPolicy, conflicts::ConflictRegistry, resolver::ResolverTable},
 	roster::{
-		BuiltinRosterEntry, EnvironmentDeclare, EnvironmentInstall, RosterExtension, SessionInstall,
-		ToolGate,
+		BuiltinRosterEntry, EnvironmentDeclare, EnvironmentInstall, RosterExtension, SelectedRoster,
+		SessionInstall, ToolGate,
 	},
 	staging::StagedProposalRegistry,
 };
@@ -47,6 +47,8 @@ use crate::computer::ComputerSessionHost;
 use crate::media_devices;
 #[cfg(feature = "cap-media")]
 use crate::media_tts::SpeechConfig;
+#[cfg(feature = "cap-media")]
+use crate::write_boundary::WriteBoundary;
 use crate::{
 	EnvdError,
 	blobs::BlobHost,
@@ -106,6 +108,9 @@ pub(super) struct SessionHost<'a> {
 	image_config:       media_devices::ImageConfig,
 	#[cfg(feature = "cap-media")]
 	speech_config:      SpeechConfig,
+	/// What a confined session may write.
+	#[cfg(feature = "cap-media")]
+	write_boundary:     Option<WriteBoundary>,
 	checkpoint_control: AgentCheckpointControl,
 	telemetry_started:  bool,
 }
@@ -132,6 +137,7 @@ impl<'a> SessionHost<'a> {
 		#[cfg(feature = "cap-ci")] ci_devices: crate::forge_adapter::LiveCiDeviceClient,
 		#[cfg(feature = "cap-media")] image_config: media_devices::ImageConfig,
 		#[cfg(feature = "cap-media")] speech_config: SpeechConfig,
+		#[cfg(feature = "cap-media")] write_boundary: Option<WriteBoundary>,
 		confined: bool,
 	) -> Self {
 		let search_bridge = Arc::new(SearchBridgeHost::new(search));
@@ -165,6 +171,8 @@ impl<'a> SessionHost<'a> {
 			image_config,
 			#[cfg(feature = "cap-media")]
 			speech_config,
+			#[cfg(feature = "cap-media")]
+			write_boundary,
 			checkpoint_control: AgentCheckpointControl::default(),
 			telemetry_started: false,
 		}
@@ -242,6 +250,7 @@ impl SessionInstall for SessionHost<'_> {
 			self.blobs.clone(),
 			self.project_root.to_path_buf(),
 		)
+		.within(self.write_boundary.clone())
 	}
 
 	#[cfg(feature = "cap-media")]
@@ -253,6 +262,7 @@ impl SessionInstall for SessionHost<'_> {
 			self.blobs.clone(),
 			self.project_root.to_path_buf(),
 		)
+		.within(self.write_boundary.clone())
 	}
 
 	fn report_tool(&mut self) -> Self::Report {
@@ -559,8 +569,10 @@ impl<'a> EnvironmentHost<'a> {
 		}
 	}
 
-	/// `confined`: whether `vault://` must not start the Obsidian program.
-	pub(super) fn ensure_resources(&mut self, confined: bool) -> Result<(), EnvdError> {
+	/// A confined `roster` must not start the Obsidian program for `vault://`,
+	/// and an offline one must send no request for a read.
+	pub(super) fn ensure_resources(&mut self, roster: &SelectedRoster) -> Result<(), EnvdError> {
+		let (confined, offline) = (roster.is_confined(), roster.is_offline());
 		let user_config_root = omp_core::dirs::user_config_root()?;
 		#[cfg(feature = "cap-ssh")]
 		let ssh = omp_ssh::SshService::new(
@@ -584,11 +596,14 @@ impl<'a> EnvironmentHost<'a> {
 				vault: vault.clone(),
 				local_sessions: self.state_dir.join("sessions"),
 			});
-		self.read_sources = Some(ReadSourceAdapter::new(
-			self.documents.clone(),
-			self.workspace.clone(),
-			document_cache::project_document_cache(self.state_dir),
-		));
+		self.read_sources = Some(
+			ReadSourceAdapter::new(
+				self.documents.clone(),
+				self.workspace.clone(),
+				document_cache::project_document_cache(self.state_dir),
+			)
+			.offline(offline),
+		);
 		self.read_blobs = Some(SessionReadBlobs::open(self.blobs.clone(), self.session_id));
 		let conflicts = Arc::new(ConflictRegistry::default());
 		self.conflicts = Some(Arc::clone(&conflicts));
@@ -622,6 +637,7 @@ impl<'a> EnvironmentHost<'a> {
 			ssh,
 			security,
 			vault,
+			offline,
 		));
 		let environment_edit_dialect = env::var("OMP_EDIT_DIALECT").ok();
 		let force_hashline = env::var_os("OMP_STRICT_EDIT_MODE").is_some();
@@ -1240,6 +1256,8 @@ mod forge_bind_tests {
 			crate::media_devices::ImageConfig::default(),
 			#[cfg(feature = "cap-media")]
 			crate::media_tts::SpeechConfig::default(),
+			#[cfg(feature = "cap-media")]
+			None,
 			false,
 		);
 

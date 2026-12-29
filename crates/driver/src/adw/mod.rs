@@ -736,9 +736,16 @@ pub(crate) fn needs_isolation(requires: omp_adw::Requirement) -> bool {
 	requires
 		.write
 		.is_some_and(|scope| scope != WriteScope::Unconfined)
-		|| requires
-			.network
-			.is_some_and(|scope| scope != NetworkScope::Unrestricted)
+		|| bounds_network(requires)
+}
+
+/// Whether `requires` bounds the network. The requests that omp itself sends
+/// for a tool do not pass the sandbox or its allow-list, so such a phase gets
+/// none of them.
+pub(crate) fn bounds_network(requires: omp_adw::Requirement) -> bool {
+	requires
+		.network
+		.is_some_and(|scope| scope != NetworkScope::Unrestricted)
 }
 
 /// Ends a run at a phase that its host refuses to start.

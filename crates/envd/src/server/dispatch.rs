@@ -2224,6 +2224,16 @@ impl EnvServer {
 					return;
 				},
 			};
+		if let Err(denied) = self.documents().admit_boundary(&target) {
+			send_error(
+				responses,
+				request_id,
+				pb::ProtocolErrorCode::PermissionDenied,
+				&denied.to_string(),
+			)
+			.await;
+			return;
+		}
 		let kind = match &mutation {
 			privileged_mutation_intent::Mutation::Write(_) => "write",
 			privileged_mutation_intent::Mutation::Unlink(_) => "unlink",

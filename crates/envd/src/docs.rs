@@ -8,7 +8,7 @@ use std::{
 	path::{Path, PathBuf},
 	pin::Pin,
 	sync::{
-		Arc, Weak,
+		Arc, OnceLock, Weak,
 		atomic::{AtomicU64, Ordering},
 	},
 	time::Duration,
@@ -20,7 +20,8 @@ use omp_edit::store::EditStore;
 use omp_ext::workspace_trust::WorkspaceTrust;
 use omp_proto::{
 	document::v1::{
-		self as pb, client_frame, commit_transaction_response, document_target, server_frame,
+		self as pb, LspWriteScope, client_frame, commit_transaction_response, document_target,
+		server_frame,
 	},
 	lsp::{Diagnostic, Severity},
 };
@@ -45,7 +46,8 @@ use crate::{
 		diagnostics::parse_push,
 		wire::{self, FrameConfig},
 	},
-	write_scope,
+	write_boundary::WriteBoundary,
+	write_scope::{self, WriteScope, WriteScopeDenied},
 };
 /// The ACP editor on the other end of a session, as the environment reaches
 /// it for document buffers and write-backs (ADR 0037).
@@ -474,6 +476,7 @@ impl Drop for WorkspaceLease {
 
 impl Drop for DocumentLease {
 	fn drop(&mut self) {
+		self.host.leased.lock().remove(&self.lease_id);
 		let Some(connection) = self.host.current_connection() else {
 			return;
 		};
@@ -558,7 +561,7 @@ pub enum DocumentError {
 	/// subagent of a plan-mode session) refused the mutation before it
 	/// reached the authority.
 	#[error(transparent)]
-	WriteScope(#[from] crate::write_scope::WriteScopeDenied),
+	WriteScope(#[from] WriteScopeDenied),
 	/// The entry has to keep its name, because the command sandbox denies it by
 	/// that name.
 	#[error(transparent)]
@@ -632,6 +635,11 @@ struct Inner {
 	named_locations:    RwLock<NamedLocations>,
 	/// See [`DocumentHost::unchecked_moves`].
 	unchecked_moves:    RwLock<Option<Str>>,
+	/// See [`DocumentHost::set_write_boundary`].
+	write_boundary:     OnceLock<WriteBoundary>,
+	/// The URI behind each open lease, kept only for the boundary: a change can
+	/// name its document by the lease alone.
+	leased:             Mutex<FastHashMap<Bytes, Str>>,
 }
 
 /// See [`crate::exec_sandbox::named_locations`].
@@ -917,6 +925,8 @@ impl DocumentHost {
 			protected_writes: RwLock::new(crate::exec_settings::host_protected_write_paths().into()),
 			named_locations: RwLock::default(),
 			unchecked_moves: RwLock::default(),
+			write_boundary: OnceLock::new(),
+			leased: Mutex::default(),
 		});
 		install_connection(&inner, negotiated.1, negotiated.2, negotiated.3, negotiated.4, None);
 		Ok(Self { inner })
@@ -938,6 +948,103 @@ impl DocumentHost {
 			}
 		}
 		*current = merged.into();
+	}
+
+	/// Holds every change this host makes to what the exec sandbox lets a
+	/// command write. Set once, before the host serves a confined session.
+	pub(crate) fn set_write_boundary(&self, boundary: WriteBoundary) {
+		let _ = self.inner.write_boundary.set(boundary);
+	}
+
+	/// The boundary of a confined session; `None` for every other one.
+	pub(crate) fn write_boundary(&self) -> Option<&WriteBoundary> {
+		self.inner.write_boundary.get()
+	}
+
+	/// Admits a change to the absolute `path` under the write boundary, if any.
+	/// The caller asks the invocation's write scope itself.
+	pub(crate) fn admit_boundary(&self, path: &Path) -> Result<(), WriteScopeDenied> {
+		self
+			.write_boundary()
+			.map_or(Ok(()), |boundary| boundary.admit_path(path))
+	}
+
+	/// Admits a change to `uri` under the calling invocation's write scope and
+	/// the write boundary.
+	pub(crate) fn admit_uri(&self, uri: &str) -> Result<(), WriteScopeDenied> {
+		write_scope::admit_uri(uri)?;
+		self
+			.write_boundary()
+			.map_or(Ok(()), |boundary| boundary.admit_uri(uri))
+	}
+
+	/// As [`Self::admit_uri`], for the removal of the entry `uri` names.
+	fn admit_uri_removal(&self, uri: &str) -> Result<(), WriteScopeDenied> {
+		write_scope::admit_uri(uri)?;
+		self
+			.write_boundary()
+			.map_or(Ok(()), |boundary| boundary.admit_uri_removal(uri))
+	}
+
+	/// The write scope a language-server request carries. No language server
+	/// runs in a confined session; if one did, it could change nothing.
+	fn lsp_write_scope(&self) -> Option<LspWriteScope> {
+		match write_scope::current() {
+			Some(scope) => Some(scope.to_proto()),
+			None => self
+				.write_boundary()
+				.map(|_| WriteScope::ReadOnly.to_proto()),
+		}
+	}
+
+	/// Admits a change to the document `head` names.
+	fn admit_document(&self, head: &pb::DocumentHead) -> Result<(), WriteScopeDenied> {
+		match head.document.as_ref().map(|document| document.uri.as_str()) {
+			Some(uri) if !uri.is_empty() => self.admit_uri(uri),
+			_ => self.admit_unresolved("an unnamed document"),
+		}
+	}
+
+	/// Admits one transaction operation: its target, and a move's destination.
+	/// A write scope refuses a lease- or id-addressed target, which carries no
+	/// path; the write boundary knows the path behind a lease of this host.
+	fn admit_mutation(&self, mutation: &pb::DocumentMutation) -> Result<(), WriteScopeDenied> {
+		match mutation
+			.document
+			.as_ref()
+			.and_then(|document| document.target.as_ref())
+		{
+			Some(document_target::Target::Uri(uri)) => self.admit_uri(uri)?,
+			Some(document_target::Target::LeaseId(lease)) => {
+				write_scope::admit_unresolved("a lease-addressed document")?;
+				if let Some(boundary) = self.write_boundary() {
+					let uri = self.inner.leased.lock().get(lease).cloned();
+					match uri {
+						Some(uri) => boundary.admit_uri(&uri)?,
+						None => self.admit_unresolved("a document of an unknown lease")?,
+					}
+				}
+			},
+			_ => self.admit_unresolved("a document without a path")?,
+		}
+		match &mutation.operation {
+			Some(pb::document_mutation::Operation::Move(moved)) => {
+				self.admit_uri(&moved.destination_uri)
+			},
+			Some(pb::document_mutation::Operation::MoveWithContent(moved)) => {
+				self.admit_uri(&moved.destination_uri)
+			},
+			_ => Ok(()),
+		}
+	}
+
+	/// Refuses a change that names no path, wherever a scope or the boundary
+	/// would have to judge one.
+	fn admit_unresolved(&self, target: &str) -> Result<(), WriteScopeDenied> {
+		write_scope::admit_unresolved(target)?;
+		self
+			.write_boundary()
+			.map_or(Ok(()), |_| Err(WriteScopeDenied::OutsideSandbox { target: Str::new(target) }))
 	}
 
 	/// What to tell the session about denied paths that the document server may
@@ -1099,6 +1206,16 @@ impl DocumentHost {
 			}
 		}
 		drop(connection_state);
+		if self.write_boundary().is_some()
+			&& let Some(document) = &head.document
+		{
+			let uri = Str::new(&document.uri);
+			self
+				.inner
+				.leased
+				.lock()
+				.insert(opened.lease_id.clone(), uri);
+		}
 		let lease = DocumentLease {
 			lease_id: opened.lease_id.clone(),
 			head,
@@ -1209,7 +1326,7 @@ impl DocumentHost {
 		cancel: &CancellationToken,
 	) -> Result<pb::CommitTransactionResponse, DocumentError> {
 		self.ensure_owned(lease)?;
-		admit_document(lease.head())?;
+		self.admit_document(lease.head())?;
 		mutation.base_revision = Some(lease.revision()?);
 		let body = self
 			.request(
@@ -1266,7 +1383,7 @@ impl DocumentHost {
 		cancel: &CancellationToken,
 	) -> Result<pb::CommitTransactionResponse, DocumentError> {
 		for operation in &request.operations {
-			admit_mutation(operation)?;
+			self.admit_mutation(operation)?;
 			if let Some(uri) = moved_uri(operation) {
 				self.admit_move_uri(uri, false)?;
 			}
@@ -1332,7 +1449,7 @@ impl DocumentHost {
 		request: pb::CreateDirectoryRequest,
 		cancel: &CancellationToken,
 	) -> Result<pb::CreateDirectoryResponse, DocumentError> {
-		write_scope::admit_uri(&request.uri)?;
+		self.admit_uri(&request.uri)?;
 		let body = self
 			.request(client_frame::Body::CreateDirectory(request), cancel)
 			.await?;
@@ -1348,7 +1465,7 @@ impl DocumentHost {
 		request: pb::RemovePathRequest,
 		cancel: &CancellationToken,
 	) -> Result<pb::RemovePathResponse, DocumentError> {
-		write_scope::admit_uri(&request.uri)?;
+		self.admit_uri_removal(&request.uri)?;
 		let body = self
 			.request(client_frame::Body::RemovePath(request), cancel)
 			.await?;
@@ -1364,8 +1481,8 @@ impl DocumentHost {
 		request: pb::RenamePathRequest,
 		cancel: &CancellationToken,
 	) -> Result<pb::RenamePathResponse, DocumentError> {
-		write_scope::admit_uri(&request.source_uri)?;
-		write_scope::admit_uri(&request.destination_uri)?;
+		self.admit_uri_removal(&request.source_uri)?;
+		self.admit_uri(&request.destination_uri)?;
 		self.admit_move_uri(&request.source_uri, false)?;
 		let body = self
 			.request(client_frame::Body::RenamePath(request), cancel)
@@ -1382,7 +1499,7 @@ impl DocumentHost {
 		request: pb::CopyPathRequest,
 		cancel: &CancellationToken,
 	) -> Result<pb::CopyPathResponse, DocumentError> {
-		write_scope::admit_uri(&request.destination_uri)?;
+		self.admit_uri(&request.destination_uri)?;
 		let body = self
 			.request(client_frame::Body::CopyPath(request), cancel)
 			.await?;
@@ -1413,7 +1530,7 @@ impl DocumentHost {
 		request: pb::CreateSymlinkRequest,
 		cancel: &CancellationToken,
 	) -> Result<pb::CreateSymlinkResponse, DocumentError> {
-		write_scope::admit_uri(&request.link_uri)?;
+		self.admit_uri(&request.link_uri)?;
 		let body = self
 			.request(client_frame::Body::CreateSymlink(request), cancel)
 			.await?;
@@ -1429,7 +1546,11 @@ impl DocumentHost {
 		request: pb::CreateHardLinkRequest,
 		cancel: &CancellationToken,
 	) -> Result<pb::CreateHardLinkResponse, DocumentError> {
-		write_scope::admit_uri(&request.link_uri)?;
+		self.admit_uri(&request.link_uri)?;
+		// A second name for a file outside the boundary would be inside it.
+		if let Some(boundary) = self.write_boundary() {
+			boundary.admit_uri(&request.source_uri)?;
+		}
 		self.admit_move_uri(&request.source_uri, true)?;
 		let body = self
 			.request(client_frame::Body::CreateHardLink(request), cancel)
@@ -1446,7 +1567,7 @@ impl DocumentHost {
 		request: pb::SetPermissionsRequest,
 		cancel: &CancellationToken,
 	) -> Result<pb::SetPermissionsResponse, DocumentError> {
-		write_scope::admit_uri(&request.uri)?;
+		self.admit_uri(&request.uri)?;
 		let body = self
 			.request(client_frame::Body::SetPermissions(request), cancel)
 			.await?;
@@ -1570,7 +1691,7 @@ impl DocumentHost {
 		// The daemon scopes the request by this field; an explicit scope wins,
 		// otherwise the invocation's own write scope rides along.
 		if request.write_scope.is_none() {
-			request.write_scope = write_scope::current().map(|scope| scope.to_proto());
+			request.write_scope = self.lsp_write_scope();
 		}
 		let body = self
 			.request(client_frame::Body::LspRequest(request), cancel)
@@ -1590,7 +1711,7 @@ impl DocumentHost {
 		// The daemon scopes the notification by this field; an explicit scope
 		// wins, otherwise the invocation's own write scope rides along.
 		if request.write_scope.is_none() {
-			request.write_scope = write_scope::current().map(|scope| scope.to_proto());
+			request.write_scope = self.lsp_write_scope();
 		}
 		let body = self
 			.request(client_frame::Body::LspNotification(request), cancel)
@@ -2328,38 +2449,6 @@ fn ensure_requested_head(
 		return Err(DocumentError::MalformedResponse(MalformedReason::RevisionMismatch));
 	}
 	Ok(())
-}
-
-/// Admits a change to the document `head` names under the calling
-/// invocation's write scope.
-fn admit_document(head: &pb::DocumentHead) -> Result<(), write_scope::WriteScopeDenied> {
-	match head.document.as_ref().map(|document| document.uri.as_str()) {
-		Some(uri) if !uri.is_empty() => write_scope::admit_uri(uri),
-		_ => write_scope::admit_unresolved("an unnamed document"),
-	}
-}
-
-/// Admits one transaction operation under the calling invocation's write
-/// scope: its target, and a move's destination. Lease- and id-addressed
-/// targets carry no path here, so a scope refuses them.
-fn admit_mutation(mutation: &pb::DocumentMutation) -> Result<(), write_scope::WriteScopeDenied> {
-	match mutation
-		.document
-		.as_ref()
-		.and_then(|document| document.target.as_ref())
-	{
-		Some(document_target::Target::Uri(uri)) => write_scope::admit_uri(uri)?,
-		_ => write_scope::admit_unresolved("a lease-addressed document")?,
-	}
-	match &mutation.operation {
-		Some(pb::document_mutation::Operation::Move(moved)) => {
-			write_scope::admit_uri(&moved.destination_uri)
-		},
-		Some(pb::document_mutation::Operation::MoveWithContent(moved)) => {
-			write_scope::admit_uri(&moved.destination_uri)
-		},
-		_ => Ok(()),
-	}
 }
 
 /// The document a move names by path. Whoever moves a leased one asks

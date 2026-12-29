@@ -151,10 +151,15 @@ pub struct KernelOptions {
 	pub sessions_dir:       Option<PathBuf>,
 	/// Create the journal in the system temporary directory.
 	pub ephemeral:          bool,
-	/// Start no program outside omp's sandbox: a private environment without
-	/// MCP, language and debug servers, direnv, and every tool that starts such
-	/// a program (`omp_tools::roster::SelectedRoster::confined`).
+	/// Start no program outside omp's sandbox and change no file that the
+	/// sandbox protects: a private environment without MCP, language and debug
+	/// servers, direnv, and every tool that gets past the sandbox
+	/// (`omp_tools::roster::SelectedRoster::confined`).
 	pub confined:           bool,
+	/// Send no request for a tool from the omp process: no web, forge or SSH
+	/// access and no extension egress
+	/// (`omp_tools::roster::SelectedRoster::offline`). Inference still works.
+	pub offline:            bool,
 	/// Disable every project tool while retaining normal inference discovery.
 	pub no_tools:           bool,
 	/// Restrict the registry to these validated stable tool names.
@@ -2784,11 +2789,14 @@ pub async fn compose_kernel(
 	));
 	let inference_bridge =
 		tools_enabled.then(|| Arc::new(crate::bridges::InferenceBridge::default()));
-	let roster = if options.confined {
+	let mut roster = if options.confined {
 		omp_tools::roster::SelectedRoster::confined()
 	} else {
 		omp_tools::roster::SelectedRoster::production()
 	};
+	if options.offline {
+		roster = roster.offline();
+	}
 	let bridges = if tools_enabled {
 		omp_envd::RegistryBridges {
 			command_credentials: Some(Arc::new(crate::bridges::CommandCredentials)),

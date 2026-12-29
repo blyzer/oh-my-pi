@@ -144,6 +144,9 @@ pub mod worker_process;
 
 pub mod workspace;
 pub mod workspace_roots;
+mod write_boundary;
+#[cfg(all(test, unix))]
+mod write_boundary_tests;
 pub mod write_scope;
 use std::{
 	env,

@@ -39,7 +39,7 @@ use super::{
 	media_tts::{SpeechConfig, SpeechInput, SpeechOutput, SpeechProducer},
 	search_backend::SearchBridgeHost,
 };
-use crate::fault;
+use crate::{fault, write_boundary::WriteBoundary};
 
 /// Production ask-dialog vocalizer over the application inference facade.
 pub struct AskVocalizer {
@@ -360,13 +360,39 @@ enum MediaKind {
 
 /// Dyn-mounted media generator.
 pub struct MediaDevice {
-	spec:    ToolSpec,
-	kind:    MediaKind,
-	backend: Arc<SearchBridgeHost>,
-	image:   Option<ImageConfig>,
-	speech:  Option<Arc<SpeechProducer>>,
-	blobs:   BlobHost,
-	root:    PathBuf,
+	spec:     ToolSpec,
+	kind:     MediaKind,
+	backend:  Arc<SearchBridgeHost>,
+	image:    Option<ImageConfig>,
+	speech:   Option<Arc<SpeechProducer>>,
+	blobs:    BlobHost,
+	root:     PathBuf,
+	/// What a confined session may write; `None` for every other one.
+	boundary: Option<WriteBoundary>,
+}
+
+impl MediaDevice {
+	/// Holds `output_path` to `boundary`.
+	pub(crate) fn within(mut self, boundary: Option<WriteBoundary>) -> Self {
+		self.boundary = boundary;
+		self
+	}
+
+	/// The writable place that `output_path` names.
+	fn output_target(&self, output_path: &str) -> Result<OutputTarget, MediaFault> {
+		let mut target = OutputTarget::resolve(&self.root, output_path)?;
+		if let Some(boundary) = &self.boundary {
+			boundary
+				.admit_path(&target.target)
+				.map_err(|denied| MediaFault {
+					code:    sf!("output_path_refused"),
+					backend: sf!("filesystem"),
+					message: sf!("{denied}"),
+				})?;
+			target.boundary = Some(boundary.clone());
+		}
+		Ok(target)
+	}
 }
 
 /// Creates the `image_gen@4` dynamic device.
@@ -478,6 +504,7 @@ fn media_device(
 		speech,
 		blobs,
 		root,
+		boundary: None,
 	}
 }
 
@@ -557,7 +584,7 @@ impl MediaDevice {
 	}
 
 	fn finish_speech(&self, speech: SpeechOutput) -> Result<MediaPayload, MediaFault> {
-		let output = OutputTarget::resolve(&self.root, &speech.output_path)?;
+		let output = self.output_target(&speech.output_path)?;
 		let id = self.blobs.put(&speech.audio).map_err(media_blob_fault)?;
 		let output_path = Some(output.write(&speech.audio)?);
 		let media_type = Str::new_static(speech.media_type);
@@ -1057,6 +1084,7 @@ struct OutputTarget {
 	authored:  Str,
 	target:    PathBuf,
 	temporary: PathBuf,
+	boundary:  Option<WriteBoundary>,
 }
 
 fn now_ms() -> u128 {
@@ -1097,12 +1125,23 @@ impl OutputTarget {
 			std::process::id(),
 			now_ms()
 		));
-		Ok(Self { authored: Str::new(authored), target: canonical_parent.join(file_name), temporary })
+		Ok(Self {
+			authored: Str::new(authored),
+			target: canonical_parent.join(file_name),
+			temporary,
+			boundary: None,
+		})
 	}
 
 	/// Writes `bytes` through a same-directory temporary file and an atomic
 	/// rename, returning the authored path.
 	fn write(&self, bytes: &[u8]) -> Result<Str, MediaFault> {
+		if let Some(boundary) = &self.boundary {
+			boundary.replace(&self.target, media_io_fault, |mut file| {
+				io::Write::write_all(&mut file, bytes).map_err(media_io_fault)
+			})?;
+			return Ok(self.authored.clone());
+		}
 		let write_result = (|| -> io::Result<()> {
 			use std::io::Write as _;
 			let mut file = OpenOptions::new()
@@ -1149,8 +1188,7 @@ impl Tool for MediaDevice {
 				return;
 			}
 			if matches!(self.kind, MediaKind::Speech)
-				&& let Err(fault) = OutputTarget::resolve(
-					&self.root,
+				&& let Err(fault) = self.output_target(
 					params
 						.output_path
 						.as_deref()
@@ -1169,7 +1207,7 @@ impl Tool for MediaDevice {
 					let output = match params
 						.output_path
 						.as_deref()
-						.map(|path| OutputTarget::resolve(&self.root, path))
+						.map(|path| self.output_target(path))
 						.transpose()
 					{
 						Ok(output) => output,

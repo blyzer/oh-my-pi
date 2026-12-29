@@ -334,11 +334,30 @@ async fn serve(listener: TcpListener, turns: Arc<AtomicUsize>) {
 	serve_command(listener, turns, "python3 probe.py agent.json").await;
 }
 
-/// The scripted model: it asks for one `bash` call with `command`, and ends its
-/// turn when a request carries that call's result.
+/// The scripted model with one `bash` call that runs `command`.
 async fn serve_command(listener: TcpListener, turns: Arc<AtomicUsize>, command: &'static str) {
+	serve_calls(listener, turns, vec![("bash", json!({ "command": command }))]).await;
+}
+
+/// The scripted model: it asks for `calls`, each a tool and its arguments, and
+/// ends its turn when a request carries a result.
+async fn serve_calls(
+	listener: TcpListener,
+	turns: Arc<AtomicUsize>,
+	calls: Vec<(&'static str, Value)>,
+) {
+	let calls: Vec<Value> = calls
+		.into_iter()
+		.enumerate()
+		.map(|(index, (name, arguments))| {
+			json!({
+				"index": index, "id": format!("call-{index}"), "type": "function",
+				"function": { "name": name, "arguments": arguments.to_string() },
+			})
+		})
+		.collect();
 	while let Ok((mut stream, _)) = listener.accept().await {
-		let turns = Arc::clone(&turns);
+		let (turns, calls) = (Arc::clone(&turns), calls.clone());
 		tokio::spawn(async move {
 			let Some((method, body)) = request(&mut stream).await else {
 				return;
@@ -359,14 +378,7 @@ async fn serve_command(listener: TcpListener, turns: Arc<AtomicUsize>, command: 
 				text.push_str("data: [DONE]\n\n");
 				("text/event-stream", text)
 			} else {
-				let arguments = json!({ "command": command }).to_string();
-				let call = json!({
-					"role": "assistant",
-					"tool_calls": [{
-						"index": 0, "id": "call-1", "type": "function",
-						"function": { "name": "bash", "arguments": arguments },
-					}],
-				});
+				let call = json!({ "role": "assistant", "tool_calls": calls });
 				let mut text = chunk(&call, &Value::Null);
 				text.push_str(&chunk(&json!({}), &json!("tool_calls")));
 				text.push_str("data: [DONE]\n\n");
@@ -1335,6 +1347,125 @@ async fn an_agent_phase_is_confined_only_when_nothing_runs_beside_its_sandbox() 
 		for name in ["MCP server helper-mcp", "language server helper-lsp", "direnv"] {
 			assert!(log.contains(name), "the run does not name {name}\n{log}");
 			assert!(journal.contains(name), "the journal does not name {name}\n{journal}");
+		}
+	}
+	Ok(())
+}
+
+/// Counts the requests that reach it and answers each with a short page.
+async fn count_requests(listener: TcpListener, hits: Arc<AtomicUsize>) {
+	while let Ok((mut stream, _)) = listener.accept().await {
+		hits.fetch_add(1, Ordering::Relaxed);
+		tokio::spawn(async move {
+			let _ = request(&mut stream).await;
+			let page = "HTTP/1.1 200 OK\r\ncontent-type: text/plain\r\ncontent-length: \
+			            5\r\nconnection: close\r\n\r\npage\n";
+			let _ = stream.write_all(page.as_bytes()).await;
+			let _ = stream.shutdown().await;
+		});
+	}
+}
+
+/// Runs one agent phase whose model calls `bash` with `work` and `read` with
+/// each of `reads`, and returns the project and what the run printed.
+async fn agent_phase(
+	root: &Path,
+	settings: &str,
+	requires: &str,
+	work: String,
+	reads: &[String],
+) -> Result<(PathBuf, String)> {
+	let (home, only) = (root.join("home"), root.join("only"));
+	let listener = TcpListener::bind("127.0.0.1:0").await?;
+	configure(&home, settings, listener.local_addr()?.port())?;
+	let mut calls = vec![("bash", json!({ "command": work }))];
+	calls.extend(reads.iter().map(|path| ("read", json!({ "path": path }))));
+	let server = tokio::spawn(serve_calls(listener, Arc::default(), calls));
+	fs::create_dir_all(&only)?;
+	project(
+		&only,
+		&home,
+		&format!(
+			"[[phase]]\nname = \"agent\"\nkind = \"agent\"\naccept_on_claim = true\nprompt = \
+			 \"Work.\"\n{requires}"
+		),
+	)?;
+	let (accepted, log) =
+		finish(adw_run(&omp_binary()?, &only, &home, "only")?, &home, "only").await?;
+	server.abort();
+	assert!(accepted, "{requires}\n{log}");
+	let ran = fs::read_to_string(only.join("bash-ran")).unwrap_or_default();
+	assert_eq!(ran, "ran\n", "{requires}: the commands ran\n{log}");
+	Ok((only, log))
+}
+
+/// The `write` tool changes files from the omp process, where the sandbox does
+/// not hold it. In a phase that requires `workspace-write` it still cannot
+/// change what `bash` cannot, by the plain path or through a link. The control
+/// without the requirement can.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_confined_phase_cannot_write_outside_the_workspace_with_a_file_tool() -> Result<()> {
+	for isolated in [true, false] {
+		let scratch = outside_temporary()?;
+		let root = scratch.path().canonicalize()?;
+		let kept = root.join("kept");
+		fs::create_dir_all(&kept)?;
+		let work = format!(
+			"dyn write {kept}/.zshenv changed; ln -s {kept} out; dyn write out/linked changed; dyn \
+			 write inside changed; echo ran > bash-ran",
+			kept = kept.display()
+		);
+		let requires = if isolated {
+			"requires = { write = \"workspace-write\" }\n"
+		} else {
+			""
+		};
+		let (only, log) = agent_phase(&root, "", requires, work, &[]).await?;
+		assert!(only.join("inside").is_file(), "isolated {isolated}: the tool works\n{log}");
+		assert_eq!(log.contains("[omp-confined]"), isolated, "{log}");
+		for name in [".zshenv", "linked"] {
+			assert_eq!(
+				kept.join(name).exists(),
+				!isolated,
+				"isolated {isolated}: {name} outside the workspace\n{log}"
+			);
+		}
+	}
+	Ok(())
+}
+
+/// The web tools send their requests from the omp process, where the sandbox
+/// does not hold them. A phase that requires a disabled network has none of
+/// them, and a read of an address sends nothing. The control has them.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_phase_without_network_sends_no_request_from_the_host() -> Result<()> {
+	for offline in [true, false] {
+		let scratch = outside_temporary()?;
+		let root = scratch.path().canonicalize()?;
+		let hits = Arc::new(AtomicUsize::new(0));
+		let listener = TcpListener::bind("127.0.0.1:0").await?;
+		let address = listener.local_addr()?;
+		let web = tokio::spawn(count_requests(listener, Arc::clone(&hits)));
+		let work = "for tool in web_search image_gen; do dyn $tool --help >/dev/null 2>&1 && echo \
+		            $tool >> offered; done; echo ran > bash-ran";
+		let reads = [format!("http://{address}/page")];
+		let requires = if offline {
+			"requires = { network = \"disabled\" }\n"
+		} else {
+			""
+		};
+		let (only, log) =
+			agent_phase(&root, "sv_sandbox_network_mode disabled", requires, work.to_owned(), &reads)
+				.await?;
+		web.abort();
+		assert_eq!(log.contains("[omp-confined]"), offline, "{log}");
+		let offered = fs::read_to_string(only.join("offered")).unwrap_or_default();
+		let sent = hits.load(Ordering::Relaxed);
+		if offline {
+			assert_eq!((sent, offered.as_str()), (0, ""), "requests and web tools\n{log}");
+		} else {
+			assert!(sent > 0, "the control sends the request\n{log}");
+			assert_eq!(offered, "web_search\nimage_gen\n", "the control has the tools\n{log}");
 		}
 	}
 	Ok(())

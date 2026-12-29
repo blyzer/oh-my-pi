@@ -66,6 +66,8 @@ use crate::eval::ProcessEvalExec;
 use crate::media_devices;
 #[cfg(feature = "cap-media")]
 use crate::media_tts::{SpeechConfig, SpeechPreference};
+#[cfg(feature = "cap-media")]
+use crate::write_boundary::WriteBoundary;
 use crate::{
 	EnvdError, WorkerDeclarationFault,
 	admission::DynamicAdmission,
@@ -1165,6 +1167,7 @@ fn register_session_base(
 	tool_settings: &ToolSettings,
 	#[cfg(feature = "cap-media")] image_config: media_devices::ImageConfig,
 	#[cfg(feature = "cap-media")] speech_config: SpeechConfig,
+	#[cfg(feature = "cap-media")] write_boundary: Option<WriteBoundary>,
 	policy: ToolsPolicy,
 	roster: &omp_tools::roster::SelectedRoster,
 ) -> Result<SessionBaseOutput, EnvdError> {
@@ -1195,6 +1198,8 @@ fn register_session_base(
 		image_config,
 		#[cfg(feature = "cap-media")]
 		speech_config,
+		#[cfg(feature = "cap-media")]
+		write_boundary,
 		roster.is_confined(),
 	);
 	omp_tools::roster::install_session(&mut host, roster)?;
@@ -1574,6 +1579,10 @@ pub(crate) fn session_registry(
 		image_config(con),
 		#[cfg(feature = "cap-media")]
 		speech_config(con),
+		// The tools run in the owner's process, which is never confined: a confined
+		// session has its own environment.
+		#[cfg(feature = "cap-media")]
+		None,
 		policy,
 		&roster,
 	)?;
@@ -1735,6 +1744,8 @@ pub(crate) fn production_registry<
 			image_config(con),
 			#[cfg(feature = "cap-media")]
 			speech_config(con),
+			#[cfg(feature = "cap-media")]
+			documents.write_boundary().cloned(),
 			policy,
 			&roster,
 		)?;
@@ -1784,7 +1795,7 @@ pub(crate) fn production_registry<
 		&roster,
 		omp_tools::roster::InstallPhase::EnvironmentEarly,
 	)?;
-	environment.ensure_resources(roster.is_confined())?;
+	environment.ensure_resources(&roster)?;
 	omp_tools::roster::construct_environment(
 		&mut environment,
 		&roster,
@@ -3426,6 +3437,8 @@ mod tests {
 			image_config(&con),
 			#[cfg(feature = "cap-media")]
 			speech_config(&con),
+			#[cfg(feature = "cap-media")]
+			None,
 			ToolsPolicy::Auto,
 			&omp_tools::roster::SelectedRoster::production(),
 		)

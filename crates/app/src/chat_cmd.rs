@@ -636,6 +636,7 @@ impl Launch {
 			sessions_dir: session_dir.clone(),
 			ephemeral: no_session,
 			confined: false,
+			offline: false,
 			no_tools,
 			tools: tools.map(|tools| tools.0),
 			no_pty,

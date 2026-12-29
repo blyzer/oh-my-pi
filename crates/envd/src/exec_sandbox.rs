@@ -1221,6 +1221,82 @@ impl ExecSandboxAttempt {
 		}
 	}
 }
+/// For the writers of the omp process that a confined environment holds to this
+/// sandbox (`crate::write_boundary`). No approval reaches them.
+impl ExecSandbox {
+	/// Whether a command could write what `path` names, links followed.
+	pub(crate) fn admits_host_write(&self, path: &Path) -> bool {
+		self.file_policy.check_write(path).is_ok()
+	}
+
+	/// Whether a command could remove the entry `path` names.
+	pub(crate) fn admits_host_removal(&self, path: &Path) -> bool {
+		self.file_policy.check_remove(path).is_ok()
+	}
+
+	/// Opens the existing file `path` names for writing, as the shell does.
+	#[cfg(unix)]
+	pub(crate) fn open_host_write(&self, path: &Path) -> io::Result<fs::File> {
+		let request = OpenRequest { access: PathAccess::Write, create_mode: 0o666 };
+		Ok(self.file_policy.open(path, request)?)
+	}
+
+	/// Opens the directory that holds `path` and creates the missing ones, so
+	/// that a writer acts on the entry it returns and no longer on a path. The
+	/// walk starts at the writable root and follows no link.
+	#[cfg(unix)]
+	pub(crate) fn open_write_parent(
+		&self,
+		path: &Path,
+	) -> io::Result<(rustix::fd::OwnedFd, OsString)> {
+		use rustix::{
+			fs::{Mode, OFlags},
+			io::Errno,
+		};
+
+		#[cfg(any(target_os = "linux", target_os = "android"))]
+		let step = OFlags::PATH;
+		#[cfg(not(any(target_os = "linux", target_os = "android")))]
+		let step = OFlags::RDONLY;
+		let step = step | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+
+		let (resolved, _) = self
+			.file_policy
+			.admit_write(path)
+			.map_err(OpenError::from)?;
+		let denied =
+			|| io::Error::from(OpenError::from(FilePolicy::denied(&resolved, PathAccess::Write)));
+		let (root, relative) = self
+			.file_policy
+			.writable
+			.iter()
+			.find_map(|root| Some((root, resolved.strip_prefix(root).ok()?)))
+			.ok_or_else(denied)?;
+		let name = relative.file_name().ok_or_else(denied)?.to_os_string();
+		let mut directory = open_root(root)?;
+		for component in relative.parent().into_iter().flat_map(Path::components) {
+			let Component::Normal(component) = component else {
+				return Err(denied());
+			};
+			let mut next = rustix::fs::openat(&directory, component, step, Mode::empty());
+			if matches!(next, Err(Errno::NOENT)) {
+				match rustix::fs::mkdirat(&directory, component, Mode::from_raw_mode(0o777)) {
+					Ok(()) | Err(Errno::EXIST) => {},
+					Err(error) => return Err(error.into()),
+				}
+				next = rustix::fs::openat(&directory, component, step, Mode::empty());
+			}
+			directory = match next {
+				Ok(next) => next,
+				// Something else took the place of a directory after admission.
+				Err(Errno::LOOP | Errno::NOTDIR) => return Err(denied()),
+				Err(error) => return Err(error.into()),
+			};
+		}
+		Ok((directory, name))
+	}
+}
+
 impl ExecSandbox {
 	/// The refused path that a program's own error text names, if this
 	/// sandbox's policy refuses that path as well, ready to print.

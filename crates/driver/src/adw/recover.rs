@@ -15,18 +15,19 @@
 //!   in a resumable state.
 use std::error::Error as StdError;
 
-use omp_adw::{Outcome, PhaseName, Run, replay};
-use omp_core::Str;
+use omp_adw::{Outcome, Phase, PhaseName, Run, replay};
+use omp_core::{Str, sf};
 use omp_journal::runlog::{
-	EffectKey, PhaseDispatch, PhaseSettle, PhaseUncertain, RunHalt, RunLog, RunRecord, SettleStatus,
+	CapabilityRefusal, EffectKey, PhaseDispatch, PhaseSettle, PhaseUncertain, RunHalt, RunLog,
+	RunRecord, SettleStatus,
 };
 use tokio_util::sync::CancellationToken;
 
 use super::{
 	AdwHost, Error, PhaseRecord, PhaseResult, PhaseStatus, RunExit, RunStatus, WorkflowDefinition,
-	describe, drive,
+	blocked, describe, drive,
 	failpoint::{self, Failpoint, Failpoints},
-	had_no_effect, halted, open_dispatch,
+	had_no_effect, halted, needs_isolation, open_dispatch,
 	reconcile::{
 		EffectContext, EffectSettlement, ReconcilerRegistry, Reconciliation, settle_effects,
 	},
@@ -78,6 +79,9 @@ struct Recovered {
 /// A human decision records `adw.phase.uncertain` and `adw.run.halt`,
 /// dispatches nothing, and leaves the run resumable.
 ///
+/// A phase that passed keeps its result, with one exception: a phase that
+/// requires isolation and whose journal does not show it blocks the run.
+///
 /// # Errors
 ///
 /// [`Error::Replay`] when the journal disagrees with the workflow,
@@ -95,6 +99,17 @@ pub async fn resume_with<H: AdwHost>(
 	// A journal that already ended in `Done` is final: report its outcome
 	// without dispatching, since the log refuses any further append.
 	if let Some(RunRecord::Done(done)) = records.last() {
+		if done.accepted
+			&& let Some(unproven) =
+				unproven_pass(definition.workflow().phases().iter().map(AsRef::as_ref), records)
+		{
+			return Ok(RunExit {
+				code:    1,
+				status:  RunStatus::Blocked,
+				records: Vec::new(),
+				reason:  Some(unproven.reason),
+			});
+		}
 		return Ok(if done.accepted {
 			RunExit { code: 0, status: RunStatus::Accepted, records: Vec::new(), reason: None }
 		} else {
@@ -140,6 +155,21 @@ pub async fn resume_with<H: AdwHost>(
 			},
 		}
 	}
+	let passed = run.snapshot().phases;
+	let passed = definition
+		.workflow()
+		.phases()
+		.iter()
+		.zip(&passed)
+		.filter(|(_, state)| state.status == omp_adw::PhaseStatus::Passed)
+		.map(|(phase, _)| phase.as_ref());
+	if let Some(unproven) = unproven_pass(passed, records) {
+		let recovered = recovered
+			.into_iter()
+			.map(|recovered| recovered.record)
+			.collect();
+		return blocked(&mut Some(&mut log), recovered, unproven.reason, unproven.refusal);
+	}
 	let mut exit =
 		drive(definition, max_attempts, host, cancel, Some(&mut log), run, recovery.failpoints)
 			.await?;
@@ -154,6 +184,51 @@ pub async fn resume_with<H: AdwHost>(
 		exit.records.insert(0, recovered.record);
 	}
 	Ok(exit)
+}
+
+/// Why a run cannot build on a phase that its journal calls passed.
+struct UnprovenPass {
+	reason:  Str,
+	refusal: CapabilityRefusal,
+}
+
+/// The first of the `passed` phases that requires isolation and whose journal
+/// does not show that omp enforced it for the attempt that passed.
+///
+/// The phase does not run again: without a boundary the attempt can have
+/// changed anything, and resume never repeats such an attempt.
+fn unproven_pass<'a>(
+	passed: impl IntoIterator<Item = &'a Phase>,
+	records: &[RunRecord],
+) -> Option<UnprovenPass> {
+	passed
+		.into_iter()
+		.filter(|phase| needs_isolation(phase.requires))
+		.find_map(|phase| {
+			let name = phase.name.as_str();
+			let attempt = records.iter().rev().find_map(|record| match record {
+				RunRecord::Dispatch(dispatch) if dispatch.phase == name => Some(dispatch),
+				_ => None,
+			});
+			if attempt.is_some_and(PhaseDispatch::isolated) {
+				return None;
+			}
+			let recorded = attempt
+				.and_then(|attempt| attempt.confinement)
+				.map_or_else(|| Str::new_static("no confinement"), |state| sf!("{state}"));
+			Some(UnprovenPass {
+				reason:  sf!(
+					"phase `{name}` requires isolation, but the journal records {recorded} for the \
+					 attempt that passed, so omp does not count it. omp does not run the phase again \
+					 either, because that attempt may have changed something. Start a new run."
+				),
+				refusal: CapabilityRefusal {
+					capability:  Str::new_static("isolation"),
+					target:      Some(recorded),
+					enforced_by: Str::new_static("host"),
+				},
+			})
+		})
 }
 
 /// Whether the last dispatched attempt is known to have ended in a refusal that

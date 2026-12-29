@@ -1,10 +1,15 @@
 //! The programs that an ordinary agent session can start outside omp's sandbox.
 //!
 //! The sandbox holds what the session's `bash` runs. MCP, language and debug
-//! servers, direnv, the browser and Obsidian are programs of the user that omp
-//! starts beside it, without a sandbox. A session under
-//! `omp_tools::roster::SelectedRoster::confined` starts none of them; the
+//! servers, direnv, the browser, Obsidian and git's credential helpers are
+//! programs of the user that omp starts beside it, without a sandbox. A session
+//! under `omp_tools::roster::SelectedRoster::confined` starts none of them; the
 //! record of any other session names them.
+//!
+//! That record also names the extension hosts, which the caller of [`programs`]
+//! adds because it is the one that loads extensions. They run in a sandbox of
+//! their own, whose limits are the grants of the extension and not those of the
+//! session.
 
 use std::path::Path;
 
@@ -101,5 +106,28 @@ pub fn programs(
 	if omp_tools::settings::SV_VAULT_ENABLED.get(con) {
 		programs.push(Str::new_static("obsidian"));
 	}
+	if has_credential_helper(root) {
+		programs.push(Str::new_static("git credential helpers"));
+	}
 	Ok(programs)
+}
+
+/// Whether git asks a credential helper for some host in `root`. The forge
+/// tools and `issue://` and `pr://` reads look up a login that way.
+fn has_credential_helper(root: &Path) -> bool {
+	let args = ["config", "--get-regexp", r"^credential\.(.*\.)?helper$"].map(str::to_owned);
+	match omp_vcs::git::run_sync(root, &args) {
+		// `key value` on each line; an entry without a value only resets the
+		// ones before it.
+		Ok(output) if output.exit_code == 0 => output.stdout.lines().any(|line| {
+			line
+				.split_once(' ')
+				.is_some_and(|(_, value)| !value.trim().is_empty())
+		}),
+		// 1 is git's answer for no match. Any other code is a configuration that
+		// does not load.
+		Ok(output) => output.exit_code != 1,
+		// Without git nothing asks a helper.
+		Err(_) => false,
+	}
 }

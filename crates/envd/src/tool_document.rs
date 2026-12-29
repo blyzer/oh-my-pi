@@ -545,7 +545,11 @@ impl EditDocuments for DocumentHost {
 		let response = self
 			.commit_transaction(transaction_id.clone(), operations, &CancellationToken::new())
 			.await
-			.map_err(edit_unknown)?;
+			.map_err(|error| match error {
+				// Refused before the request was sent: nothing changed.
+				DocumentError::WriteScope(denied) => edit_invalid_commit(denied),
+				error => edit_unknown(error),
+			})?;
 		let committed = match response.outcome {
 			Some(commit_transaction_response::Outcome::Committed(committed))
 				if committed.transaction_id == transaction_id =>
@@ -1716,7 +1720,7 @@ impl WriteDocuments for DocumentHost {
 		let Some(services) = self.resource_mutations() else {
 			return Ok(None);
 		};
-		write_scope::admit_uri(&request.uri).map_err(scope_rejected)?;
+		self.admit_uri(&request.uri).map_err(scope_rejected)?;
 		let byte_len = request.content.len() as u64;
 		let revision = match request.capability {
 			MutationCapability::Ssh => {
@@ -1872,6 +1876,11 @@ impl WriteDocuments for DocumentHost {
 		// Before any effect (parent directories included): plan mode and a
 		// read-only subagent change nothing but the plan file.
 		write_scope::admit_path(&resolved.path).map_err(scope_rejected)?;
+		// The file tools write from this process, where the exec sandbox does not
+		// apply, so a confined session asks its policy here.
+		self
+			.admit_boundary(&resolved.path)
+			.map_err(scope_rejected)?;
 		// Before any folder is created and on either branch: a protected
 		// location is never written, even by an approved request (ADR 0072 D5).
 		crate::exec_settings::refuse_protected_write(&resolved.path, &self.protected_writes())
@@ -1898,18 +1907,27 @@ impl WriteDocuments for DocumentHost {
 			.path
 			.parent()
 			.ok_or_else(|| write_rejected("document path has no parent directory"))?;
-		tokio::fs::create_dir_all(parent)
-			.await
-			.map_err(write_rejected)?;
+		match self.write_boundary() {
+			Some(boundary) => boundary
+				.create_parents(&resolved.path)
+				.map_err(write_rejected)?,
+			None => tokio::fs::create_dir_all(parent)
+				.await
+				.map_err(write_rejected)?,
+		}
 
 		let content = Bytes::copy_from_slice(request.content.as_bytes());
 		let absolute_path = Str::from(resolved.path.to_string_lossy().into_owned());
 		self.invalidate_late_diagnostics_path(&absolute_path);
 		if !resolved.use_document_host {
-			atomic_write_plain(&resolved.path, &content).map_err(write_rejected)?;
+			match self.write_boundary() {
+				Some(boundary) => boundary.replace(&resolved.path, write_rejected, |mut file| {
+					io::Write::write_all(&mut file, &content).map_err(write_rejected)
+				})?,
+				None => atomic_write_plain(&resolved.path, &content).map_err(write_rejected)?,
+			}
 			let resolved_path = Str::from(resolved.path.to_string_lossy().into_owned());
-			let made_executable =
-				mark_executable_for_shebang(&resolved.path, request.content.as_bytes());
+			let made_executable = self.mark_executable(&resolved.path, request.content.as_bytes());
 			let snapshot_tag = record_write_snapshot(self, resolved_path.clone(), content.clone());
 			return Ok(PlainWriteResult {
 				resolved_path,
@@ -2009,7 +2027,7 @@ impl WriteDocuments for DocumentHost {
 		let resolved_path = document_path(head)
 			.map_err(|message| WriteCommitError::EffectsUnknown { reason: Str::from(message) })?;
 		let made_executable =
-			mark_executable_for_shebang(Path::new(resolved_path.as_str()), request.content.as_bytes());
+			self.mark_executable(Path::new(resolved_path.as_str()), request.content.as_bytes());
 		let snapshot_tag = record_write_snapshot(self, resolved_path.clone(), content.clone());
 		Ok(PlainWriteResult {
 			resolved_path,
@@ -2387,7 +2405,11 @@ async fn commit_conflict_content(
 			&CancellationToken::new(),
 		)
 		.await
-		.map_err(write_unknown)?;
+		.map_err(|error| match error {
+			// Refused before the request was sent: nothing changed.
+			DocumentError::WriteScope(denied) => scope_rejected(denied),
+			error => write_unknown(error),
+		})?;
 	let committed = match response.outcome {
 		Some(commit_transaction_response::Outcome::Committed(committed))
 			if committed.transaction_id == transaction_id =>
@@ -2465,6 +2487,16 @@ fn write_rejected(cause: impl std::fmt::Display) -> WriteCommitError {
 /// model-facing fault boundary.
 fn write_unknown(cause: impl std::fmt::Display) -> WriteCommitError {
 	WriteCommitError::EffectsUnknown { reason: sf!("{cause}") }
+}
+
+impl DocumentHost {
+	/// Makes a written script executable. Returns whether that changed its mode.
+	fn mark_executable(&self, path: &Path, content: &[u8]) -> bool {
+		match self.write_boundary() {
+			Some(boundary) => content.starts_with(b"#!") && boundary.make_executable(path),
+			None => mark_executable_for_shebang(path, content),
+		}
+	}
 }
 
 #[cfg(unix)]
@@ -3506,9 +3538,11 @@ fn write_archive_member_blocking(
 	refuse_host_protected_write(host, &final_path)?;
 	if let Some(parent) = final_path.parent() {
 		refuse_host_protected_write(host, parent)?;
-		std_fs::create_dir_all(parent).map_err(special_fault)?;
+		if host.write_boundary().is_none() {
+			std_fs::create_dir_all(parent).map_err(special_fault)?;
+		}
 	}
-	atomic_replace(&final_path, |output| match (format_for_path(&final_path), exists) {
+	replace_archive(host, &final_path, |output| match (format_for_path(&final_path), exists) {
 		(archive::ArchiveFormat::Zip, true) => {
 			let input = omp_walker::open_file(&final_path).map_err(special_fault)?;
 			rewrite_zip_member(input, output, &target.member_path, &content)
@@ -3684,11 +3718,15 @@ fn write_sqlite_row_blocking(
 		file.push(suffix);
 		omp_walker::refuse_process_path(Path::new(&file)).map_err(special_fault)?;
 	}
-	let mut connection = rusqlite::Connection::open_with_flags(
-		&absolute,
-		OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_URI,
-	)
-	.map_err(special_fault)?;
+	let mut flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_URI;
+	if host.write_boundary().is_some() {
+		// Judged again right before SQLite walks the path itself, and a link that
+		// a command puts there meanwhile fails the open.
+		host.admit_boundary(&absolute)?;
+		flags |= OpenFlags::SQLITE_OPEN_NOFOLLOW;
+	}
+	let mut connection =
+		rusqlite::Connection::open_with_flags(&absolute, flags).map_err(special_fault)?;
 	let progress = control.clone();
 	connection
 		.progress_handler(1_000, Some(move || progress.is_cancelled()))
@@ -3770,8 +3808,22 @@ fn resolve_special_write_path(
 	if let Some(scope) = scope {
 		scope.admit_path(&resolved)?;
 	}
+	host.admit_boundary(&resolved)?;
 	refuse_host_protected_write(host, &resolved)?;
 	Ok(resolved)
+}
+
+/// Replaces the archive at `path`, within the write boundary of a confined
+/// session.
+fn replace_archive(
+	host: &DocumentHost,
+	path: &Path,
+	write: impl FnOnce(std_fs::File) -> Result<(), backends::Fault>,
+) -> Result<(), backends::Fault> {
+	match host.write_boundary() {
+		Some(boundary) => boundary.replace(path, special_fault, write),
+		None => atomic_replace(path, write),
+	}
 }
 
 fn atomic_replace(
@@ -3795,7 +3847,7 @@ fn atomic_replace(
 	Ok(())
 }
 
-fn unique_temp_path(path: &Path) -> PathBuf {
+pub(crate) fn unique_temp_path(path: &Path) -> PathBuf {
 	static NEXT_SPECIAL_WRITE: AtomicU64 = AtomicU64::new(1);
 	let sequence = NEXT_SPECIAL_WRITE.fetch_add(1, Ordering::Relaxed);
 	let name = path

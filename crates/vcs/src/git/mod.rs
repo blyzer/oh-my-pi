@@ -21,7 +21,7 @@ use std::{
 
 pub use cli::{
 	COMMAND_TIMEOUT, CREDENTIAL_TIMEOUT, HelperCredential, NETWORK_TIMEOUT, OUTPUT_LIMIT_BYTES,
-	SYNC_TIMEOUT, clone, credential_fill,
+	SYNC_TIMEOUT, clone, credential_fill, run_sync,
 };
 pub use mutate::detach_git_dir;
 pub use patch::{join_patches, validate_hunk_selections};

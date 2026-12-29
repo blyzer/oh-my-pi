@@ -196,6 +196,7 @@ mod prelude {
 			WorkspaceOperations, WorkspaceSearchCase, WorkspaceSearchOptions,
 		},
 		workspace_roots::WorkspaceRootHost,
+		write_boundary::WriteBoundary,
 		write_scope::{self, WriteScope},
 	};
 }

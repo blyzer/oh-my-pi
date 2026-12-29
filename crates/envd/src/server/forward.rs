@@ -2707,7 +2707,9 @@ pub(in crate::server) async fn send_http_error(
 		HttpEgressError::ResponseTooLarge => pb::ProtocolErrorCode::ResourceExhausted,
 		HttpEgressError::UnsupportedSocksProxy { .. } => pb::ProtocolErrorCode::Internal,
 		HttpEgressError::Transport(_) => pb::ProtocolErrorCode::Internal,
-		HttpEgressError::OutOfScope(_) => pb::ProtocolErrorCode::PermissionDenied,
+		HttpEgressError::Offline | HttpEgressError::OutOfScope(_) => {
+			pb::ProtocolErrorCode::PermissionDenied
+		},
 		HttpEgressError::Placement(_) => PLACEMENT_REFUSED,
 	};
 	send_error(responses, request_id, code, &error.to_string()).await;

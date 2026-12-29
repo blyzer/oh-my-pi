@@ -413,6 +413,23 @@ pub fn admit_native_extensions_with_control(
 	}
 }
 
+/// The ids of the extensions of the user that a session without workspace
+/// extensions starts a host for.
+pub(crate) fn user_extension_ids(project_root: &Path, home: &Path, disabled: &[Str]) -> Vec<Str> {
+	let options = NativeAdmissionOptions {
+		explicit_roots: &[],
+		mode: NativeLoadMode::Merge,
+		include_workspace: false,
+		setting_overrides: &[],
+		disabled,
+	};
+	admit_native_extensions_inner(project_root, home, options, None)
+		.extensions
+		.into_iter()
+		.map(|extension| extension.spec.key.extension().clone())
+		.collect()
+}
+
 /// Test-only contained discovery without control grants.
 #[cfg(test)]
 fn admit_native_extensions_contained(

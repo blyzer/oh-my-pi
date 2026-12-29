@@ -151,15 +151,29 @@ fn rewrite_document_media_links(destination: &Path, conversion: &mut Conversion)
 
 #[derive(Clone)]
 struct SystemHttpClient {
-	inner: omp_http::Client,
+	inner:   omp_http::Client,
+	/// Sends nothing: the session must not use the network.
+	offline: bool,
 }
 
 impl SystemHttpClient {
 	fn new() -> Self {
-		Self { inner: READ_CLIENT.clone() }
+		Self { inner: READ_CLIENT.clone(), offline: false }
+	}
+
+	/// The one place every request of the read tools passes, whichever tool or
+	/// site reader asks.
+	fn admit(&self) -> Result<(), WebError> {
+		if self.offline {
+			return Err(WebError::request(
+				"this session must not use the network, so omp sent nothing",
+			));
+		}
+		Ok(())
 	}
 
 	async fn request(&self, request: HttpRequest) -> Result<HttpResponse, WebError> {
+		self.admit()?;
 		let mut authored_url = Url::parse(&request.url).map_err(invalid_url_fault)?;
 		validate_http_url(&authored_url)?;
 		authored_url.set_fragment(None);
@@ -170,6 +184,7 @@ impl SystemHttpClient {
 
 	/// Sends one POST: no retry, no user-agent rotation, no redirect, no cache.
 	async fn post_request(&self, request: HttpPostRequest) -> Result<HttpResponse, WebError> {
+		self.admit()?;
 		let mut authored_url = Url::parse(&request.url).map_err(invalid_url_fault)?;
 		validate_http_url(&authored_url)?;
 		authored_url.set_fragment(None);
@@ -610,6 +625,12 @@ impl ReadSourceAdapter {
 		}
 	}
 
+	/// Refuses every web request when `offline`.
+	pub(crate) const fn offline(mut self, offline: bool) -> Self {
+		self.http.offline = offline;
+		self
+	}
+
 	async fn stat_path(&self, authored: &str) -> Result<SourceStat, Fault> {
 		let candidate = resolve_authored_path(self.workspace.root(), authored);
 		let authored_metadata = tokio::fs::symlink_metadata(&candidate)
@@ -972,7 +993,23 @@ impl ReadSources for ReadSourceAdapter {
 			.ok_or_else(|| Fault::source("document media source filename is not UTF-8"))?;
 		let sequence = MEDIA_COMMIT_SEQUENCE.fetch_add(1, Ordering::Relaxed);
 		let destination = parent.join(format!(".{name}.media-{sequence:016x}"));
-		commit_document_media(&destination, conversion).map_err(source_fault)
+		let Some(boundary) = self.documents.write_boundary() else {
+			return commit_document_media(&destination, conversion).map_err(source_fault);
+		};
+		// The images are an extra of the read. Where the session may not write,
+		// the text keeps its placeholders and names no file.
+		if boundary.admit_path(&destination).is_err() {
+			return Ok(());
+		}
+		for attachment in &conversion.attachments {
+			boundary.replace(
+				&destination.join(attachment.name.as_str()),
+				source_fault,
+				|mut file| io::Write::write_all(&mut file, &attachment.bytes).map_err(source_fault),
+			)?;
+		}
+		rewrite_document_media_links(&destination, conversion);
+		Ok(())
 	}
 
 	fn record_snapshot(&self, record: SnapshotRecord) -> Result<Option<Str>, Fault> {
