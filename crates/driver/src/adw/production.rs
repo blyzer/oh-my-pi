@@ -30,9 +30,9 @@ use omp_envd::{
 	exec_settings::{ExecSandboxMode, NetworkConfinement, network_confinement},
 };
 use omp_exec::{
-	BackendId, Eligibility, EnvEntry, ExecutionBackend, ExecutionError, ExecutionEvent, ExecutionId,
-	ExecutionRequest, ExecutionRun, Intent, NeedSet, OutputSpec, Platform, PlatformRequirement,
-	ResourceRequirements, ToolchainId,
+	BackendId, Eligibility, EnvEntry, ExecHost as _, ExecutionBackend, ExecutionError,
+	ExecutionEvent, ExecutionId, ExecutionRequest, ExecutionRun, Intent, NeedSet, OutputSpec,
+	Platform, PlatformRequirement, ResourceRequirements, ToolchainId,
 };
 use omp_exec_local::{Config as LocalConfig, LocalBackend};
 use omp_ext::workspace_trust::{TrustDecision, WorkspaceTrust};
@@ -45,7 +45,7 @@ use tokio::sync::OnceCell;
 use tokio_util::sync::CancellationToken;
 
 use super::{
-	AdwHost, PhaseResult, PhaseSpec, independence,
+	AdwHost, PhaseResult, PhaseSpec, RefusedCommand, independence,
 	remote::{AdwExecPolicy, AdwRemoteError, SV_EXEC_FALLBACK_LOCAL, SV_EXEC_POLICY, eligible},
 	verdict,
 };
@@ -777,6 +777,28 @@ impl AdwHost for ProductionAdwHost {
 				Ok(())
 			},
 		}
+	}
+
+	async fn preflight(
+		&self,
+		_phase: &Phase,
+		spec: &PhaseSpec,
+	) -> Result<Option<RefusedCommand>, Self::Error> {
+		let PhaseSpec::Command { binary, args, .. } = spec else {
+			return Ok(None);
+		};
+		let remote =
+			matches!(self.exec_policy(), AdwExecPolicy::RemoteOnly | AdwExecPolicy::RemotePreferred)
+				&& eligible(binary, args);
+		// `admit` refuses an untrusted workspace, which must start no environment.
+		if remote || self.workspace_trust.trust() != WorkspaceTrust::Trusted {
+			return Ok(None);
+		}
+		let host = self.environment_owner().await?.exec_host();
+		Ok(host.command_refusal().map(|refusal| RefusedCommand {
+			refusal: crate::refusal::record(&refusal),
+			text:    crate::refusal::explain(binary, &refusal, b"", b""),
+		}))
 	}
 
 	async fn dispatch(

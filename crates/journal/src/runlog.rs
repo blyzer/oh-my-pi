@@ -328,10 +328,6 @@ pub struct PhaseSettle {
 	/// when the verdict gave none.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub probability:  Option<u16>,
-	/// What a refused command lacked. Absent when nothing was refused, and on
-	/// every record written before this field existed.
-	#[serde(default, skip_serializing_if = "Option::is_none")]
-	pub refusal:      Option<CapabilityRefusal>,
 }
 
 /// A command the sandbox or the host refused, as data.

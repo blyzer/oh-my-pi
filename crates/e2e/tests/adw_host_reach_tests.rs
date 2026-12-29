@@ -23,8 +23,12 @@ use std::{
 	env, fs,
 	io::{BufRead as _, BufReader, Write as _},
 	os::unix::fs::PermissionsExt as _,
-	path::Path,
+	path::{Path, PathBuf},
 	process::{Child, ChildStdin, ChildStdout, Stdio},
+	sync::{
+		Arc,
+		atomic::{AtomicUsize, Ordering},
+	},
 	time::Duration,
 };
 
@@ -40,7 +44,7 @@ use omp_ext::{
 		inventory::{InventoryBudget, inventory},
 	},
 };
-use omp_journal::runlog::{CapabilityRefusal, RunLog, RunRecord};
+use omp_journal::runlog::{CapabilityRefusal, RunLog, RunRecord, SettleStatus};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::{
@@ -327,12 +331,16 @@ fn chunk(delta: &Value, finish: &Value) -> String {
 
 /// The scripted model: it asks for one `bash` call, and ends its turn when a
 /// request carries that call's result.
-async fn serve(listener: TcpListener) {
+async fn serve(listener: TcpListener, turns: Arc<AtomicUsize>) {
 	while let Ok((mut stream, _)) = listener.accept().await {
+		let turns = Arc::clone(&turns);
 		tokio::spawn(async move {
 			let Some((method, body)) = request(&mut stream).await else {
 				return;
 			};
+			if method == "post" {
+				turns.fetch_add(1, Ordering::Relaxed);
+			}
 			let answered = body["messages"]
 				.as_array()
 				.is_some_and(|messages| messages.iter().any(|message| message["role"] == "tool"));
@@ -522,25 +530,64 @@ async fn a_phase_without_a_sandbox_is_refused_unless_the_user_turned_it_off() ->
 			let refusal = journaled_refusal(&home)?.expect("checked above");
 			assert_eq!(refusal.capability, "sandbox", "{case}\n{log}");
 			assert_eq!(refusal.enforced_by, "host", "{case}\n{log}");
-			assert!(log.contains("install Bubblewrap"), "{case}\n{log}");
+			assert!(log.contains("Install Bubblewrap"), "{case}\n{log}");
 		}
 	}
 	Ok(())
 }
 
-/// The refusal in the journal of the only run under `home`.
-fn journaled_refusal(home: &Path) -> Result<Option<CapabilityRefusal>> {
+/// The journal of the only run under `home`.
+fn journal(home: &Path) -> Result<PathBuf> {
 	let mut runs = fs::read_dir(home.join("data/adw/runs"))?
 		.map(|entry| Ok(entry?.path()))
 		.collect::<Result<Vec<_>>>()?;
 	runs.retain(|path| path.extension().is_some_and(|extension| extension == "oms"));
 	assert_eq!(runs.len(), 1, "{runs:?}");
-	let records = RunLog::read(&runs[0]).map_err(error)?;
-	Ok(records.into_iter().find_map(|record| match record {
-		RunRecord::Settle(settle) => settle.refusal,
+	Ok(runs.remove(0))
+}
+
+/// The records of the only run under `home`.
+fn records(home: &Path) -> Result<Vec<RunRecord>> {
+	RunLog::read(journal(home)?).map_err(error)
+}
+
+/// The refusal in the journal of the only run under `home`.
+fn journaled_refusal(home: &Path) -> Result<Option<CapabilityRefusal>> {
+	Ok(records(home)?.into_iter().find_map(|record| match record {
 		RunRecord::Halt(halt) => halt.refusal,
 		_ => None,
 	}))
+}
+
+/// The phase and attempt of every dispatch in the only run under `home`.
+fn dispatches(home: &Path) -> Result<Vec<(String, u32)>> {
+	Ok(records(home)?
+		.into_iter()
+		.filter_map(|record| match record {
+			RunRecord::Dispatch(dispatch) => Some((dispatch.phase.to_string(), dispatch.attempt)),
+			_ => None,
+		})
+		.collect())
+}
+
+/// Resumes the only run under `home`, still without starting it.
+fn adw_resume(binary: &Path, project: &Path, home: &Path, name: &str) -> Result<Command> {
+	let mut command = omp(binary, project, home, name)?;
+	command
+		.args(["adw", "resume"])
+		.arg(journal(home)?)
+		.arg("--project")
+		.arg(project);
+	Ok(command)
+}
+
+/// Runs `command` to its end and returns whether it succeeded and what the run
+/// `name` printed. The project daemon, not an embedded environment, served it.
+async fn finish(command: Command, home: &Path, name: &str) -> Result<(bool, String)> {
+	let status = OwnedProcess::spawn(command)?.wait(RUN_LIMIT).await?;
+	let log = fs::read_to_string(home.join(format!("{name}.log")))?;
+	assert!(!log.contains(EMBEDDED), "{log}");
+	Ok((status.success(), log))
 }
 
 /// A scratch directory that no sandbox opens for writing, unlike `/tmp`.
@@ -548,40 +595,30 @@ fn outside_temporary() -> Result<tempfile::TempDir> {
 	Ok(tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR"))?)
 }
 
-/// A refused command phase says what was refused, by what, and what to do, in
-/// the run's output and as data in its journal, with the program's own output.
+/// The kernel refuses an external program without a record, so all that is
+/// known is what the program printed. The phase fails like any other, and the
+/// run adds a hint that names the program as its source and advises nothing.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_refused_phase_names_what_it_lacked() -> Result<()> {
+async fn a_programs_own_report_of_a_refusal_is_a_hint_and_no_verdict() -> Result<()> {
 	if !runs_user_extension_hosts("refusals on the ADW route")? {
 		return Ok(());
 	}
 	let binary = omp_binary()?;
-	let fetch = "import urllib.request; urllib.request.urlopen('http://refused.invalid/')";
-	for (command, capability, target, enforced_by, own_output, remedy) in [
+	let forged = "printf \"x: '/etc/\\033[31mowned': Operation not permitted\\n\" >&2; exit 1";
+	for (command, own_output, named) in [
 		(
 			json!(["git", "-c", "user.name=a", "-c", "user.email=a@b.c", "commit", "-m", "x"]),
-			"write",
-			"PROJECT/.git/index.lock",
-			"sandbox",
 			"index.lock",
-			"run this step yourself",
+			"PROJECT/.git/index.lock",
 		),
 		(
 			json!(["sh", "-c", "echo started; mkdir -p \"$HOME/.cache/tool\""]),
-			"write",
-			"HOME/.cache",
-			"sandbox",
 			"started",
-			"sv_sandbox_writable_roots",
+			"HOME/.cache",
 		),
-		(
-			json!(["python3", "-c", fetch]),
-			"network",
-			"refused.invalid:80",
-			"egress-broker",
-			"urllib",
-			"sv_sandbox_allow_domains",
-		),
+		(json!(["sh", "-c", forged]), "owned", "/etc/\\u{1b}[31mowned"),
+		// It names nothing: ordinary file permissions, or any other text.
+		(json!(["sh", "-c", "echo permission denied >&2; exit 1"]), "permission denied", ""),
 	] {
 		let scratch = outside_temporary()?;
 		let root = scratch.path().canonicalize()?;
@@ -605,49 +642,232 @@ async fn a_refused_phase_names_what_it_lacked() -> Result<()> {
 		let log = fs::read_to_string(home.join("only.log"))?;
 		assert!(!status.success(), "{command}\n{log}");
 		assert!(!log.contains(EMBEDDED), "{command}\n{log}");
-		let target = target
+		assert!(log.contains(own_output), "{command}: no {own_output:?}\n{log}");
+		let named = named
 			.replace("PROJECT", &only.to_string_lossy())
 			.replace("HOME", &home.to_string_lossy());
-		let refusal = journaled_refusal(&home)?;
-		let Some(refusal) = refusal else {
-			panic!("{command}: the journal holds no refusal\n{log}");
-		};
-		assert_eq!(refusal.capability, capability, "{command}\n{log}");
-		assert_eq!(refusal.enforced_by, enforced_by, "{command}\n{log}");
-		assert!(
-			refusal
-				.target
-				.as_ref()
-				.is_some_and(|found| found.starts_with(&target)),
-			"{command}: {refusal:?}\n{log}"
-		);
-		for text in [target.as_str(), own_output, remedy] {
-			assert!(log.contains(text), "{command}: no {text:?}\n{log}");
+		let hint = log
+			.lines()
+			.find(|line| line.contains("the program reported"));
+		assert_eq!(hint.is_some(), !named.is_empty(), "{command}\n{log}");
+		assert!(hint.is_none_or(|hint| hint.contains(&named)), "{command}: {hint:?}");
+		for verdict in ["was refused by", "config.cfg"] {
+			assert!(!log.contains(verdict), "{command}: {verdict:?}\n{log}");
 		}
+		assert_eq!(journaled_refusal(&home)?, None, "{command}\n{log}");
+		assert!(
+			records(&home)?
+				.iter()
+				.any(|record| matches!(record, RunRecord::Settle(settle)
+				if settle.status == SettleStatus::Rejected)),
+			"{command}: an ordinary rejection\n{log}"
+		);
 	}
 	Ok(())
 }
 
-/// `omp cleanse` reports the refusal of a checker in the same way and starts no
-/// repair: no edit can make a refused checker pass.
+/// What the egress broker refused stops the run and leaves the attempt open.
+/// Each sentence of its advice names only what is missing, and a resume after
+/// the user followed it goes on with the same attempt.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_refused_checker_names_what_it_lacked() -> Result<()> {
+async fn a_refused_connection_is_cured_by_following_the_advice() -> Result<()> {
+	if !runs_user_extension_hosts("refused connections on the ADW route")? {
+		return Ok(());
+	}
+	const DOMAINS: &str = "sv_sandbox_allow_domains";
+	const PORTS: &str = "sv_sandbox_allow_ports";
+	let binary = omp_binary()?;
+	let listener = TcpListener::bind("127.0.0.1:0").await?;
+	let port = listener.local_addr()?.port();
+	let server = tokio::spawn(serve(listener, Arc::default()));
+	let domains = format!("{DOMAINS} [localhost]");
+	let ports = format!("{PORTS} [80 443 {port}]");
+	for (before, advice) in [
+		(vec![], vec![&domains, &ports]),
+		(vec![&domains], vec![&ports]),
+		(vec![&ports], vec![&domains]),
+	] {
+		let scratch = outside_temporary()?;
+		let root = scratch.path().canonicalize()?;
+		let (home, only) = (root.join("home"), root.join("only"));
+		let settings = |lines: &[&String]| {
+			lines
+				.iter()
+				.fold("sv_sandbox_allow_localhost 1".to_owned(), |text, line| format!("{text}\n{line}"))
+		};
+		configure(&home, &settings(&before), port)?;
+		let fetch = format!(
+			"import os, urllib.request as u\nfor name in ('no_proxy', 'NO_PROXY'):\n \
+			 os.environ.pop(name, None)\nprint(u.urlopen('http://localhost:{port}/').status)"
+		);
+		let command = json!(["python3", "-c", fetch]);
+		project(
+			&only,
+			&home,
+			&format!("[[phase]]\nname = \"fetch\"\nkind = \"code\"\ncommand = {command}\n"),
+		)?;
+		let (accepted, log) =
+			finish(adw_run(&binary, &only, &home, "first")?, &home, "first").await?;
+		assert!(!accepted, "{log}");
+		let refusal = journaled_refusal(&home)?.expect("the broker recorded its refusal");
+		assert_eq!(refusal.capability, "network", "{log}");
+		assert_eq!(refusal.enforced_by, "egress-broker", "{log}");
+		assert_eq!(refusal.target.as_deref(), Some(format!("localhost:{port}").as_str()), "{log}");
+		assert!(log.contains("urllib"), "the program's own output\n{log}");
+		let said = log
+			.lines()
+			.find(|line| line.starts_with("This command cannot ask for approval"))
+			.expect("the run says what to do");
+		for (setting, line) in [(DOMAINS, &domains), (PORTS, &ports)] {
+			assert_eq!(said.contains(setting), advice.contains(&line), "{setting}: {said}");
+		}
+
+		let followed = before.iter().chain(&advice).copied().collect::<Vec<_>>();
+		configure(&home, &settings(&followed), port)?;
+		let (accepted, log) =
+			finish(adw_resume(&binary, &only, &home, "second")?, &home, "second").await?;
+		assert!(accepted, "{log}");
+		assert_eq!(dispatches(&home)?, vec![("fetch".to_owned(), 1); 2], "{log}");
+	}
+	server.abort();
+	Ok(())
+}
+
+/// A workflow whose command cannot be confined stops before its agent phase
+/// spends a model turn. Each way out that the text offers works, and the same
+/// run then goes on.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_host_without_a_usable_sandbox_stops_before_any_agent_and_its_advice_works() -> Result<()>
+{
+	if !runs_user_extension_hosts("the preflight on the ADW route")? {
+		return Ok(());
+	}
+	const MISSING: &str = "/nonexistent/bwrap";
+	let binary = omp_binary()?;
+	for (settings, first, advice, no_advice, followed, second) in [
+		("", Some(MISSING), "Install Bubblewrap", "Correct the", "", None),
+		(
+			"",
+			Some(MISSING),
+			"sv_sandbox_mode off",
+			"Correct the",
+			"sv_sandbox_mode off",
+			Some(MISSING),
+		),
+		(
+			// No backend here enforces it, so no sandbox can be built.
+			"sv_sandbox_read_deny_globs [\"*.pem\"]",
+			None,
+			"Correct the sv_sandbox_* settings",
+			"Install Bubblewrap",
+			"",
+			None,
+		),
+	] {
+		let scratch = outside_temporary()?;
+		let root = scratch.path().canonicalize()?;
+		let (home, only) = (root.join("home"), root.join("only"));
+		let listener = TcpListener::bind("127.0.0.1:0").await?;
+		let port = listener.local_addr()?.port();
+		let turns = Arc::new(AtomicUsize::new(0));
+		let server = tokio::spawn(serve(listener, Arc::clone(&turns)));
+		configure(&home, settings, port)?;
+		project(
+			&only,
+			&home,
+			"[[phase]]\nname = \"agent\"\nkind = \"agent\"\naccept_on_claim = true\nprompt = \
+			 \"Work.\"\n\n[[phase]]\nname = \"command\"\nkind = \"code\"\ncommand = [\"touch\", \
+			 \"ran\"]\ndepends_on = [\"agent\"]\n",
+		)?;
+		// The scripted model runs this file.
+		fs::write(only.join("probe.py"), "")?;
+
+		let with = |mut command: Command, bwrap: Option<&str>| {
+			if let Some(bwrap) = bwrap {
+				command.env("OMP_SANDBOX_BWRAP", bwrap);
+			}
+			command
+		};
+		let command = with(adw_run(&binary, &only, &home, "first")?, first);
+		let status = OwnedProcess::spawn(command)?.wait(RUN_LIMIT).await?;
+		let log = fs::read_to_string(home.join("first.log"))?;
+		assert!(!status.success(), "{log}");
+		assert_eq!(turns.load(Ordering::Relaxed), 0, "no model turn was paid for\n{log}");
+		assert_eq!(dispatches(&home)?, [], "{log}");
+		let refusal = journaled_refusal(&home)?.expect("the run records why it stopped");
+		assert_eq!(refusal.capability, "sandbox", "{log}");
+		assert!(log.contains(advice), "{log}");
+		assert!(!log.contains(no_advice), "{log}");
+
+		configure(&home, followed, port)?;
+		let command = with(adw_resume(&binary, &only, &home, "second")?, second);
+		let status = OwnedProcess::spawn(command)?.wait(RUN_LIMIT).await?;
+		let log = fs::read_to_string(home.join("second.log"))?;
+		assert!(status.success(), "{advice}\n{log}");
+		assert!(only.join("ran").exists(), "{log}");
+		assert_eq!(dispatches(&home)?, [("agent".to_owned(), 1), ("command".to_owned(), 1)]);
+		server.abort();
+	}
+	Ok(())
+}
+
+/// `omp cleanse` stops at a checker that the broker refused and starts no
+/// repair: no edit can make it pass. A checker that only prints such words has
+/// found something, and a repair starts.
+#[tokio::test(flavor = "multi_thread")]
+async fn cleanse_repairs_what_a_checker_found_and_stops_only_at_a_recorded_refusal() -> Result<()> {
 	if !runs_user_extension_hosts("refusals on the cleanse route")? {
 		return Ok(());
 	}
+	let fetch = "exec python3 -c \"import urllib.request; \
+	             urllib.request.urlopen('http://refused.invalid/')\"";
+	let (log, turns) = cleanse(fetch).await?;
+	for text in ["was refused by the egress-broker", "checker started", "sv_sandbox_allow_domains"] {
+		assert!(log.contains(text), "no {text:?}\n{log}");
+	}
+	assert_eq!(turns, 0, "{log}");
+
+	let finding = json!({
+		"reason": "compiler-message",
+		"message": {
+			"message": "unknown errno EPERM", "code": null, "level": "error", "children": [],
+			"rendered": "error: unknown errno EPERM",
+			"spans": [{
+				"file_name": "src/lib.rs", "byte_start": 0, "byte_end": 1, "line_start": 1,
+				"line_end": 1, "column_start": 1, "column_end": 2, "is_primary": true, "text": [],
+				"label": null, "suggested_replacement": null, "suggestion_applicability": null,
+				"expansion": null,
+			}],
+		},
+	});
+	let (log, turns) =
+		cleanse(&format!("echo '{finding}'\necho 'permission denied: EPERM' >&2\nexit 1")).await?;
+	assert!(!log.contains("was refused"), "{log}");
+	assert!(turns > 0, "a repair started\n{log}");
+	Ok(())
+}
+
+/// Runs `omp cleanse` over a project whose every checker is the shell script
+/// `checker`. Returns what it printed and how many model turns it took.
+///
+/// The workspace has no trust grant: in a trusted one no repair can start,
+/// because `omp cleanse` attaches its checkers as untrusted.
+async fn cleanse(checker: &str) -> Result<(String, usize)> {
 	let binary = omp_binary()?;
 	let scratch = outside_temporary()?;
 	let root = scratch.path().canonicalize()?;
 	let (home, only, tools) = (root.join("home"), root.join("only"), root.join("tools"));
-	configure(&home, "", 9)?;
+	let listener = TcpListener::bind("127.0.0.1:0").await?;
+	let turns = Arc::new(AtomicUsize::new(0));
+	configure(&home, "", listener.local_addr()?.port())?;
+	let server = tokio::spawn(serve(listener, Arc::clone(&turns)));
 	fs::create_dir_all(only.join("src"))?;
 	fs::write(only.join("Cargo.toml"), "[package]\nname = \"only\"\nversion = \"0.1.0\"\n")?;
 	fs::write(only.join("src/lib.rs"), "")?;
-	project(&only, &home, "[[phase]]\nname = \"a\"\nkind = \"code\"\ncommand = [\"true\"]\n")?;
 	// Every checker of this project is this stand-in for cargo.
 	fs::create_dir_all(&tools)?;
 	let cargo = tools.join("cargo");
-	fs::write(&cargo, "#!/bin/sh\necho checker started >&2\nmkdir -p \"$HOME/.cache/tool\"\n")?;
+	fs::write(&cargo, format!("#!/bin/sh\necho checker started >&2\n{checker}\n"))?;
 	fs::set_permissions(&cargo, fs::Permissions::from_mode(0o755))?;
 	let inherited = env::var_os("PATH").unwrap_or_default();
 	let path =
@@ -657,20 +877,10 @@ async fn a_refused_checker_names_what_it_lacked() -> Result<()> {
 	command
 		.args(["cleanse", "--all", "--model", "scripted/probe"])
 		.env("PATH", path);
-	let status = OwnedProcess::spawn(command)?.wait(RUN_LIMIT).await?;
-	let log = fs::read_to_string(home.join("cleanse.log"))?;
-	assert!(!status.success(), "{log}");
-	assert!(!log.contains(EMBEDDED), "{log}");
-	let target = home.join(".cache");
-	for text in [
-		target.to_string_lossy().as_ref(),
-		"was refused by the sandbox",
-		"checker started",
-		"sv_sandbox_writable_roots",
-	] {
-		assert!(log.contains(text), "no {text:?}\n{log}");
-	}
-	Ok(())
+	let (clean, log) = finish(command, &home, "cleanse").await?;
+	assert!(!clean, "{log}");
+	server.abort();
+	Ok((log, turns.load(Ordering::Relaxed)))
 }
 
 async fn refuses_every_way(network: &str) -> Result<()> {
@@ -680,7 +890,7 @@ async fn refuses_every_way(network: &str) -> Result<()> {
 	let listener = TcpListener::bind("127.0.0.1:0").await?;
 	let port = listener.local_addr()?.port();
 	configure(&home, &format!("sv_sandbox_network_mode {network}"), port)?;
-	let server = tokio::spawn(serve(listener));
+	let server = tokio::spawn(serve(listener, Arc::default()));
 	project(
 		&first,
 		&home,

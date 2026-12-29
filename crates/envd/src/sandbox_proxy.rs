@@ -813,7 +813,7 @@ fn refused_after_resolution(host: &str, allow_localhost: bool) -> bool {
 	}
 }
 
-fn domain_matches(rule: &str, host: &str) -> bool {
+pub(crate) fn domain_matches(rule: &str, host: &str) -> bool {
 	let rule = rule.trim().trim_end_matches('.');
 	if let Some(suffix) = rule.strip_prefix("*.") {
 		let suffix = suffix.to_ascii_lowercase();

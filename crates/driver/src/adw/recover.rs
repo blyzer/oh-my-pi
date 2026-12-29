@@ -109,7 +109,12 @@ pub async fn resume_with<H: AdwHost>(
 	let mut recovered = None;
 	if let Some((phase, attempt)) = replayed.in_flight {
 		let dispatch = open_dispatch(records, &phase, attempt);
-		match decide(host, definition, &recovery, log.run_id(), &phase, attempt, dispatch).await {
+		let decision = if ended_refused(records) {
+			Decision::Redispatch
+		} else {
+			decide(host, definition, &recovery, log.run_id(), &phase, attempt, dispatch).await
+		};
+		match decision {
 			Decision::Redispatch => run.interrupt(&phase)?,
 			Decision::Settle(result) => {
 				recovered = Some(settle_attempt(
@@ -148,6 +153,30 @@ pub async fn resume_with<H: AdwHost>(
 		exit.records.insert(0, recovered.record);
 	}
 	Ok(exit)
+}
+
+/// Whether the last dispatched attempt is known to have ended in a refusal that
+/// lets it run again: the record right after its dispatch says so, and it
+/// either started no command or declared no effect that it could have had
+/// before.
+///
+/// A run that stops for a missing capability before it dispatches writes the
+/// same record. Behind an open dispatch it only does so once an earlier resume
+/// decided that the attempt may run again.
+fn ended_refused(records: &[RunRecord]) -> bool {
+	let last = records
+		.iter()
+		.rposition(|record| matches!(record, RunRecord::Dispatch(_)));
+	match last.map(|index| &records[index..]) {
+		Some(
+			[
+				RunRecord::Dispatch(dispatch),
+				RunRecord::Halt(RunHalt { refusal: Some(refusal), .. }),
+				..,
+			],
+		) => refusal.enforced_by == "host" || dispatch.effects.is_empty(),
+		_ => false,
+	}
 }
 
 /// Decides one attempt that was dispatched and never settled.
@@ -272,7 +301,6 @@ fn settle_attempt<E: StdError + 'static>(
 		criteria: result.criteria.clone(),
 		confidence: result.confidence,
 		probability: result.probability,
-		refusal: result.refusal.clone(),
 	}))?;
 	failpoint::crash(failpoints, Failpoint::AfterSettleAppend)?;
 	let outcome = if result.accepted {

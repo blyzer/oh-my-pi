@@ -15,6 +15,7 @@ use std::{
 #[cfg(unix)]
 use omp_core::process_files::is_process_file;
 use omp_core::{Str, StrMut, process_files::names_process, sf};
+use omp_exec::NetworkRule;
 use omp_sandbox::{
 	Capability, CommandWrapper, DegradationPolicy, EnvironmentSource, NetworkMode,
 	RUNTIME_READ_ROOTS, ResourceLimits, Runner, SandboxError, SandboxSpec, WriteMode,
@@ -34,7 +35,7 @@ use crate::{
 		UnscopedWrites, is_credential_store_path,
 	},
 	path_deny::{lies_within, on_disk},
-	sandbox_proxy::{BrokerDenial, BrokerRefusal, EgressGrants, ScopedProxy},
+	sandbox_proxy::{BrokerDenial, BrokerRefusal, EgressGrants, ScopedProxy, domain_matches},
 };
 
 #[cfg(unix)]
@@ -1222,25 +1223,56 @@ impl ExecSandboxAttempt {
 }
 impl ExecSandbox {
 	/// The refused path that a program's own error text names, if this
-	/// sandbox's policy refuses that path as well.
+	/// sandbox's policy refuses that path as well, ready to print.
 	///
-	/// The kernel tells no path, so the text is the only source. It counts only
-	/// on a line with the error that a sandbox gives (`EPERM`, `EROFS`):
-	/// `EACCES` comes from ordinary file permissions.
-	pub(crate) fn named_refusal(&self, diagnostic: &[u8], cwd: &Path) -> Option<SandboxDenialFact> {
+	/// The kernel tells no path, so the text is the only source, and any program
+	/// can print any path. It counts only on a line with the error that a
+	/// sandbox gives (`EPERM`, `EROFS`): `EACCES` comes from ordinary file
+	/// permissions.
+	pub(crate) fn reported_refusal(&self, diagnostic: &[u8], cwd: &Path) -> Option<Str> {
+		const REPORTED_CHARS: usize = 256;
+
 		let text = String::from_utf8_lossy(diagnostic);
 		named_paths(&text)
 			.map(|word| cwd.join(word))
-			.find_map(|path| {
-				if self.file_policy.check_read(&path).is_err() {
-					Some(SandboxDenialFact::ReadPath(path))
-				} else if self.file_policy.check_write(&path).is_err() {
-					Some(SandboxDenialFact::WritePath(path))
-				} else {
-					None
-				}
+			.find(|path| {
+				self.file_policy.check_read(path).is_err()
+					|| self.file_policy.check_write(path).is_err()
 			})
+			.map(|path| printable(&path.to_string_lossy(), REPORTED_CHARS))
 	}
+
+	/// Which rules of this sandbox's scoped network do not allow `host:port`,
+	/// an endpoint that its broker refused by policy.
+	pub(crate) fn network_rule(&self, host: &str, port: u16) -> NetworkRule {
+		let host_allowed = self
+			.settings
+			.allow_domains
+			.iter()
+			.any(|rule| domain_matches(rule.as_str(), host));
+		match (host_allowed, self.settings.allow_ports.contains(&port)) {
+			(true, _) => NetworkRule::Port,
+			(false, true) => NetworkRule::Host,
+			(false, false) => NetworkRule::HostAndPort,
+		}
+	}
+}
+
+/// `text` without line breaks, terminal controls and invisible characters, and
+/// no longer than `limit` characters.
+pub(crate) fn printable(text: &str, limit: usize) -> Str {
+	let mut shown = String::new();
+	for (count, char) in text.chars().enumerate() {
+		if count == limit {
+			shown.push('…');
+			break;
+		}
+		match char {
+			'\'' | '"' | '\\' => shown.push(char),
+			_ => shown.extend(char.escape_debug()),
+		}
+	}
+	Str::from(shown)
 }
 
 /// What a program's error lines name in the place of a path, best guess first:
@@ -3821,6 +3853,15 @@ mod tests {
 		.expect("amended policy");
 		assert!(amended.file_policy.check_read(&denied).is_ok());
 	}
+	/// A program chooses the text, so it can neither drive the terminal nor fill
+	/// it, and a reader sees what is there.
+	#[test]
+	fn text_of_a_program_is_escaped_and_bounded() {
+		assert_eq!(printable("/h/it's \"é\"", 40), "/h/it's \"é\"");
+		assert_eq!(printable("/h/\u{1b}[2J\n\u{202e}x", 40), "/h/\\u{1b}[2J\\n\\u{202e}x");
+		assert_eq!(printable(&"x".repeat(50), 40), format!("{}…", "x".repeat(40)));
+	}
+
 	#[test]
 	fn an_error_line_names_its_path_and_never_its_program() {
 		for (line, name) in [

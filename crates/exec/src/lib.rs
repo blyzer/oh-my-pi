@@ -70,8 +70,9 @@ pub use cargo_just::{
 pub use deny::DEFAULT_UPLOAD_DENY;
 pub use digest::Digest;
 pub use error::{
-	CasOp, Enforcer, ExecutionError, ExecutionErrorKind, ForeignError, MissingCapability, NoSandbox,
-	REFUSAL_PROP, Refusal, Rejection, RemoteCancel, Stage, Unplaceable, fallback_eligible,
+	CasOp, Enforcer, ExecutionError, ExecutionErrorKind, ForeignError, MissingCapability,
+	NetworkRule, NoSandbox, REFUSAL_PROP, REPORTED_REFUSAL_PROP, Refusal, Rejection, RemoteCancel,
+	Stage, Unplaceable, fallback_eligible,
 };
 pub use handle::{ReattachHandle, ReattachSchema, ResumeSupport};
 pub use host::{

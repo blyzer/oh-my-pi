@@ -35,7 +35,7 @@ use omp_contract::{ApprovalRoute, ApprovalScope, ApprovalSpec, TicketState};
 use omp_core::{Hash32, Str, encoding::hex, sf};
 use omp_exec::{
 	Enforcer, ExecError, ExecEvent, HostConfinement, IdentityError, LeaseError, MissingCapability,
-	NoSandbox, ReadinessFault, Refusal,
+	NetworkRule, NoSandbox, ReadinessFault, Refusal,
 };
 use omp_journal::blob::{BlobStage, BlobStore};
 use omp_proto::{
@@ -89,6 +89,7 @@ use super::{
 	exec_sandbox,
 	exec_sandbox::{
 		ApprovedPathScope, ExecSandbox, ExecSandboxAttempt, SandboxConsumer, SandboxDenialFact,
+		printable,
 	},
 	exec_settings::{ExecSandboxMode, NetworkConfinement, SandboxSettings, ShellSettings},
 	process_identity::ProcessIdentity,
@@ -3465,7 +3466,12 @@ async fn run_session_command(
 	} else {
 		result
 	};
-	let (denial, named, network_marker, refusal_marker) = {
+	// What the program printed is no record: it may only be a hint.
+	let recorded = facts.denial.is_some()
+		|| shell_error
+			.as_ref()
+			.is_some_and(|error| matches!(error.kind(), omp_shell::ErrorKind::PathDenied(_)));
+	let (denial, reported, network_marker, refusal_marker) = {
 		let sequencer = sequencer.lock();
 		let denial = classify_sandbox_denial(
 			sandbox_active,
@@ -3482,16 +3488,15 @@ async fn run_session_command(
 			.refusal_scan
 			.as_ref()
 			.is_some_and(NetworkMarkerScan::found);
-		// Only the report names the path: an approval still needs an exact fact.
-		let named = denial
+		let reported = denial
 			.as_ref()
-			.filter(|denial| denial.fact == SandboxDenialFact::Unknown)
+			.filter(|_| !recorded)
 			.and(command.sandbox.as_deref())
 			.and_then(|sandbox| {
 				let diagnostic = sequencer.sandbox_diagnostic.as_deref().unwrap_or_default();
-				sandbox.named_refusal(diagnostic, shell.working_dir())
+				sandbox.reported_refusal(diagnostic, shell.working_dir())
 			});
-		(denial, named, marker, refused)
+		(denial, reported, marker, refused)
 	};
 	// A command that succeeds may only have printed such a text.
 	let refusal_failed = refusal_marker && matches!(result.command_end(), CommandEnd::Failed);
@@ -3605,7 +3610,9 @@ async fn run_session_command(
 			&command,
 			RunTerminal::Denied {
 				exit_code: denial.exit_code,
-				fact:      named.unwrap_or(denial.fact),
+				refusal: recorded.then(|| fact_refusal(&denial.fact, command.sandbox.as_deref())),
+				fact: denial.fact,
+				reported,
 			},
 			started_at.elapsed(),
 			shell.working_dir(),
@@ -3857,7 +3864,15 @@ enum RunTerminal {
 	Failed,
 	Timeout,
 	Cancelled,
-	Denied { exit_code: Option<i32>, fact: SandboxDenialFact },
+	Denied {
+		exit_code: Option<i32>,
+		fact:      SandboxDenialFact,
+		/// The denial as its enforcer recorded it. Absent when only the
+		/// program's output speaks of one.
+		refusal:   Option<Refusal>,
+		/// The path such an output names, ready to print.
+		reported:  Option<Str>,
+	},
 }
 
 fn wire_blob(reference: &omp_journal::blob::BlobRef) -> WireBlob {
@@ -3918,14 +3933,20 @@ impl RunTerminal {
 		projection: Option<v1::OutputProjection>,
 	) -> ExecStatusMsg {
 		let props = match &self {
-			Self::Denied { fact, .. } => {
+			Self::Denied { fact, refusal, reported, .. } => {
 				let text = |text: String| WireValue { kind: Some(wire_value::Kind::String(text)) };
 				let mut fields = BTreeMap::from([(
 					SANDBOX_DENIED_PATH_PROP.to_owned(),
 					text(sandbox_fact_label(fact).to_string()),
 				)]);
-				if let Ok(refusal) = serde_json::to_string(&fact_refusal(fact)) {
+				if let Some(refusal) = refusal
+					&& let Ok(refusal) = serde_json::to_string(refusal)
+				{
 					fields.insert(omp_exec::REFUSAL_PROP.to_owned(), text(refusal));
+				}
+				if let Some(reported) = reported {
+					fields
+						.insert(omp_exec::REPORTED_REFUSAL_PROP.to_owned(), text(reported.to_string()));
 				}
 				Some(WireValueMap { fields })
 			},
@@ -3958,8 +3979,8 @@ struct SandboxDenial {
 	fact:      SandboxDenialFact,
 }
 /// The fact as the typed refusal that a run's caller records.
-fn fact_refusal(fact: &SandboxDenialFact) -> Refusal {
-	let shown = |path: &Path| sf!("{}", path.display());
+fn fact_refusal(fact: &SandboxDenialFact, sandbox: Option<&ExecSandbox>) -> Refusal {
+	let shown = |path: &Path| printable(&path.to_string_lossy(), usize::MAX);
 	let (missing, enforced_by) = match fact {
 		SandboxDenialFact::ReadPath(path) => {
 			(MissingCapability::Read { path: shown(path) }, Enforcer::Sandbox)
@@ -3971,7 +3992,10 @@ fn fact_refusal(fact: &SandboxDenialFact) -> Refusal {
 			(MissingCapability::Remove { path: shown(path) }, Enforcer::Sandbox)
 		},
 		SandboxDenialFact::Network { host, port } => {
-			(MissingCapability::Network { host: host.clone(), port: *port }, Enforcer::EgressBroker)
+			let rule =
+				sandbox.map_or(NetworkRule::HostAndPort, |sandbox| sandbox.network_rule(host, *port));
+			let host = printable(host, usize::MAX);
+			(MissingCapability::Network { host, port: *port, rule }, Enforcer::EgressBroker)
 		},
 		SandboxDenialFact::Unknown => (MissingCapability::Unidentified, Enforcer::Sandbox),
 	};
@@ -6237,6 +6261,8 @@ mod tests {
 		let denied = RunTerminal::Denied {
 			exit_code: Some(1),
 			fact:      SandboxDenialFact::WritePath(PathBuf::from("/private/blocked")),
+			refusal:   None,
+			reported:  None,
 		}
 		.status(Duration::from_millis(5), None);
 		assert_eq!(denied.outcome, ExecOutcome::Denied as i32);

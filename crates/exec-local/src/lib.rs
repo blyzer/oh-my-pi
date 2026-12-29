@@ -13,8 +13,8 @@ use omp_exec::{
 	BackendCapabilities, BackendId, CacheSupport, CancelOutcome, CancelSupport, Enforcer, ExecError,
 	ExecEvent, ExecHost, ExecRun, ExecutionBackend, ExecutionError, ExecutionEvent, ExecutionId,
 	ExecutionRequest, ExecutionResult, ExecutionRun, HostConfinement, MissingCapability, Outcome,
-	OutputFrame, OutputSpec, REFUSAL_PROP, ReattachHandle, Refusal, Rejection, ResumeSupport,
-	Stream, Timing, TransferCounts, Unplaceable,
+	OutputFrame, OutputSpec, REFUSAL_PROP, REPORTED_REFUSAL_PROP, ReattachHandle, Refusal,
+	Rejection, ResumeSupport, Stream, Timing, TransferCounts, Unplaceable,
 };
 use omp_proto::{
 	env::v1::{
@@ -269,6 +269,18 @@ fn settle(
 	status: omp_proto::env::v1::ExecStatusMsg,
 ) -> ExecutionEvent {
 	let outcome = ExecOutcome::try_from(status.outcome).unwrap_or(ExecOutcome::Unspecified);
+	let exited = |code| ExecutionResult {
+		id:             id.clone(),
+		backend:        backend.to_owned(),
+		outcome:        Outcome::Exited { code },
+		logs:           None,
+		artifacts:      Arc::from([]),
+		output_digests: std::collections::BTreeMap::new(),
+		timing:         Timing::default(),
+		transfer:       TransferCounts::default(),
+		cache_hit:      false,
+		fallback:       None,
+	};
 	let event = match outcome {
 		ExecOutcome::Exited => Ok(ExecutionResult {
 			id:             id.clone(),
@@ -287,26 +299,23 @@ fn settle(
 		}),
 		ExecOutcome::Failed => status.exit_code.map_or_else(
 			|| Err(ExecutionError::Infrastructure { source: Arc::new(LocalError::Failed) }),
-			|code| {
-				Ok(ExecutionResult {
-					id:             id.clone(),
-					backend:        backend.to_owned(),
-					outcome:        Outcome::Exited { code },
-					logs:           None,
-					artifacts:      Arc::from([]),
-					output_digests: std::collections::BTreeMap::new(),
-					timing:         Timing::default(),
-					transfer:       TransferCounts::default(),
-					cache_hit:      false,
-					fallback:       None,
-				})
-			},
+			|code| Ok(exited(code)),
 		),
 		ExecOutcome::Timeout => Err(ExecutionError::TimedOut { limit: timeout }),
 		ExecOutcome::Cancelled => {
 			Err(ExecutionError::Cancelled { remote: omp_exec::RemoteCancel::Confirmed })
 		},
-		ExecOutcome::Denied => Err(ExecutionError::Refused { refusal: refusal(&status) }),
+		// Only a record of the enforcer is a refusal. A denial that rests on the
+		// program's own output is that program's ordinary failure.
+		ExecOutcome::Denied => match (refusal(&status), status.exit_code) {
+			(None, Some(code)) => Ok(exited(code)),
+			(recorded, _) => Err(ExecutionError::Refused {
+				refusal: recorded.unwrap_or(Refusal {
+					missing:     MissingCapability::Unidentified,
+					enforced_by: Enforcer::Sandbox,
+				}),
+			}),
+		},
 		ExecOutcome::Unspecified => {
 			Err(ExecutionError::Infrastructure { source: Arc::new(LocalError::Failed) })
 		},
@@ -318,10 +327,18 @@ fn settle(
 fn failure_notes(
 	status: &omp_proto::env::v1::ExecStatusMsg,
 ) -> Option<omp_core::CowBytes<'static>> {
-	if status.outcome == ExecOutcome::Exited as i32 || status.diags.is_empty() {
+	let reported = text_prop(status, REPORTED_REFUSAL_PROP);
+	if status.outcome == ExecOutcome::Exited as i32
+		|| (status.diags.is_empty() && reported.is_none())
+	{
 		return None;
 	}
 	let mut notes = String::new();
+	if let Some(reported) = reported {
+		notes.push_str("\nsandbox: the program reported that it was refused `");
+		notes.push_str(reported);
+		notes.push_str("`; the sandbox recorded nothing, so this can be wrong");
+	}
 	for diag in &status.diags {
 		notes.push('\n');
 		notes.push_str(&diag.text);
@@ -330,20 +347,17 @@ fn failure_notes(
 	Some(omp_core::CowBytes::from(notes.into_bytes()))
 }
 
-/// The refusal that a denied run's status carries.
-fn refusal(status: &omp_proto::env::v1::ExecStatusMsg) -> Refusal {
-	status
-		.props
-		.as_ref()
-		.and_then(|props| props.fields.get(REFUSAL_PROP))
-		.and_then(|value| match value.kind.as_ref()? {
-			Kind::String(text) => serde_json::from_str(text).ok(),
-			_ => None,
-		})
-		.unwrap_or(Refusal {
-			missing:     MissingCapability::Unidentified,
-			enforced_by: Enforcer::Sandbox,
-		})
+/// The refusal that the enforcer of a denied run recorded.
+fn refusal(status: &omp_proto::env::v1::ExecStatusMsg) -> Option<Refusal> {
+	serde_json::from_str(text_prop(status, REFUSAL_PROP)?).ok()
+}
+
+/// One text property of a run's status.
+fn text_prop<'a>(status: &'a omp_proto::env::v1::ExecStatusMsg, name: &str) -> Option<&'a str> {
+	match status.props.as_ref()?.fields.get(name)?.kind.as_ref()? {
+		Kind::String(text) => Some(text),
+		_ => None,
+	}
 }
 
 fn resolve_cwd(root: &Path, cwd: &str) -> Result<PathBuf, LocalError> {
@@ -410,6 +424,58 @@ mod tests {
 	fn argv_quoting_preserves_single_quotes() {
 		let argv = [Str::new_static("printf"), Str::new_static("a'b")];
 		assert_eq!(quote_argv(&argv).expect("quote"), "'printf' 'a'\\''b'");
+	}
+
+	/// What a denied run settles as and what is said about it.
+	fn denied(props: &[(&str, &str)]) -> (Result<Outcome, Option<Refusal>>, Option<String>) {
+		use omp_proto::inference::v1::{Value, ValueMap};
+
+		let status = omp_proto::env::v1::ExecStatusMsg {
+			outcome: ExecOutcome::Denied as i32,
+			exit_code: Some(7),
+			props: Some(ValueMap {
+				fields: props
+					.iter()
+					.map(|(name, text)| {
+						let kind = Some(Kind::String((*text).to_owned()));
+						((*name).to_owned(), Value { kind })
+					})
+					.collect(),
+			}),
+			..Default::default()
+		};
+		let notes = failure_notes(&status).map(|bytes| String::from_utf8_lossy(&bytes).into_owned());
+		let event = settle(
+			BackendId::from_ref("local"),
+			&ExecutionId::new_static("run"),
+			Duration::from_secs(1),
+			status,
+		);
+		let settled = match event {
+			ExecutionEvent::Settled(Ok(result)) => Ok(result.outcome),
+			ExecutionEvent::Settled(Err(ExecutionError::Refused { refusal })) => Err(Some(refusal)),
+			_ => Err(None),
+		};
+		(settled, notes)
+	}
+
+	#[test]
+	fn only_a_record_of_the_enforcer_makes_a_denied_run_a_refusal() {
+		let recorded = Refusal {
+			missing:     MissingCapability::Unidentified,
+			enforced_by: Enforcer::EgressBroker,
+		};
+		let json = serde_json::to_string(&recorded).expect("json");
+		assert_eq!(denied(&[(REFUSAL_PROP, &json)]).0, Err(Some(recorded)));
+
+		// The program's words alone: its own exit status, and at most a hint.
+		assert_eq!(denied(&[]), (Ok(Outcome::Exited { code: 7 }), None));
+		let (settled, notes) = denied(&[(REPORTED_REFUSAL_PROP, "/h/x")]);
+		assert_eq!(settled, Ok(Outcome::Exited { code: 7 }));
+		assert!(
+			notes
+				.is_some_and(|notes| notes.contains("the program reported") && notes.contains("/h/x"))
+		);
 	}
 
 	#[test]

@@ -22,8 +22,8 @@ use omp_ext::workspace_trust::inventory::WORKFLOWS_DIR;
 use omp_journal::{
 	idempotency::IdempotencyKey,
 	runlog::{
-		CriterionRecord, EffectKey, EvidenceRef, PhaseDispatch, RunLog, RunRecord, RunStart,
-		SettleStatus,
+		CapabilityRefusal, CriterionRecord, EffectKey, EvidenceRef, PhaseDispatch, RunHalt, RunLog,
+		RunRecord, RunStart, SettleStatus,
 	},
 };
 use parking_lot::Mutex;
@@ -55,6 +55,63 @@ const EVERY_FAILPOINT: [Failpoint; 4] = [
 	Failpoint::BeforeSettleAppend,
 	Failpoint::AfterSettleAppend,
 ];
+
+/// The refusal of a command that lacked a host.
+fn refused() -> PhaseResult {
+	PhaseResult {
+		accepted:     false,
+		feedback:     Str::new_static("`curl` was refused"),
+		verdict:      None,
+		independent:  None,
+		independence: None,
+		reason:       None,
+		criteria:     None,
+		confidence:   None,
+		probability:  None,
+		refusal:      Some(CapabilityRefusal {
+			capability:  Str::new_static("network"),
+			target:      Some(Str::new_static("example.com:443")),
+			enforced_by: Str::new_static("egress-broker"),
+		}),
+	}
+}
+
+/// Accepts every phase, but refuses `review` until its settings are changed.
+struct Refuses {
+	root:    PathBuf,
+	changed: bool,
+	seen:    Mutex<Vec<(String, u32)>>,
+}
+
+impl AdwHost for Refuses {
+	type Error = Infallible;
+
+	fn project_root(&self) -> &Path {
+		&self.root
+	}
+
+	fn posture(&self) -> Result<Posture, Infallible> {
+		Ok(UNCONFINED)
+	}
+
+	fn dispatch<'a>(
+		&'a self,
+		phase: &'a Phase,
+		_spec: &'a PhaseSpec,
+		attempt: u32,
+		_correction: Option<&'a Str>,
+		_inputs: &'a [SelectedInput],
+		_cancel: &'a CancellationToken,
+	) -> impl Future<Output = Result<PhaseResult, Infallible>> + Send + 'a {
+		self.seen.lock().push((phase.name.to_string(), attempt));
+		let accepted = self.changed || phase.name.as_str() != "review";
+		ready(Ok(if accepted {
+			PhaseResult { accepted, feedback: Str::empty(), refusal: None, ..refused() }
+		} else {
+			refused()
+		}))
+	}
+}
 
 /// The system that owns the `pr.create` effect.
 #[derive(Default)]
@@ -418,6 +475,100 @@ fn open_attempt(world: &World, effects: &[&str]) {
 			.collect(),
 	}))
 	.expect("open dispatch");
+}
+
+/// A refusal is no verdict on the work: with a budget of one attempt, the run
+/// stops, no phase runs again, and a resume after the settings changed goes on
+/// with the same attempt.
+#[tokio::test]
+async fn a_refused_attempt_stops_the_run_and_costs_nothing() {
+	let world = World::new(&[]);
+	let root = world.project.path().to_path_buf();
+	let host = Refuses { root: root.clone(), changed: false, seen: Mutex::default() };
+	let mut log = world.create();
+	let exit = run_with(
+		&world.definition,
+		MAX_ATTEMPTS,
+		&host,
+		&CancellationToken::new(),
+		Some(&mut log),
+		None,
+	)
+	.await
+	.expect("run");
+	drop(log);
+	assert_eq!(exit.status, RunStatus::Blocked);
+	let expected = [("build".to_owned(), 1), ("review".to_owned(), 1)];
+	assert_eq!(*host.seen.lock(), expected);
+	let records = world.records();
+	assert_eq!(settles(&records, "review"), []);
+	assert!(
+		matches!(records.last(), Some(RunRecord::Halt(halt))
+			if halt.refusal == refused().refusal && halt.reason.contains("`curl` was refused")),
+		"{records:?}"
+	);
+
+	// Resumed before anything changed, it stops at the same place again.
+	for (changed, status) in [(false, RunStatus::Blocked), (true, RunStatus::Accepted)] {
+		let host = Refuses { root: root.clone(), changed, seen: Mutex::default() };
+		let (log, records) = RunLog::open(&world.journal, world.definition.digest()).expect("open");
+		let exit = resume_with(
+			&world.definition,
+			MAX_ATTEMPTS,
+			&host,
+			&CancellationToken::new(),
+			log,
+			&records,
+			Recovery::default(),
+		)
+		.await
+		.expect("resume");
+		assert_eq!(exit.status, status);
+		assert_eq!(*host.seen.lock(), [("review".to_owned(), 1)]);
+	}
+	assert_eq!(settles(&world.records(), "review"), [SettleStatus::Accepted]);
+}
+
+/// A command phase whose requirement the host does not meet stops the run
+/// before the agent phase in front of it is paid for.
+#[tokio::test]
+async fn an_unmet_requirement_of_a_later_command_stops_the_run_before_any_dispatch() {
+	let world = World::new(&[]);
+	let root = world.project.path().to_path_buf();
+	fs::write(
+		root.join(WORKFLOWS_DIR).join("strict.toml"),
+		"[[phase]]\nname = \"build\"\nkind = \"agent\"\nprompt = \"b\"\n\n[[phase]]\nname = \
+		 \"test\"\nkind = \"code\"\ncommand = [\"true\"]\ndepends_on = [\"build\"]\nrequires = { \
+		 write = \"read-only\" }\n",
+	)
+	.expect("workflow file");
+	let strict = definition::load(&root, "strict").expect("definition");
+	let host = Refuses { root, changed: true, seen: Mutex::default() };
+	let exit = run_with(&strict, MAX_ATTEMPTS, &host, &CancellationToken::new(), None, None)
+		.await
+		.expect("run");
+	assert_eq!(exit.status, RunStatus::Blocked);
+	assert!(host.seen.lock().is_empty(), "nothing was dispatched");
+}
+
+/// A refused attempt that declared an effect may have had it before the
+/// refusal, so it is reconciled like any other attempt that never settled.
+#[tokio::test]
+async fn a_refused_attempt_with_an_effect_is_not_simply_run_again() {
+	let world = World::new(&["pr.create"]);
+	open_attempt(&world, &["pr.create"]);
+	let (mut log, _) = RunLog::open(&world.journal, world.definition.digest()).expect("open");
+	log.append(&RunRecord::Halt(RunHalt {
+		reason:  Str::new_static("refused"),
+		refusal: refused().refusal,
+	}))
+	.expect("halt");
+	drop(log);
+
+	let host = world.host(Gate::Accepts);
+	let exit = world.resume(&host, None, None).await.expect("resume");
+	assert_eq!(exit.status, RunStatus::Halted);
+	assert!(host.seen.lock().is_empty(), "nobody knows whether the effect happened");
 }
 
 /// Acceptance test 1: the same terminal state as an uninterrupted run, with the

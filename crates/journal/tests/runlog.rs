@@ -119,7 +119,6 @@ const fn settle(attempt: u32, status: SettleStatus) -> RunRecord {
 		criteria: None,
 		confidence: None,
 		probability: None,
-		refusal: None,
 	})
 }
 

@@ -32,7 +32,7 @@ use omp_adw::{
 	NetworkScope, OnReject, Outcome, Phase, PhaseName, Posture, PostureError, ReplayError,
 	ReplayEvent, Run, RunError, SelectedInput, Step, WriteScope,
 };
-use omp_core::Str;
+use omp_core::{Str, sf};
 use omp_journal::runlog::{
 	CapabilityRefusal, CriterionRecord, EffectKey, IndependenceRecord, InputVersion, PhaseDispatch,
 	PhaseSettle, RunDone, RunHalt, RunLog, RunLogError, RunRecord, SettleStatus,
@@ -70,8 +70,18 @@ pub struct PhaseResult {
 	pub confidence:   Option<u16>,
 	/// The judge's probability per thousand (ADR 0053 D4-G9).
 	pub probability:  Option<u16>,
-	/// What a refused command lacked. Absent when nothing was refused.
+	/// What a refused command lacked. Absent when nothing was refused. A refusal
+	/// is no verdict on the work: the run stops with this attempt still open.
 	pub refusal:      Option<CapabilityRefusal>,
+}
+
+/// A command that its host refuses to start.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RefusedCommand {
+	/// What is missing, for the journal.
+	pub refusal: CapabilityRefusal,
+	/// The same for a reader, with what to do about it.
+	pub text:    Str,
 }
 
 /// The disposition of one settled phase attempt.
@@ -175,6 +185,18 @@ pub trait AdwHost: Sync {
 	fn admit(&self, _phase: &Phase, _spec: &PhaseSpec) -> Result<(), Self::Error> {
 		Ok(())
 	}
+
+	/// Why this host would start no command for `phase`. Asked for every phase
+	/// still to run, before the first dispatch, so that no agent phase is paid
+	/// for in a run that cannot finish.
+	fn preflight<'a>(
+		&'a self,
+		_phase: &'a Phase,
+		_spec: &'a PhaseSpec,
+	) -> impl Future<Output = Result<Option<RefusedCommand>, Self::Error>> + Send + 'a {
+		std::future::ready(Ok(None))
+	}
+
 	/// Settles an attempt that was dispatched and never settled, after every
 	/// effect it declared was found to have happened (ADR 0051 R1, D9).
 	///
@@ -430,6 +452,34 @@ async fn drive<H: AdwHost>(
 	// operator is told the actual cause, not a plausible one.
 	let mut halt_reason = None;
 
+	let start = run.snapshot();
+	if !start.halted && !cancel.is_cancelled() {
+		for (phase, state) in run.workflow().phases().iter().zip(&start.phases) {
+			let Some(spec) = definition.spec(&phase.name) else {
+				continue;
+			};
+			if state.status == omp_adw::PhaseStatus::Passed {
+				continue;
+			}
+			match host.preflight(phase, spec).await {
+				Ok(None) => {},
+				Ok(Some(RefusedCommand { refusal, text })) => {
+					let reason = sf!("phase `{}` cannot run: {}", phase.name.as_str(), text.trim_end());
+					return blocked(&mut log, records, reason, refusal);
+				},
+				Err(source) => {
+					return host_failed(&mut log, records, phase, state.attempts + 1, source);
+				},
+			}
+			if matches!(spec, PhaseSpec::Command { .. }) && !phase.requires.is_empty() {
+				let posture = host.phase_posture(phase, spec).map_err(Error::Posture)?;
+				if let Err(unmet) = phase.requires.check(&phase.name, &posture) {
+					return unmet_requirement(&mut log, records, &unmet);
+				}
+			}
+		}
+	}
+
 	loop {
 		if cancel.is_cancelled() {
 			append(&mut log, || {
@@ -524,6 +574,14 @@ async fn drive<H: AdwHost>(
 					})?;
 					return Ok(cancelled(records));
 				}
+				if let Some(refusal) = result.refusal {
+					let reason = sf!(
+						"phase `{}` attempt {attempt}: {}",
+						phase.name.as_str(),
+						result.feedback.trim_end()
+					);
+					return blocked(&mut log, records, reason, refusal);
+				}
 				failpoint::crash::<H::Error>(failpoints, Failpoint::BeforeSettleAppend)?;
 				append(&mut log, || {
 					RunRecord::Settle(PhaseSettle {
@@ -542,7 +600,6 @@ async fn drive<H: AdwHost>(
 						criteria: result.criteria.clone(),
 						confidence: result.confidence,
 						probability: result.probability,
-						refusal: result.refusal.clone(),
 					})
 				})?;
 				failpoint::crash::<H::Error>(failpoints, Failpoint::AfterSettleAppend)?;
@@ -591,19 +648,7 @@ async fn drive<H: AdwHost>(
 			},
 			// Blocked on posture is resumable: the host's posture may change.
 			Step::Blocked { error } => {
-				let reason = Str::from(error.to_string());
-				append(&mut log, || {
-					RunRecord::Halt(RunHalt {
-						reason:  reason.clone(),
-						refusal: Some(posture_refusal(&error)),
-					})
-				})?;
-				return Ok(RunExit {
-					code: 1,
-					status: RunStatus::Blocked,
-					records,
-					reason: Some(reason),
-				});
+				return unmet_requirement(&mut log, records, &error);
 			},
 			Step::Done { accepted: true } => {
 				append(&mut log, || RunRecord::Done(RunDone { accepted: true }))?;
@@ -617,6 +662,27 @@ async fn drive<H: AdwHost>(
 			},
 		}
 	}
+}
+
+/// Ends a run that lacks a capability. It can be resumed once the user provides
+/// it; no attempt is counted.
+fn blocked<E: StdError + 'static>(
+	log: &mut Option<&mut RunLog>,
+	records: Vec<PhaseRecord>,
+	reason: Str,
+	refusal: CapabilityRefusal,
+) -> Result<RunExit<E>, Error<E>> {
+	append(log, || RunRecord::Halt(RunHalt { reason: reason.clone(), refusal: Some(refusal) }))?;
+	Ok(RunExit { code: 1, status: RunStatus::Blocked, records, reason: Some(reason) })
+}
+
+/// Ends a run at a phase whose requirement the host does not meet.
+fn unmet_requirement<E: StdError + 'static>(
+	log: &mut Option<&mut RunLog>,
+	records: Vec<PhaseRecord>,
+	unmet: &PostureError,
+) -> Result<RunExit<E>, Error<E>> {
+	blocked(log, records, sf!("{unmet}"), posture_refusal(unmet))
 }
 
 /// The requirement the host does not meet, as the journal keeps it.
@@ -1292,7 +1358,6 @@ mod tests {
 			criteria:     None,
 			confidence:   None,
 			probability:  None,
-			refusal:      None,
 		})
 	}
 

@@ -8,7 +8,7 @@ use std::{
 	path::{Path, PathBuf},
 };
 
-use omp_con::{Ctx, Kv, Value};
+use omp_con::{ConType as _, Ctx, Kv, Value};
 use omp_core::Str;
 use serde::{Deserialize, Serialize};
 
@@ -415,7 +415,7 @@ pub struct SandboxSettings {
 	/// Whether the user's own settings say `sv_sandbox_mode off`. A project or a
 	/// director that says so does not count: only the user may let commands run
 	/// without a sandbox.
-	#[serde(skip)]
+	#[serde(skip_serializing_if = "std::ops::Not::not")]
 	pub off_by_user:           bool,
 }
 
@@ -544,8 +544,10 @@ impl SandboxSettings {
 			explicit:              ctx
 				.vars()
 				.any(|var| var.name.starts_with("sv_sandbox_") && ctx.is_user_set(var.name)),
-			off_by_user:           SV_SANDBOX_MODE.get(ctx) == ExecSandboxMode::Off
-				&& ctx.is_user_set("sv_sandbox_mode"),
+			off_by_user:           ctx
+				.user_value(SV_SANDBOX_MODE.name())
+				.and_then(|value| ExecSandboxMode::from_value(&value))
+				== Some(ExecSandboxMode::Off),
 		}
 	}
 }
@@ -1196,6 +1198,27 @@ mod tests {
 			.set(&ctx, true)
 			.expect("set localhost");
 		assert!(SandboxSettings::from_con(&ctx).explicit);
+	}
+
+	/// Only the value in the user's own layers counts, not the one in force.
+	#[test]
+	fn a_sandbox_that_another_layer_turned_off_is_not_off_by_the_user() {
+		let ctx = Ctx::new();
+		assert!(!SandboxSettings::from_con(&ctx).off_by_user, "the shipped default");
+		let off = [(Str::new_static("sv_sandbox_mode"), ExecSandboxMode::Off.into_value())];
+		ctx.push_layer(Str::new_static("director"), &off);
+		SV_SANDBOX_MODE
+			.set(&ctx, ExecSandboxMode::WorkspaceWrite)
+			.expect("the user asks for a sandbox");
+		let settings = SandboxSettings::from_con(&ctx);
+		assert_eq!(settings.mode, ExecSandboxMode::Off, "the director covers the user's value");
+		assert!(ctx.is_user_set("sv_sandbox_mode"));
+		assert!(!settings.off_by_user);
+
+		SV_SANDBOX_MODE
+			.set(&ctx, ExecSandboxMode::Off)
+			.expect("the user turns it off");
+		assert!(SandboxSettings::from_con(&ctx).off_by_user);
 	}
 
 	#[test]

@@ -591,7 +591,6 @@ mod tests {
 			criteria: None,
 			confidence: None,
 			probability: None,
-			refusal: None,
 		})
 	}
 

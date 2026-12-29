@@ -93,6 +93,18 @@ pub enum NoSandbox {
 	PolicyRejected,
 }
 
+/// Which rules of the scoped network an endpoint does not satisfy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum NetworkRule {
+	/// The host is not on the list of allowed domains.
+	Host,
+	/// The port is not on the list of allowed ports.
+	Port,
+	/// Neither the host nor the port is allowed.
+	HostAndPort,
+}
+
 /// What a refused command needed and did not have.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error, Serialize, Deserialize)]
 #[serde(tag = "capability", rename_all = "kebab-case")]
@@ -122,6 +134,8 @@ pub enum MissingCapability {
 		host: Str,
 		/// The refused TCP port.
 		port: u16,
+		/// What does not allow the endpoint.
+		rule: NetworkRule,
 	},
 	/// A sandbox to run in.
 	#[error("a sandbox to run in ({cause})")]
@@ -129,7 +143,7 @@ pub enum MissingCapability {
 		/// Why there is none.
 		cause: NoSandbox,
 	},
-	/// The program reported a refusal that names no path or host.
+	/// Something the enforcer recorded without a path or host.
 	#[error("an operation that the refusal does not name")]
 	Unidentified,
 }
@@ -147,8 +161,16 @@ pub enum Enforcer {
 	Host,
 }
 
-/// The run status property that carries a [`Refusal`] as JSON.
+/// The run status property that carries a [`Refusal`] as JSON. A run whose
+/// enforcer recorded nothing has none, whatever its program printed.
 pub const REFUSAL_PROP: &str = "omp/refusal";
+
+/// The run status property that names the path a failed program reported as
+/// refused.
+///
+/// The program chose the text: it is a hint for a reader and never a
+/// reason to decide or to advise anything. Control characters are escaped.
+pub const REPORTED_REFUSAL_PROP: &str = "omp/reported-refusal";
 
 /// A command that was refused, as data: what it lacked and what enforced it.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error, Serialize, Deserialize)]
