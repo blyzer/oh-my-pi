@@ -13,7 +13,7 @@
 use std::sync::Arc;
 
 use futures::future::Either;
-use tokio::sync::oneshot;
+use tokio::{sync::oneshot, time};
 use tokio_util::sync::{CancellationToken, DropGuard};
 
 use crate::{
@@ -21,8 +21,9 @@ use crate::{
 	commands::{self, Refused},
 	error,
 	extensions::ShellExtensions,
+	job_queue::{self, JobQueue, Late, Ticket},
 	jobs::JobJoinHandle,
-	stages::StageLimits,
+	stages::{PATIENCE, StageLimits},
 };
 
 type StageResult = Result<ExecutionResult, error::Error>;
@@ -58,7 +59,7 @@ impl Lifetime {
 		Self { over, of_job: Some(Arc::new(JobLifetime { ended, outer: self })) }
 	}
 
-	async fn ends(self) {
+	pub(crate) async fn ends(self) {
 		let mut lifetime = self;
 		while let Some(job) = lifetime.of_job.clone() {
 			tokio::select! {
@@ -166,7 +167,8 @@ pub(crate) fn spawn_substitution<SE: ShellExtensions, Body>(
 /// returns the wait for its result. To drop that wait ends the thread, and
 /// fires `aborted` for the builtins and stages that `body` waits for.
 ///
-/// When there is no thread for it, its standard error says so, and it fails.
+/// When there is no thread for it, its standard error says so, and it fails. A
+/// job waits instead, and its standard error says that after a while.
 fn run<SE: ShellExtensions, Body>(
 	limits: StageLimits,
 	aborted: CancellationToken,
@@ -179,15 +181,46 @@ where
 {
 	let mut stderr = params.stderr(&shell);
 	let limits = limits.until(Some(aborted.clone()));
-	let started = commands::start_on_own_thread(limits, body(shell, params));
+	let is_patient = limits.is_patient();
+	let ticket = limits.jobs().map(JobQueue::enter);
+	let body = job_queue::run_as(ticket.as_ref(), Box::pin(body(shell, params)));
+	let started = commands::start_on_own_thread(limits, body);
 	// Made here, not in the task, which can be aborted before its first turn.
 	let guard = aborted.drop_guard();
 	async move {
 		// From here on dropped after the receiver, so that the thread first learns
 		// that nobody waits for it, and drops what it runs, as an aborted task does.
 		let guard = guard;
-		let receiver: oneshot::Receiver<StageResult> = match started.await {
+		let ticket = ticket.inspect(Ticket::is_of_this_task);
+		let mut started = Box::pin(started);
+		let started = loop {
+			tokio::select! {
+				biased;
+				started = &mut started => break started,
+				() = time::sleep(PATIENCE), if is_patient => {
+					match ticket.as_ref().map(Ticket::is_late) {
+						Some(Late::Stuck(error)) => {
+							let _ = std::io::Write::write_fmt(&mut stderr, format_args!("error: {error}\n"));
+							return Ok(ExecutionExitCode::GeneralError.into());
+						},
+						Some(Late::Tell { running, waiting }) => {
+							let _ = std::io::Write::write_fmt(
+								&mut stderr,
+								format_args!(
+									"note: background jobs: {running} running, {waiting} waiting until others end; if all that run wait for those, only a cancel ends this\n"
+								),
+							);
+						},
+						Some(Late::Known) | None => {},
+					}
+				},
+			}
+		};
+		let receiver: oneshot::Receiver<StageResult> = match started {
 			Ok(receiver) => {
+				if let Some(ticket) = &ticket {
+					ticket.runs();
+				}
 				// The host waits until no copy of it is left.
 				drop(stderr);
 				receiver

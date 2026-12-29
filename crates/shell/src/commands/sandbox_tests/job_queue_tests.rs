@@ -47,8 +47,15 @@ impl builtins::Command for Wrapper {
 	}
 }
 
+fn note(running: usize, waiting: usize) -> String {
+	std::format!(
+		"note: background jobs: {running} running, {waiting} waiting until others end; if all that \
+		 run wait for those, only a cancel ends this\n"
+	)
+}
+
 /// Waits until `is_so`, which a job brings about once it has started.
-async fn until(is_so: impl Fn() -> bool) -> Result<(), time::error::Elapsed> {
+pub(super) async fn until(is_so: impl Fn() -> bool) -> Result<(), time::error::Elapsed> {
 	time::timeout(TIME_LIMIT, async {
 		while !is_so() {
 			time::sleep(Duration::from_millis(1)).await;
@@ -58,7 +65,7 @@ async fn until(is_so: impl Fn() -> bool) -> Result<(), time::error::Elapsed> {
 }
 
 /// A session in `dir` with room for `jobs` jobs, and the parameters of a run.
-async fn session(
+pub(super) async fn session(
 	dir: &Path,
 	jobs: usize,
 ) -> crate::TestResult<(Shell, ExecutionParameters, CancellationToken)> {
@@ -79,7 +86,7 @@ async fn session(
 	Ok((shell, params, run))
 }
 
-async fn run(
+pub(super) async fn run(
 	shell: &mut Shell,
 	params: &ExecutionParameters,
 	script: &str,
@@ -100,8 +107,75 @@ async fn a_queued_job_runs_however_long_the_others_take() -> crate::TestResult<(
 	let result = run(&mut shell, &params, script).await?;
 	assert!(result.is_success());
 	assert_eq!(fs::read_to_string(dir.path().join("out"))?, "one\ntwo\nthree\n");
-	assert_eq!(fs::read_to_string(dir.path().join("err"))?, "");
+	// Told once, though the last one waits for two hours.
+	assert_eq!(fs::read_to_string(dir.path().join("err"))?, note(1, 2));
 	assert!(start.elapsed() >= Duration::from_secs(7200), "{:?}", start.elapsed());
+	Ok(())
+}
+
+/// Whoever waits hears of it once, and again when jobs wait another time.
+#[tokio::test(start_paused = true)]
+async fn each_queue_is_told_of_once() -> crate::TestResult<()> {
+	let dir = tempfile::tempdir()?;
+	let (mut shell, params, _) = session(dir.path(), 1).await?;
+	let script = "{ nap; } & { :; } & { :; } & wait; { nap; } & { :; } & wait";
+	assert!(run(&mut shell, &params, script).await?.is_success());
+	assert_eq!(fs::read_to_string(dir.path().join("err"))?, note(1, 2) + &note(1, 1));
+	Ok(())
+}
+
+/// When all that run wait for one that cannot start, that one fails and says
+/// why, and the others go on.
+#[tokio::test(start_paused = true)]
+async fn a_job_that_all_others_wait_for_is_refused() -> crate::TestResult<()> {
+	for (script, expected) in [
+		(
+			"{ { { echo never >>out; } & wait %1; echo \"inner $?\" >>out; } &
+			wait %1; echo \"outer $?\" >>out; } & wait",
+			["inner 1", "outer 0"].as_slice(),
+		),
+		(
+			"for i in 1 2; do
+				{ : >up$i; while [[ ! -e up1 || ! -e up2 ]]; do :; done
+				{ :; } & wait %1; echo \"status $?\" >>out; } &
+			done; wait",
+			&["status 0", "status 1"],
+		),
+	] {
+		let dir = tempfile::tempdir()?;
+		let (mut shell, params, _) = session(dir.path(), 2).await?;
+		run(&mut shell, &params, script).await?;
+		let out = fs::read_to_string(dir.path().join("out"))?;
+		let mut lines: Vec<_> = out.lines().collect();
+		lines.sort_unstable();
+		assert_eq!(lines, expected, "{script}");
+		let err = fs::read_to_string(dir.path().join("err"))?;
+		let refused = "error: cannot start another background job: 2 are running\n";
+		assert_eq!(err.matches(refused).count(), 1, "{script}: {err}");
+	}
+	Ok(())
+}
+
+/// As long as one of them can end by itself, nothing is refused.
+#[tokio::test(start_paused = true)]
+async fn a_job_that_can_start_later_is_not_refused() -> crate::TestResult<()> {
+	let waits = "{ : >up; { :; } & wait %1; echo \"status $?\" >>out; } &";
+	for other in [
+		"nap",
+		"nap & wait",
+		"/bin/sleep 0.2 & wait",
+		"{ nap; } | { nap; }",
+		"while [[ ! -e up ]]; do :; done; wait",
+	] {
+		let dir = tempfile::tempdir()?;
+		let (mut shell, params, _) = session(dir.path(), 2).await?;
+		shell.register_builtin("nap", builtins::builtin::<Nap, _>().never_blocks());
+		let script = std::format!("{{ {other}; }} & {waits} wait");
+		run(&mut shell, &params, &script).await?;
+		assert_eq!(fs::read_to_string(dir.path().join("out"))?, "status 0\n", "{other}");
+		let err = fs::read_to_string(dir.path().join("err"))?;
+		assert!(!err.contains("error"), "{other}: {err}");
+	}
 	Ok(())
 }
 
@@ -205,6 +279,7 @@ async fn a_substitution_that_exec_keeps_is_refused_in_the_end() -> crate::TestRe
 	let (mut shell, params, _) = session(dir.path(), 1).await?;
 	run(&mut shell, &params, "exec 4< <(nap) 5< <(nap)").await?;
 	let refused = "cannot start another background job: 1 are running";
+	time::sleep(Duration::from_secs(16)).await;
 	until(|| fs::read_to_string(dir.path().join("err")).is_ok_and(|err| err.contains(refused)))
 		.await?;
 	Ok(())

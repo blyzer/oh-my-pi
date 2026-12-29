@@ -8,6 +8,8 @@ use std::{
 
 use omp_core::NormalizePath as _;
 
+#[cfg(unix)]
+use crate::named_pipes;
 use crate::{
 	ExecutionParameters, OpenRequest, PathAccess, Shell, ShellFd,
 	env::{EnvironmentLookup, EnvironmentScope},
@@ -181,6 +183,22 @@ impl<SE: ShellExtensions> Shell<SE> {
 		} else {
 			self.working_dir().join(path)
 		}
+	}
+
+	/// Opens a file as [`Self::open_file`] does. For a named pipe that waits
+	/// until its other end is open too, but blocks no thread. A run that is
+	/// cancelled ends that wait with [`io::ErrorKind::Interrupted`].
+	pub(crate) async fn open_file_or_wait(
+		&self,
+		options: &OpenOptions,
+		path: &Path,
+		params: &ExecutionParameters,
+		access: PathAccess,
+	) -> io::Result<OpenFile> {
+		#[cfg(unix)]
+		return named_pipes::open_redirection(self, options, path, params, access).await;
+		#[cfg(not(unix))]
+		return self.open_file(options, path, params, access);
 	}
 
 	/// Opens the given file, using the context of this shell and the provided

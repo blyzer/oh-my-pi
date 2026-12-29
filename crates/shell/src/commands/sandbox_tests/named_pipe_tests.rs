@@ -3,7 +3,11 @@
 
 use std::{fs, path::Path};
 
-use super::{background_thread_tests::output_on_one_worker, *};
+use super::{
+	background_thread_tests::output_on_one_worker,
+	job_queue_tests::{run, session, until},
+	*,
+};
 
 /// With a single worker, which an open that blocks would stop for good.
 #[test]
@@ -16,6 +20,7 @@ fn both_ends_meet_on_one_worker() -> crate::TestResult<()> {
 		("echo fed >p & /bin/cat <p >out; wait", "fed\n"),
 		("/bin/echo fed >>p & /bin/cat <p >out; wait", "fed\n"),
 		("/bin/sh -c 'echo a; echo b >&2' &>p & /bin/cat <p >out; wait", "a\nb\n"),
+		("{ . ./p; } & echo 'echo sourced >out' >p; wait", "sourced\n"),
 		// The other end comes and goes without a word.
 		("/bin/cat <p >out & : >p; wait", ""),
 		("{ : <p; echo over >out; } & : >p; wait", "over\n"),
@@ -34,7 +39,66 @@ fn both_ends_meet_on_one_worker() -> crate::TestResult<()> {
 	Ok(())
 }
 
+/// With a writer there already, the job is its program: it has a process id,
+/// and can be killed.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_job_whose_peer_is_there_is_its_program() -> crate::TestResult<()> {
+	let dir = tempfile::tempdir()?;
+	let (mut shell, params, _) = session(dir.path(), 1).await?;
+	let script = "/usr/bin/mkfifo p; exec 3<>p; /bin/sleep 60 <p & pid=$!
+		kill %1; echo \"$? ${pid:+set}\" >out; wait %1";
+	let limit = std::time::Duration::from_secs(20);
+	tokio::time::timeout(limit, run(&mut shell, &params, script)).await??;
+	assert_eq!(fs::read_to_string(dir.path().join("out"))?, "0 set\n");
+	Ok(())
+}
+
+/// A disowned job goes on after its session, but one that still waits for the
+/// other end has not begun: a late writer finds nobody.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_disowned_wait_ends_with_its_session() -> crate::TestResult<()> {
+	let dir = tempfile::tempdir()?;
+	let (mut shell, params, _) = session(dir.path(), 1).await?;
+	let waits = Arc::clone(shell.job_limits.jobs().ok_or("no queue")?.pipe_waits());
+	let all = waits.available_permits();
+	run(&mut shell, &params, "/usr/bin/mkfifo p; /bin/cat <p >out & disown").await?;
+	until(|| waits.available_permits() == all - 1).await?;
+	drop((shell, params));
+	until(|| waits.available_permits() == all).await?;
+	let pipe = dir.path().join("p");
+	until(|| {
+		use std::os::unix::fs::OpenOptionsExt as _;
+
+		fs::File::options()
+			.write(true)
+			.custom_flags(libc::O_NONBLOCK)
+			.open(&pipe)
+			.is_err_and(|error| error.raw_os_error() == Some(libc::ENXIO))
+	})
+	.await?;
+	assert!(!dir.path().join("out").exists());
+	Ok(())
+}
+
+/// There is an end to how many can wait, and the one too many says so.
+#[tokio::test(flavor = "multi_thread")]
+async fn too_many_waits_are_refused() -> crate::TestResult<()> {
+	let dir = tempfile::tempdir()?;
+	let (mut shell, params, _) = session(dir.path(), 1).await?;
+	let waits = Arc::clone(shell.job_limits.jobs().ok_or("no queue")?.pipe_waits());
+	let all = u32::try_from(waits.available_permits())?;
+	let held = waits.acquire_many_owned(all).await?;
+	let script = "/usr/bin/mkfifo p; /bin/cat <p >out; echo \"status $?\" >said";
+	run(&mut shell, &params, script).await?;
+	assert_eq!(fs::read_to_string(dir.path().join("said"))?, "status 1\n");
+	let err = fs::read_to_string(dir.path().join("err"))?;
+	assert!(err.contains("too many redirections wait"), "{err}");
+	drop(held);
+	Ok(())
+}
+
 /// The same where a policy opens the files.
+
 #[derive(Default)]
 struct Policy;
 

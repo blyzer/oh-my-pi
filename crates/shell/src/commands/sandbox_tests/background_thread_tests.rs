@@ -192,6 +192,7 @@ const WAITING: &[(&str, &str)] = &[
 	("open to write", "/usr/bin/mkfifo q; { : >started; echo x >q; } &"),
 	("open to read", "/usr/bin/mkfifo q; { : >started; read -r a <q; } &"),
 	("open for a program", "/usr/bin/mkfifo q; { : >started; } & /bin/cat <q &"),
+	("open for a script", "/usr/bin/mkfifo q; { : >started; . ./q; } &"),
 ];
 
 /// What a script leaves waiting stays when the script ends, and is gone, with
@@ -350,7 +351,7 @@ impl builtins::Command for Pause {
 /// and no place from the others. What could block does.
 #[tokio::test(flavor = "multi_thread")]
 async fn jobs_that_never_block_are_not_limited() -> crate::TestResult<()> {
-	let run = async |script: &str| -> crate::TestResult<(String, bool)> {
+	let run = async |script: &str| -> crate::TestResult<(String, bool, bool)> {
 		let dir = tempfile::tempdir()?;
 		let (mut reader, writer) = io::pipe()?;
 		let mut shell: Shell = Shell::builder()
@@ -368,6 +369,10 @@ async fn jobs_that_never_block_are_not_limited() -> crate::TestResult<()> {
 		let source = SourceInfo::from("(job place test)");
 		time::timeout(TIME_LIMIT, shell.run_string(script, &source, &params)).await??;
 		drop(params);
+		let queued = shell
+			.job_limits
+			.jobs()
+			.is_some_and(|jobs| jobs.waiting() > 0);
 		let errors = fs::read_to_string(dir.path().join("err"))?;
 		let last = dir.path().join("last").exists();
 		// They end with the session all the same.
@@ -375,14 +380,14 @@ async fn jobs_that_never_block_are_not_limited() -> crate::TestResult<()> {
 		let (sender, held) = mpsc::channel();
 		thread::spawn(move || sender.send(reader.read(&mut [0])));
 		Session::nothing_left(held).await?;
-		Ok((errors, last))
+		Ok((errors, last, queued))
 	};
 
 	let free = "exec 2>err; for i in {1..20}; do
 			pause & A=1 pause & pause 9</dev/null & /bin/sleep 60 & A=1 /bin/sleep 60 &
 		done
 		{ : >last; } & wait %101";
-	assert_eq!(run(free).await?, (String::new(), true));
+	assert_eq!(run(free).await?, (String::new(), true, false));
 
 	// These take the only slot, so the next job stays in the queue.
 	for job in [
@@ -392,7 +397,7 @@ async fn jobs_that_never_block_are_not_limited() -> crate::TestResult<()> {
 		"pause() { read -r a < <(/bin/sleep 60); }; pause",
 	] {
 		let script = std::format!("exec 2>err; {job} & {{ : >last; }} &");
-		assert_eq!(run(&script).await?, (String::new(), false), "{job}");
+		assert_eq!(run(&script).await?, (String::new(), false, true), "{job}");
 	}
 	Ok(())
 }

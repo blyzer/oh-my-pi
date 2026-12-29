@@ -14,7 +14,8 @@
 //! as long as the session does, and nothing waits for them, so they must not
 //! take what a pipeline needs. One above the limit is never refused: a script
 //! that starts many and then waits for them all would not notice. It waits
-//! until there is room or its run is cancelled.
+//! until there is room or its run is cancelled, and says so after a while (see
+//! [`crate::job_queue`]).
 //!
 //! A process substitution counts as a stage: the command that it is part of
 //! waits for it. One that `exec` keeps for the rest of the session takes the
@@ -35,7 +36,7 @@ use tokio::{
 };
 use tokio_util::sync::CancellationToken;
 
-use crate::ErrorKind;
+use crate::{ErrorKind, job_queue::JobQueue};
 
 /// The most stages of one session, which a shell and all its subshells are.
 /// Half of what the process allows, so that no session can take it all.
@@ -49,7 +50,7 @@ pub(crate) const SESSION_JOB_LIMIT: usize = 256;
 /// runtime a quarter of the 2048 threads that a small Mac allows.
 pub(crate) const PROCESS_JOB_LIMIT: usize = 512;
 /// How long a stage waits while no other one ends.
-const PATIENCE: Duration = Duration::from_secs(15);
+pub(crate) const PATIENCE: Duration = Duration::from_secs(15);
 
 static PROCESS_SLOTS: LazyLock<Arc<StageSlots>> =
 	LazyLock::new(|| Arc::new(StageSlots::new(PROCESS_LIMIT)));
@@ -123,6 +124,8 @@ pub(crate) struct StageLimits {
 	refusal:  fn(usize) -> ErrorKind,
 	/// Fires when the run that asks for a slot is cancelled.
 	run:      Option<CancellationToken>,
+	/// Which jobs run and wait, if these are the limits of jobs.
+	jobs:     Option<Arc<JobQueue>>,
 }
 
 impl StageLimits {
@@ -138,6 +141,7 @@ impl StageLimits {
 			patience: Some(patience),
 			refusal: |limit| ErrorKind::TooManyStages { limit },
 			run: None,
+			jobs: None,
 		}
 	}
 
@@ -150,6 +154,7 @@ impl StageLimits {
 	pub(crate) fn of_jobs(mut self) -> Self {
 		self.refusal = |limit| ErrorKind::TooManyJobs { limit };
 		self.patience = None;
+		self.jobs = Some(Arc::new(JobQueue::new(self.session.limit)));
 		self
 	}
 
@@ -158,6 +163,15 @@ impl StageLimits {
 	pub(crate) fn with_patience(mut self) -> Self {
 		self.patience = Some(PATIENCE);
 		self
+	}
+
+	pub(crate) const fn jobs(&self) -> Option<&Arc<JobQueue>> {
+		self.jobs.as_ref()
+	}
+
+	/// Whether the wait for a slot has no end of its own.
+	pub(crate) const fn is_patient(&self) -> bool {
+		self.patience.is_none()
 	}
 
 	/// How many slots of the session are taken.

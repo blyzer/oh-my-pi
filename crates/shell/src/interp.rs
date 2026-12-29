@@ -19,8 +19,6 @@ use std::{
 use itertools::Itertools;
 use tokio_util::sync::CancellationToken;
 
-#[cfg(unix)]
-use crate::named_pipes;
 use crate::{
 	ShellFd, SourceInfo,
 	arithmetic::{self, ExpandAndEvaluate},
@@ -2762,12 +2760,9 @@ async fn open_redirection(
 	params: &ExecutionParameters,
 	access: PathAccess,
 ) -> Result<OpenFile, error::Error> {
-	#[cfg(unix)]
-	let opened = named_pipes::open_redirection(shell, options, path, params, access).await;
-	#[cfg(not(unix))]
-	let opened = shell.open_file(options, path, params, access);
+	let opened = shell.open_file_or_wait(options, path, params, access).await;
 	opened.map_err(|error| {
-		if params.is_cancelled() && error.kind() == io::ErrorKind::Interrupted {
+		if error.kind() == io::ErrorKind::Interrupted {
 			error::ErrorKind::Interrupted.into()
 		} else {
 			redirection_error(path, &error).into()

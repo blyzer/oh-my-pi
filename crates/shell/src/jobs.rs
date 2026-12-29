@@ -12,7 +12,7 @@ use std::{
 use futures::FutureExt;
 use tokio::{task::JoinHandle, time};
 
-use crate::{ExecutionResult, error, processes, sys, traps};
+use crate::{ExecutionResult, error, job_queue, processes, sys, traps};
 pub(crate) type JobJoinHandle = JoinHandle<Result<ExecutionResult, error::Error>>;
 pub(crate) type JobResult = (Job, Result<ExecutionResult, error::Error>);
 
@@ -105,7 +105,10 @@ impl JobTask {
 					},
 				}
 			},
-			Self::Internal(handle) => Ok(JobTaskWaitResult::Completed(handle.await??)),
+			Self::Internal(handle) => {
+				let _waits = job_queue::waits_for(handle.id());
+				Ok(JobTaskWaitResult::Completed(handle.await??))
+			},
 		}
 	}
 

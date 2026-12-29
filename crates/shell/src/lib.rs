@@ -39,6 +39,7 @@ pub mod int_utils;
 pub mod interfaces;
 mod interp;
 mod ioutils;
+mod job_queue;
 pub mod jobs;
 mod keywords;
 #[cfg(unix)]
