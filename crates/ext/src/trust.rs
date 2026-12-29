@@ -21,6 +21,7 @@ use thiserror::Error;
 
 use super::{
 	ExtensionCode, ExtensionError, Layer, TrustTier, WorkspaceUri,
+	claude_hooks::{HookFailurePolicy, HookMatcher},
 	lock::atomic_toml,
 	plugin_command::{
 		CommandApprovals, PluginId, PluginLaunch, PluginLaunchKind, plugin_command_digest,
@@ -164,6 +165,64 @@ impl PluginCommandGrant {
 	}
 }
 
+/// The terms under which the operator approved one hook that can block
+/// ([`crate::plugin_command::HookTerms`]), beside its [`PluginCommandGrant`]
+/// of the same digest.
+///
+/// While this row says `block`, the hook is mandatory: a session that does
+/// not find it as approved refuses the calls it guards
+/// ([`crate::claude_plugin::ClaudePlugins::missing_hooks`]).
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct HookApproval {
+	/// Plugin identity.
+	pub plugin:     PluginId,
+	/// The hook's event and matcher (`PreToolUse Bash`).
+	pub trigger:    Str,
+	/// Digest of the approved launch, its declared terms included.
+	pub digest:     Hash32,
+	/// What its failure does. It is the operator's choice, which can differ
+	/// from what the plugin declares.
+	pub on_failure: HookFailurePolicy,
+	/// It runs in the background and never blocks.
+	#[serde(default, skip_serializing_if = "std::ops::Not::not")]
+	pub detached:   bool,
+	/// The project whose own registry installed the plugin; the hook is
+	/// required there only.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub project:    Option<Str>,
+}
+
+impl HookApproval {
+	/// The approval of `launch`, whose failure does `on_failure`, else what it
+	/// declares; `None` for a launch without hook terms.
+	#[must_use]
+	pub fn of(
+		plugin: &PluginId,
+		version: &str,
+		launch: &PluginLaunch,
+		on_failure: Option<HookFailurePolicy>,
+	) -> Option<Self> {
+		let terms = launch.hook.as_ref()?;
+		Some(Self {
+			plugin:     plugin.clone(),
+			trigger:    launch.server.clone(),
+			digest:     plugin_command_digest(plugin, version, launch),
+			on_failure: on_failure.unwrap_or(terms.on_failure),
+			detached:   terms.detached,
+			project:    terms.project.clone(),
+		})
+	}
+
+	/// The tool matcher of a mandatory hook: one that guards tool calls and
+	/// fails closed. A matcher that does not parse guards every tool.
+	#[must_use]
+	pub fn mandatory_matcher(&self) -> Option<HookMatcher> {
+		let matcher = self.trigger.strip_prefix("PreToolUse")?;
+		(self.on_failure == HookFailurePolicy::Block && !self.detached)
+			.then(|| HookMatcher::compile(Some(&matcher)).unwrap_or(HookMatcher::All))
+	}
+}
+
 /// Local grant file, never committed with a workspace.
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 pub struct GrantsFile {
@@ -176,6 +235,9 @@ pub struct GrantsFile {
 	/// Approved plugin-launched commands.
 	#[serde(rename = "plugin_command", default, skip_serializing_if = "Vec::is_empty")]
 	pub plugin_commands:   Vec<PluginCommandGrant>,
+	/// The terms of every approved hook that can block.
+	#[serde(rename = "plugin_hook", default, skip_serializing_if = "Vec::is_empty")]
+	pub plugin_hooks:      Vec<HookApproval>,
 	/// Operator trust in workspaces' project-sourced inputs
 	/// ([`crate::workspace_trust`]).
 	#[serde(rename = "workspace_trust", default, skip_serializing_if = "Vec::is_empty")]
@@ -524,6 +586,7 @@ impl GrantsFile {
 				.cloned()
 				.collect(),
 			plugin_commands:   self.plugin_commands.clone(),
+			plugin_hooks:      self.plugin_hooks.clone(),
 			workspace_trust:   self
 				.workspace_trust
 				.iter()
@@ -612,6 +675,28 @@ impl GrantsFile {
 				.plugin_commands
 				.retain(|existing| existing.plugin != grant.plugin || existing.digest != grant.digest);
 			grants.plugin_commands.push(grant);
+		})
+	}
+
+	/// Atomically records the operator's approval of one hook with its terms,
+	/// replacing an earlier approval of the same hook, also the one from
+	/// before terms were bound.
+	///
+	/// # Errors
+	///
+	/// [`GrantPersistenceError`] as [`Self::update`].
+	pub fn persist_plugin_hook(
+		path: &Path,
+		grant: PluginCommandGrant,
+		hook: HookApproval,
+		without_terms: Option<Hash32>,
+	) -> Result<Self, GrantPersistenceError> {
+		Self::persisted(path, |grants| {
+			for digest in std::iter::once(grant.digest).chain(without_terms) {
+				grants.revoke_plugin_commands(&grant.plugin, Some(&digest));
+			}
+			grants.plugin_commands.push(grant);
+			grants.plugin_hooks.push(hook);
 		})
 	}
 
@@ -905,6 +990,9 @@ impl GrantsFile {
 		let before = self.plugin_commands.len();
 		self.plugin_commands.retain(|grant| {
 			grant.plugin != *plugin || digest.is_some_and(|digest| grant.digest != *digest)
+		});
+		self.plugin_hooks.retain(|hook| {
+			hook.plugin != *plugin || digest.is_some_and(|digest| hook.digest != *digest)
 		});
 		before - self.plugin_commands.len()
 	}
@@ -1747,6 +1835,14 @@ mod tests {
 				"b3:capabilities",
 			)],
 			plugin_commands:   vec![plugin_command_grant("p@m", &["--stdio"])],
+			plugin_hooks:      vec![HookApproval {
+				plugin:     PluginId::new_static("p@m"),
+				trigger:    sf!("PreToolUse Bash"),
+				digest:     Hash32::sum(b"hook"),
+				on_failure: HookFailurePolicy::Block,
+				detached:   false,
+				project:    Some(sf!("/work/solo")),
+			}],
 			workspace_trust:   vec![
 				exact_trust(Path::new("/work/solo"), "solo"),
 				trust_row(team, TrustBinding::Subtree),

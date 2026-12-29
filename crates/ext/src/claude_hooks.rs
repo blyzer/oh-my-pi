@@ -22,13 +22,13 @@ use std::{
 
 use omp_core::{Str, process_files};
 use regex::Regex;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 use strum::{Display, EnumString, IntoStaticStr, VariantArray};
 
 use crate::{
 	claude_plugin::{ConfigDeclaration, PluginComponent, PluginDiagnostic, expand_plugin_vars},
-	plugin_command::{PluginLaunch, PluginLaunchKind},
+	plugin_command::{HookTerms, PluginLaunch, PluginLaunchKind},
 };
 
 /// Every hook event the Claude Code hooks reference names.
@@ -443,17 +443,48 @@ impl HookMatcher {
 	}
 }
 
+/// What a hook's failure does to the action that triggered it.
+///
+/// It is Claude Code's `onFailure` (`"block"` or `"continue"`, hooks
+/// reference, "Block the action when a hook fails"). A failure is a command
+/// that gave no decision: it did not start, timed out, was killed, exited with
+/// another code than 0 or 2, or printed invalid JSON.
+#[derive(
+	Clone,
+	Copy,
+	Debug,
+	Deserialize,
+	Display,
+	EnumString,
+	Eq,
+	Hash,
+	IntoStaticStr,
+	PartialEq,
+	Serialize,
+)]
+#[serde(rename_all = "lowercase")]
+#[strum(serialize_all = "lowercase")]
+pub enum HookFailurePolicy {
+	/// Fail closed: the action is refused.
+	Block,
+	/// Fail open: the action goes ahead, with a warning.
+	Continue,
+}
+
 /// One `type: "command"` hook handler.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct HookCommand {
 	/// Shell-form script, or the executable in exec form.
-	pub command:  Str,
+	pub command:    Str,
 	/// Exec-form argument vector; `None` is shell form.
-	pub args:     Option<Box<[Str]>>,
+	pub args:       Option<Box<[Str]>>,
 	/// Declared timeout, else the event's default.
-	pub timeout:  Duration,
+	pub timeout:    Duration,
 	/// `async: true`: runs in the background, its output discarded.
-	pub detached: bool,
+	pub detached:   bool,
+	/// Declared `onFailure`; `None` leaves the event's default
+	/// ([`PluginHook::failure_policy`]).
+	pub on_failure: Option<HookFailurePolicy>,
 }
 
 impl HookCommand {
@@ -527,13 +558,33 @@ impl PluginHook {
 	/// names ([`PluginLaunch::with_plugin_files`]). `${CLAUDE_PLUGIN_DATA}`
 	/// and `${CLAUDE_PROJECT_DIR}` stay variables: the host fills them per
 	/// data directory and project, so one approval holds in every project.
+	///
+	/// A hook with a failure policy ([`Self::failure_policy`]) carries it with
+	/// its timeout and `async` flag as [`HookTerms`], which the digest covers.
 	#[must_use]
 	pub fn launch(&self, root: &Path) -> PluginLaunch {
 		let script = self
 			.command
 			.script(|word| expand_plugin_vars(word.clone(), root, None));
+		let terms = self.failure_policy().map(|on_failure| HookTerms {
+			on_failure,
+			timeout: self.command.timeout,
+			detached: self.command.detached,
+			project: None,
+		});
 		PluginLaunch::new(PluginLaunchKind::Hook, self.trigger(), Str::new(script), [], [])
+			.with_hook_terms(terms)
 			.with_plugin_files(root)
+	}
+
+	/// What this hook's failure does: the declared `onFailure`, else
+	/// [`HookFailurePolicy::Block`] for `PreToolUse`. `None` for another event
+	/// that declares nothing: its failure is only reported.
+	#[must_use]
+	pub fn failure_policy(&self) -> Option<HookFailurePolicy> {
+		self.command.on_failure.or_else(|| {
+			(self.event == ClaudeHookEvent::PreToolUse).then_some(HookFailurePolicy::Block)
+		})
 	}
 }
 
@@ -548,19 +599,21 @@ struct MatcherGroupWire {
 #[derive(Deserialize)]
 struct HandlerWire {
 	#[serde(rename = "type")]
-	kind:      Str,
+	kind:       Str,
 	#[serde(default)]
-	command:   Option<Str>,
+	command:    Option<Str>,
 	#[serde(default)]
-	args:      Option<Vec<Str>>,
+	args:       Option<Vec<Str>>,
 	#[serde(default)]
-	timeout:   Option<f64>,
+	timeout:    Option<f64>,
 	#[serde(default, rename = "async")]
-	detached:  bool,
+	detached:   bool,
 	#[serde(default)]
-	shell:     Option<Str>,
+	shell:      Option<Str>,
 	#[serde(default, rename = "if")]
-	condition: Option<Str>,
+	condition:  Option<Str>,
+	#[serde(default, rename = "onFailure")]
+	on_failure: Option<Str>,
 }
 
 /// Parses every hook declaration of one plugin; problems are diagnostics and
@@ -730,6 +783,15 @@ fn handler_command(
 		diagnostics.push(unsupported(HookHandlerGap::MissingCommand));
 		return None;
 	};
+	let on_failure = match handler.on_failure.as_deref().map(str::parse) {
+		None => None,
+		Some(Ok(policy)) => Some(policy),
+		Some(Err(_)) => {
+			let value = handler.on_failure.unwrap_or_default();
+			diagnostics.push(unsupported(HookHandlerGap::FailurePolicy { value }));
+			return None;
+		},
+	};
 	let timeout = handler
 		.timeout
 		.filter(|seconds| seconds.is_finite() && *seconds > 0.0)
@@ -739,6 +801,7 @@ fn handler_command(
 		args: handler.args.map(Vec::into_boxed_slice),
 		timeout,
 		detached: handler.detached,
+		on_failure,
 	})
 }
 
@@ -767,6 +830,13 @@ pub enum HookHandlerGap {
 	/// A `command` handler without a command.
 	#[error("command handler has no `command`")]
 	MissingCommand,
+	/// An `onFailure` that names no [`HookFailurePolicy`]; it is never read
+	/// as one of them.
+	#[error("`onFailure` is `{value}`, not `block` or `continue`")]
+	FailurePolicy {
+		/// The declared value.
+		value: Str,
+	},
 }
 
 #[cfg(test)]
@@ -1025,6 +1095,26 @@ mod tests {
 	}
 
 	#[test]
+	fn on_failure_takes_claude_codes_values_and_no_other() {
+		let policy = |event: &str, extra: &str| {
+			let (hooks, diagnostics) = load(&format!(
+				r#"{{"{event}":[{{"hooks":[{{"type":"command","command":"a"{extra}}}]}}]}}"#
+			));
+			(hooks.first().and_then(PluginHook::failure_policy), hooks.len(), diagnostics.len())
+		};
+		let (block, go_on) = (Some(HookFailurePolicy::Block), Some(HookFailurePolicy::Continue));
+		assert_eq!(policy("PreToolUse", ""), (block, 1, 0), "unclassified fails closed");
+		assert_eq!(policy("PreToolUse", r#","onFailure":"block""#), (block, 1, 0));
+		assert_eq!(policy("PreToolUse", r#","onFailure":"continue""#), (go_on, 1, 0));
+		assert_eq!(policy("UserPromptSubmit", ""), (None, 1, 0), "other events are unchanged");
+		assert_eq!(policy("UserPromptSubmit", r#","onFailure":"block""#), (block, 1, 0));
+		for unknown in [r#""ignore""#, r#""Block""#, r#""""#, "true"] {
+			let (_, loaded, reported) = policy("PreToolUse", &format!(r#","onFailure":{unknown}"#));
+			assert_eq!((loaded, reported), (0, 1), "{unknown} is an error at load");
+		}
+	}
+
+	#[test]
 	fn a_hook_digest_covers_what_runs_and_when() {
 		let base = hook_digest(
 			r#"{"PreToolUse":[{"matcher":"Bash","hooks":[{"type":"command","command":"a"}]}]}"#,
@@ -1047,10 +1137,8 @@ mod tests {
 				r#"{"PreToolUse":[{"matcher":"Bash","hooks":[{"type":"command","command":"a","args":[]}]}]}"#,
 				"exec form",
 			),
-		] {
-			assert_ne!(base, hook_digest(changed), "{what} re-asks");
-		}
-		for (same, what) in [
+			// Since the owner's decision of 2026-12-29 a hook's failure can
+			// block the call, so an approval also covers what decides that.
 			(
 				r#"{"PreToolUse":[{"matcher":"Bash","hooks":[{"type":"command","command":"a","timeout":3}]}]}"#,
 				"timeout",
@@ -1058,6 +1146,18 @@ mod tests {
 			(
 				r#"{"PreToolUse":[{"matcher":"Bash","hooks":[{"type":"command","command":"a","async":true}]}]}"#,
 				"async",
+			),
+			(
+				r#"{"PreToolUse":[{"matcher":"Bash","hooks":[{"type":"command","command":"a","onFailure":"continue"}]}]}"#,
+				"onFailure",
+			),
+		] {
+			assert_ne!(base, hook_digest(changed), "{what} re-asks");
+		}
+		for (same, what) in [
+			(
+				r#"{"PreToolUse":[{"matcher":"Bash","hooks":[{"type":"command","command":"a","onFailure":"block"}]}]}"#,
+				"spelling the default onFailure",
 			),
 			(
 				r#"{"PreToolUse":[{"matcher":" Bash ","hooks":[{"type":"command","command":"a"}]}]}"#,

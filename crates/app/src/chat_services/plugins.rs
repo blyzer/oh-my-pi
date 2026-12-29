@@ -250,7 +250,10 @@ pub(super) fn blocked_commands(state: &ServiceState) -> ServiceResult<Vec<Blocke
 		.map(|blocked| BlockedCommandRow {
 			kind:       Str::new_static(blocked.kind.into()),
 			server:     blocked.server.clone(),
-			command:    sf!("{}", blocked.command_line()),
+			command:    blocked.terms.as_ref().map_or_else(
+				|| sf!("{}", blocked.command_line()),
+				|terms| sf!("{} ({terms})", blocked.command_line()),
+			),
 			digest:     blocked.digest,
 			unreadable: blocked
 				.unreadable
@@ -351,6 +354,7 @@ mod tests {
 			env: Box::default(),
 			cwd: None,
 			files: Default::default(),
+			hook: None,
 		}
 	}
 

@@ -73,11 +73,12 @@ use serde_json::value::RawValue;
 use strum::{Display, IntoStaticStr};
 
 use crate::{
-	claude_hooks::{ClaudeHookEvent, HookHandlerGap, PluginHook},
+	claude_hooks::{ClaudeHookEvent, HookFailurePolicy, HookHandlerGap, HookMatcher, PluginHook},
 	plugin_command::{
 		CommandApprovals, PluginCommandBlocked, PluginId, PluginLaunch, plugin_command_digest,
+		plugin_command_digest_without_terms,
 	},
-	trust::{GrantsFile, GrantsFileError, grants_path},
+	trust::{GrantsFile, GrantsFileError, HookApproval, grants_path},
 	workspace_trust::{
 		WorkspaceTrust,
 		inventory::{CLAUDE_SETTINGS_FILES, DAP_CONFIG_NAMES, LSP_CONFIG_NAMES, PROJECT_PLUGINS_DIR},
@@ -570,6 +571,10 @@ pub struct ClaudePlugin {
 	/// [`plugin_command_digest`]s of the launches the operator approved for
 	/// this plugin, read from the local grant file at resolution.
 	pub approved_commands: Arc<[Hash32]>,
+	/// The terms the operator approved this plugin's blocking hooks under.
+	pub hook_approvals:    Arc<[HookApproval]>,
+	/// The project whose registry installed it, for a project install.
+	pub project:           Option<Str>,
 }
 
 /// The package format of one install.
@@ -708,13 +713,41 @@ impl ClaudePlugin {
 	/// be read). A launching seam never starts a refused launch.
 	pub fn admit_launch(&self, launch: PluginLaunch) -> Result<(), PluginCommandBlocked> {
 		let digest = self.command_digest(&launch);
-		if launch.files.unreadable().is_none() && self.approved_commands.contains(&digest) {
+		if launch.files.unreadable().is_none()
+			&& (self.approved_commands.contains(&digest) || self.approved_without_terms(&launch))
+		{
 			return Ok(());
 		}
 		Err(
 			PluginCommandBlocked::new(self.id.clone(), launch, digest)
 				.with_other_approvals(!self.approved_commands.is_empty()),
 		)
+	}
+
+	/// Whether the only approval of `launch` is from before hook terms were
+	/// bound ([`plugin_command_digest_without_terms`]).
+	#[must_use]
+	pub fn approved_without_terms(&self, launch: &PluginLaunch) -> bool {
+		!self
+			.approved_commands
+			.contains(&self.command_digest(launch))
+			&& plugin_command_digest_without_terms(&self.id, &self.version, launch)
+				.is_some_and(|digest| self.approved_commands.contains(&digest))
+	}
+
+	/// What the failure of the admitted hook `launch` does: the operator's
+	/// recorded choice. An approval without terms never accepted a fail-open
+	/// hook, so it is [`HookFailurePolicy::Block`]. `None` for a launch without
+	/// terms: its failure is only reported.
+	#[must_use]
+	pub fn failure_policy(&self, launch: &PluginLaunch) -> Option<HookFailurePolicy> {
+		launch.hook.as_ref()?;
+		let digest = self.command_digest(launch);
+		let recorded = self
+			.hook_approvals
+			.iter()
+			.find(|hook| hook.digest == digest);
+		Some(recorded.map_or(HookFailurePolicy::Block, |hook| hook.on_failure))
 	}
 
 	/// Every hook this plugin declares with the launch the approval gate
@@ -725,8 +758,32 @@ impl ClaudePlugin {
 			.claude_components()
 			.into_iter()
 			.flat_map(|components| components.hooks.iter())
-			.map(|hook| (hook, hook.launch(&self.root)))
+			.map(|hook| {
+				let mut launch = hook.launch(&self.root);
+				if let Some(terms) = &mut launch.hook {
+					terms.project.clone_from(&self.project);
+				}
+				(hook, launch)
+			})
 	}
+}
+
+/// A mandatory hook ([`HookApproval::mandatory_matcher`]) no resolved plugin
+/// declares as the operator approved it.
+///
+/// The plugin is gone, disabled,
+/// shadowed or does not load, or its hook changed. The calls it guards are
+/// refused until the operator approves the change or withdraws the hook.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct MissingHook {
+	/// Plugin identity it was approved for.
+	pub plugin:  PluginId,
+	/// Its event and matcher.
+	pub trigger: Str,
+	/// Digest of its approval.
+	pub digest:  Hash32,
+	/// The tools it guards.
+	pub matcher: HookMatcher,
 }
 
 /// The installed, enabled plugin set of one project, plus everything that did
@@ -742,6 +799,11 @@ pub struct ClaudePlugins {
 	/// resolution; the gate of launches outside [`Self::plugins`] (Agent
 	/// Plugins packages). Empty when the grant file cannot be read.
 	pub command_approvals: CommandApprovals,
+	/// Mandatory hooks this session cannot run as approved.
+	pub missing_hooks:     Vec<MissingHook>,
+	/// The grant file exists but cannot be read, so which hooks are mandatory
+	/// is unknown.
+	pub approvals_unknown: bool,
 }
 
 impl ClaudePlugins {
@@ -775,14 +837,14 @@ impl ClaudePlugins {
 		};
 		let user = out.read_registry(&user_path);
 		let claude = claude.and_then(|home| out.read_claude_code(home, &project_root, trusted));
-		let approvals = GrantsFile::read(&grants_path(data_dir)).map_or_else(
-			|source| {
-				out.diagnostics
-					.push(PluginDiagnostic::CommandApprovals(source));
-				CommandApprovals::default()
-			},
-			|grants| grants.command_approvals(),
-		);
+		let grants = GrantsFile::read(&grants_path(data_dir)).unwrap_or_else(|source| {
+			out.diagnostics
+				.push(PluginDiagnostic::CommandApprovals(source));
+			out.approvals_unknown = true;
+			GrantsFile::default()
+		});
+		let approvals = grants.command_approvals();
+		let hook_approvals = grants.plugin_hooks;
 		let project_enabled = project
 			.plugins
 			.iter()
@@ -831,7 +893,40 @@ impl ClaudePlugins {
 		}
 		for plugin in &mut out.plugins {
 			plugin.approved_commands = approvals.of(&plugin.id).collect();
+			plugin.hook_approvals = hook_approvals
+				.iter()
+				.filter(|hook| hook.plugin == plugin.id)
+				.cloned()
+				.collect();
+			if plugin.scope == PluginScope::Project {
+				plugin.project = Some(Str::new(project_root.to_string_lossy()));
+			}
 		}
+		out.missing_hooks = hook_approvals
+			.into_iter()
+			.filter(|hook| {
+				hook
+					.project
+					.as_deref()
+					.is_none_or(|project| trusted && Path::new(project) == project_root)
+			})
+			.filter_map(|hook| {
+				let matcher = hook.mandatory_matcher()?;
+				let present = out.plugins.iter().any(|plugin| {
+					plugin.id == hook.plugin
+						&& plugin.hook_launches().any(|(_, launch)| {
+							launch.files.unreadable().is_none()
+								&& plugin.command_digest(&launch) == hook.digest
+						})
+				});
+				(!present).then_some(MissingHook {
+					plugin: hook.plugin,
+					trigger: hook.trigger,
+					digest: hook.digest,
+					matcher,
+				})
+			})
+			.collect();
 		out.command_approvals = approvals;
 		out
 	}
@@ -993,6 +1088,8 @@ impl ClaudePlugins {
 				root,
 				layout,
 				approved_commands: Arc::default(),
+				hook_approvals: Arc::default(),
+				project: None,
 			});
 		}
 	}

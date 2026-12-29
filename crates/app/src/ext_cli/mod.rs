@@ -659,6 +659,15 @@ pub struct ExtGrantArgs {
 	pub operations: Vec<Str>,
 }
 
+/// What a failed hook does to the action it guards.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
+pub enum OnFailure {
+	/// Refuse the action.
+	Block,
+	/// Let it go ahead, with a warning.
+	Continue,
+}
+
 /// Options for `omp ext trust`.
 #[derive(Clone, Debug, Args)]
 pub struct ExtTrustArgs {
@@ -687,6 +696,16 @@ pub struct ExtTrustArgs {
 	/// reported it blocked names it; repeatable.
 	#[arg(long, value_name = "DIGEST", conflicts_with_all = ["show", "revoke"])]
 	pub approve_command:  Vec<Str>,
+	/// What the hooks named by `--approve-command` do when they fail, instead
+	/// of what the plugin declares (a `PreToolUse` hook blocks by default).
+	/// `continue` asks for confirmation at a terminal.
+	#[arg(long, value_enum, requires = "approve_command")]
+	pub on_failure:       Option<OnFailure>,
+	/// Withdraw one approved command by its digest: it no longer runs, and a
+	/// hook is no longer required. Repeatable; asks for confirmation at a
+	/// terminal when a hook that must run is affected.
+	#[arg(long, value_name = "DIGEST", conflicts_with_all = ["show", "revoke", "approve_command", "approve_commands"])]
+	pub revoke_command:   Vec<Str>,
 	/// Approve every command the plugin currently launches (an installed
 	/// plugin's stdio MCP servers, language servers, debug adapters, and
 	/// hooks; an Agent Plugins package's stdio MCP servers).
@@ -936,7 +955,7 @@ pub async fn run(args: ExtArgs) -> miette::Result<()> {
 		ExtCommand::Unpin { id } => unpin(&state, &id),
 		ExtCommand::Gc(args) => gc(&state, args),
 		ExtCommand::Doctor(args) => doctor(&scoped_state, args),
-		ExtCommand::Trust(args) => trust(&state, &data_dir, args),
+		ExtCommand::Trust(args) => trust_from_cli(&state, &data_dir, args),
 		ExtCommand::Grant(args) => ext_grant(&state, &data_dir, args),
 		ExtCommand::Verify(args) => {
 			if environment.offline != OfflineMode::Online && args.revocations {
@@ -2393,7 +2412,49 @@ fn revoke_report(id: &Str, removed: usize) -> String {
 	)
 }
 
+/// Whether `args` weakens what guards the agent: it lets a failed hook pass,
+/// or withdraws a hook that must run.
+fn weakens_hooks(grants: &GrantsFile, args: &ExtTrustArgs) -> bool {
+	args.on_failure == Some(OnFailure::Continue)
+		|| ((args.revoke || !args.revoke_command.is_empty())
+			&& grants
+				.plugin_hooks
+				.iter()
+				.any(|hook| hook.plugin == *args.id && hook.mandatory_matcher().is_some()))
+}
+
+/// `omp ext trust` as the command line runs it: a change that weakens a
+/// mandatory hook needs a `y` typed at a terminal, so neither a tool call nor
+/// a script of the agent makes it.
+fn trust_from_cli(state: &StatePaths, data_dir: &Path, args: ExtTrustArgs) -> miette::Result<()> {
+	let grants = GrantsFile::read(&state.grants).map_err(extension_failure)?;
+	if weakens_hooks(&grants, &args) {
+		let interactive = std::io::IsTerminal::is_terminal(&std::io::stdin());
+		let answer = if interactive {
+			eprint!(
+				"Tool calls that a hook of {} guards may then run unchecked. Go on? [y/N] ",
+				args.id
+			);
+			let mut answer = String::new();
+			std::io::stdin().read_line(&mut answer).into_diagnostic()?;
+			Some(answer)
+		} else {
+			None
+		};
+		if !grant_consent(false, interactive, answer.as_deref()) {
+			return Err(miette!(
+				"nothing changed: weakening a hook of {} needs your `y` at a terminal",
+				args.id
+			));
+		}
+	}
+	trust(state, data_dir, args)
+}
+
 fn trust(state: &StatePaths, data_dir: &Path, args: ExtTrustArgs) -> miette::Result<()> {
+	if !args.revoke_command.is_empty() {
+		return revoke_commands(state, data_dir, &args);
+	}
 	if args.approve_commands || !args.approve_command.is_empty() {
 		return approve_plugin_commands(state, data_dir, &args);
 	}
@@ -2584,19 +2645,28 @@ fn show_plugin_commands(
 	out: &mut impl std::io::Write,
 ) -> miette::Result<()> {
 	let (sets, approvals) = plugin_command_sets(state, data_dir, &args.id, &args.plugin_dir)?;
+	let hooks = GrantsFile::read(&state.grants)
+		.map_err(extension_failure)?
+		.plugin_hooks;
 	for set in &sets {
 		for launch in &set.launches {
 			let digest = set.command_digest(launch);
 			let status = if launch.files.unreadable().is_some() {
 				"unreadable"
-			} else if approvals.approves(&set.plugin, &digest) {
+			} else if approvals.approves_launch(&set.plugin, &set.version, launch) {
 				"approved"
 			} else {
 				"blocked"
 			};
+			let terms = launch.hook.as_ref().map_or_else(String::new, |terms| {
+				let recorded = hooks.iter().find(|hook| hook.digest == digest);
+				let on_failure = recorded.map_or(terms.on_failure, |hook| hook.on_failure);
+				let detached = if terms.detached { " async" } else { "" };
+				format!(" on-failure={on_failure} timeout={:?}{detached}", terms.timeout)
+			});
 			writeln!(
 				out,
-				"{} {} `{}` {status} digest={digest} command={}",
+				"{} {} `{}` {status} digest={digest}{terms} command={}",
 				set.plugin,
 				launch.kind,
 				launch.server,
@@ -2604,6 +2674,54 @@ fn show_plugin_commands(
 			)
 			.into_diagnostic()?;
 		}
+	}
+	for hook in hooks.iter().filter(|hook| hook.plugin == *args.id) {
+		let current = sets.iter().any(|set| {
+			set.launches
+				.iter()
+				.any(|launch| set.command_digest(launch) == hook.digest)
+		});
+		if !current && hook.mandatory_matcher().is_some() {
+			writeln!(
+				out,
+				"{} hook `{}` approved but not found as approved; the calls it guards are refused \
+				 digest={}",
+				hook.plugin, hook.trigger, hook.digest
+			)
+			.into_diagnostic()?;
+		}
+	}
+	Ok(())
+}
+
+/// The command digests an option names, with or without `sha256:`.
+fn command_digests(named: &[Str]) -> miette::Result<Vec<Hash32>> {
+	named
+		.iter()
+		.map(|digest| {
+			let text = digest.as_str();
+			text
+				.strip_prefix("sha256:")
+				.unwrap_or(text)
+				.parse::<Hash32>()
+				.map_err(|error| miette!("invalid command digest {digest}: {error}"))
+		})
+		.collect()
+}
+
+/// `omp ext trust <plugin> --revoke-command <digest>`: withdraws single
+/// approvals ([`omp_driver::plugin_commands::withdraw_command`]).
+fn revoke_commands(state: &StatePaths, data_dir: &Path, args: &ExtTrustArgs) -> miette::Result<()> {
+	let requested = command_digests(&args.revoke_command)?;
+	let (sets, _) = plugin_command_sets(state, data_dir, &args.id, &args.plugin_dir)?;
+	let id = omp_ext::plugin_command::PluginId::from_ref(&args.id);
+	for digest in &requested {
+		let dropped = omp_driver::plugin_commands::withdraw_command(data_dir, &sets, id, digest)
+			.into_diagnostic()?;
+		if dropped == 0 {
+			return Err(miette!("{id} has no approved command with digest {digest}"));
+		}
+		println!("revoked {id} {digest}; it takes effect in the next session (`/restart`)");
 	}
 	Ok(())
 }
@@ -2619,28 +2737,23 @@ fn approve_plugin_commands(
 	data_dir: &Path,
 	args: &ExtTrustArgs,
 ) -> miette::Result<()> {
-	use omp_driver::plugin_commands::{ApproveCommandsError, CommandSelection, approve_commands};
+	use omp_driver::plugin_commands::{ApproveCommandsError, CommandSelection, approve_commands_as};
+	use omp_ext::claude_hooks::HookFailurePolicy;
 
 	let (sets, _) = plugin_command_sets(state, data_dir, &args.id, &args.plugin_dir)?;
-	let requested = args
-		.approve_command
-		.iter()
-		.map(|digest| {
-			let text = digest.as_str();
-			text
-				.strip_prefix("sha256:")
-				.unwrap_or(text)
-				.parse::<Hash32>()
-				.map_err(|error| miette!("invalid command digest {digest}: {error}"))
-		})
-		.collect::<miette::Result<Vec<_>>>()?;
+	let requested = command_digests(&args.approve_command)?;
+	let on_failure = args.on_failure.map(|on_failure| match on_failure {
+		OnFailure::Block => HookFailurePolicy::Block,
+		OnFailure::Continue => HookFailurePolicy::Continue,
+	});
 	let selection = if args.approve_commands {
 		CommandSelection::All
 	} else {
 		CommandSelection::Digests(&requested)
 	};
 	let id = omp_ext::plugin_command::PluginId::from_ref(&args.id);
-	let outcome = match approve_commands(data_dir, &sets, id, selection, Str::new_static("cli")) {
+	let granted_by = Str::new_static("cli");
+	let outcome = match approve_commands_as(data_dir, &sets, id, selection, granted_by, on_failure) {
 		Ok(outcome) => outcome,
 		Err(error @ ApproveCommandsError::UnknownPlugin { .. }) => {
 			return Err(miette!("{error} (pass --plugin-dir for a package loaded with --plugin-dir)"));
@@ -4139,12 +4252,51 @@ mod tests {
 			key:              None,
 			revoke:           false,
 			approve_command:  Vec::new(),
+			on_failure:       None,
+			revoke_command:   Vec::new(),
 			approve_commands: false,
 			plugin_dir:       Vec::new(),
 		})
 		.expect("linked trust tier mutation");
 		let trusted = InstalledRecord::read(&state.client_installed).expect("trusted install record");
 		assert_eq!(trusted.extensions[0].tier, omp_ext::TrustTier::Trusted);
+	}
+
+	/// What the terminal question protects: lifting a guard, never adding one.
+	#[test]
+	fn only_weakening_a_mandatory_hook_needs_a_terminal() {
+		use omp_ext::{claude_hooks::HookFailurePolicy, trust::HookApproval};
+
+		let digest = Hash32::sum(b"hook");
+		let named = vec![Str::new(digest.to_hex())];
+		let grants = |on_failure| GrantsFile {
+			plugin_hooks: vec![HookApproval {
+				plugin: omp_ext::plugin_command::PluginId::new_static("tools@market"),
+				trigger: sf!("PreToolUse Bash"),
+				digest,
+				on_failure,
+				detached: false,
+				project: None,
+			}],
+			..GrantsFile::default()
+		};
+		let mandatory = grants(HookFailurePolicy::Block);
+		let advisory = grants(HookFailurePolicy::Continue);
+		let revoke = ExtTrustArgs { revoke: true, ..trust_args("tools@market") };
+		let revoke_one = ExtTrustArgs { revoke_command: named.clone(), ..trust_args("tools@market") };
+		let approve = |on_failure| ExtTrustArgs {
+			approve_command: named.clone(),
+			on_failure,
+			..trust_args("tools@market")
+		};
+		assert!(weakens_hooks(&mandatory, &revoke));
+		assert!(weakens_hooks(&mandatory, &revoke_one));
+		assert!(weakens_hooks(&mandatory, &approve(Some(OnFailure::Continue))));
+		assert!(!weakens_hooks(&mandatory, &approve(Some(OnFailure::Block))));
+		assert!(!weakens_hooks(&mandatory, &approve(None)));
+		assert!(!weakens_hooks(&advisory, &revoke_one), "an advisory hook guards nothing");
+		let other = ExtTrustArgs { revoke: true, ..trust_args("other@market") };
+		assert!(!weakens_hooks(&mandatory, &other));
 	}
 
 	fn trust_args(id: &'static str) -> ExtTrustArgs {
@@ -4156,6 +4308,8 @@ mod tests {
 			key:              None,
 			revoke:           false,
 			approve_command:  Vec::new(),
+			on_failure:       None,
+			revoke_command:   Vec::new(),
 			approve_commands: false,
 			plugin_dir:       Vec::new(),
 		}

@@ -3068,17 +3068,29 @@ impl<C: Inference> Kernel<C> {
 							|_| Str::new_static("turn"),
 							|handle| Str::new(handle.to_string()),
 						);
-						let (identity, args, approvals) = match Self::gate_tool_call(
-							self.lifecycle_hooks.clone(),
-							Arc::clone(self.dispatcher.registry()),
-							&session_id,
-							&turn_id,
-							&identity,
-							&call_id,
-							args,
-						)
-						.await
-						{
+						let session_end = self.cancel.session_child();
+						// A cancelled turn drops its hooks: their end is no
+						// failure of the hook.
+						let gated = tokio::select! {
+							biased;
+							() = control.cancelled() => {
+								turn_cancel.cancel_turn();
+								ToolGate::Deny(Str::new_static("the turn was cancelled"))
+							},
+							() = session_end.cancelled() => {
+								ToolGate::Deny(Str::new_static("the turn was cancelled"))
+							},
+							gated = Self::gate_tool_call(
+								self.lifecycle_hooks.clone(),
+								Arc::clone(self.dispatcher.registry()),
+								&session_id,
+								&turn_id,
+								&identity,
+								&call_id,
+								args,
+							) => gated,
+						};
+						let (identity, args, approvals) = match gated {
 							ToolGate::Allow { identity, args, approvals } => {
 								// A hook that retargets or rewrites the call is held
 								// to the same roster as the model.

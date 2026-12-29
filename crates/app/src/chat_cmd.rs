@@ -247,6 +247,8 @@ pub(crate) struct Launch {
 	/// Plugin servers and hooks whose command the operator has not approved;
 	/// they do not run, and each launch mode names them once.
 	pub blocked_plugin_commands: Vec<omp_ext::plugin_command::PluginCommandBlocked>,
+	/// Hooks approved before a failure could block; named until recorded.
+	pub hook_migration:          Option<omp_driver::plugin_commands::HookMigration>,
 	/// `--models` roster in flag order; the interactive cycle when non-empty.
 	pub scope:                   Vec<ScopedModel>,
 	/// Reasoning level applied after the session opened: `--thinking`, else the
@@ -471,6 +473,7 @@ impl Launch {
 			.into_diagnostic()?,
 			&omp_envd::mcp::McpSettings::from_con(&ctx, workspace_trust.trust()),
 		);
+		let hook_migration = omp_driver::plugin_commands::HookMigration::pending(&claude_plugins);
 		for blocked in &blocked_plugin_commands {
 			tracing::warn!(
 				error = blocked as &(dyn std::error::Error + 'static),
@@ -680,6 +683,7 @@ impl Launch {
 			default_thinking,
 			missing_default: None,
 			blocked_plugin_commands,
+			hook_migration,
 			scope,
 			thinking,
 			plan_mode: plan_mode || plan_yolo,
@@ -701,13 +705,19 @@ impl Launch {
 	}
 
 	/// What the operator is told once at launch about installed plugins:
-	/// every command awaiting approval, then every hook on an event omp does
-	/// not run. Neither runs.
+	/// the hooks whose failure now blocks, every command awaiting approval, then
+	/// every hook on an event omp does not run. The last two do not run.
 	pub(crate) fn plugin_warnings(&self) -> impl Iterator<Item = &dyn std::error::Error> + '_ {
 		self
-			.blocked_plugin_commands
+			.hook_migration
 			.iter()
-			.map(|blocked| blocked as &dyn std::error::Error)
+			.map(|migration| migration as &dyn std::error::Error)
+			.chain(
+				self
+					.blocked_plugin_commands
+					.iter()
+					.map(|blocked| blocked as &dyn std::error::Error),
+			)
 			.chain(
 				self
 					.options
@@ -716,6 +726,19 @@ impl Launch {
 					.flat_map(|plugins| plugins.unsupported_hook_events())
 					.map(|diagnostic| diagnostic as &dyn std::error::Error),
 			)
+	}
+
+	/// Binds the approvals [`Self::plugin_warnings`] named to their hooks'
+	/// terms, so that notice is shown once. Call it after the operator saw it.
+	pub(crate) fn hook_migration_shown(&self) {
+		if let Some(migration) = &self.hook_migration
+			&& let Err(error) = migration.record(&self.data_dir)
+		{
+			tracing::warn!(
+				error = &error as &(dyn std::error::Error + 'static),
+				"plugin hook approvals keep their earlier form; the notice is shown again"
+			);
+		}
 	}
 
 	/// Said once after the launch names its blocked plugin commands: how to
@@ -1215,6 +1238,7 @@ pub(crate) async fn run(
 	for warning in launch.plugin_warnings() {
 		launch_notice(ctx, warning.to_string());
 	}
+	launch.hook_migration_shown();
 	if let Some(hint) = launch.plugin_dir_hint() {
 		launch_notice(ctx, hint.to_owned());
 	}

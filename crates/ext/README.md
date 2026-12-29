@@ -65,7 +65,8 @@ sits below both and can be reasoned about as data in, data out.
   names). See "Workspace trust inventory" below.
 - `plugin_command`: the approval key (`Hash32` digest of plugin version,
   command, arguments, environment, working directory, a hook's event and
-  matcher, and the contents of every plugin-root file the launch names, so a
+  matcher, the failure policy, timeout and `async` flag of a hook that can
+  block, and the contents of every plugin-root file the launch names, so a
   script edited in place asks again; a named file that cannot be read is
   never approvable) and typed refusal for every command a plugin would run: an
   installed plugin's MCP, LSP, and DAP servers and its hooks (approved under
@@ -159,7 +160,55 @@ never runs, and the launching host names it once per plugin and event (chat
 notice, print-mode `warning:` on stderr, and the RPC/ACP log): "plugin `id`
 declares a `Event` hook: `Event` is not supported by omp; this hook will not
 run". Every mapped hook still needs the operator's approval of its command and
-trigger (`omp ext trust`).
+trigger (`omp ext trust`). The table of events follows the next section.
+
+### When a hook fails
+
+A hook fails when it gives no decision: it cannot start, times out, is killed,
+exits with a code other than 0 or 2, or prints invalid JSON. Its handler says
+what then happens with Claude Code's `onFailure` field:
+
+```json
+{ "type": "command", "command": "${CLAUDE_PLUGIN_ROOT}/check.sh", "timeout": 20, "onFailure": "block" }
+```
+
+| `onFailure` | Effect |
+| --- | --- |
+| `"block"` | The action is refused, as by exit 2. For authorization, security and compliance hooks. |
+| `"continue"` | The action goes ahead with a warning. For advisory and observability hooks. |
+| not set, `PreToolUse` | `"block"`. This differs from Claude Code, where the tool call goes ahead. |
+| not set, any other event | The failure is only reported. |
+| any other value | An error at load; the hook does not run. |
+
+`"block"` acts on `PreToolUse`, `UserPromptSubmit`, `PreCompact`, `PostToolUse`
+and `PostToolUseFailure`. It has no effect on another event, nor on a hook with
+`async: true`, which never blocks.
+
+The approval of a `PreToolUse` hook, and of any hook that sets `onFailure`,
+covers that policy, the timeout and `async`. A plugin that changes one of them
+asks again.
+
+A `PreToolUse` hook that you approved and that blocks on failure is
+**mandatory**. If a plugin update, a project, or a disabled or removed plugin
+changes it or takes it away, omp refuses the tool calls it guards until you
+decide. A hook of a plugin that a project installed is mandatory in that
+project only. Only you can lift it, with a `y` at a terminal:
+
+| You want to | Run |
+| --- | --- |
+| see hooks, digests and policies | `omp ext trust <plugin> --show` |
+| approve a changed hook | `omp ext trust <plugin> --approve-command <digest>` |
+| make a hook advisory | `omp ext trust <plugin> --approve-command <digest> --on-failure continue` |
+| turn one hook off | `omp ext trust <plugin> --revoke-command <digest>` |
+
+Then use `/restart`. No tool is needed for this, so a broken hook cannot lock
+you out; its refusal shows the commands with the digest filled in. Disabling or
+uninstalling the plugin does not lift a mandatory hook.
+
+**Hooks you approved earlier.** Before this change, a failed `PreToolUse` hook let
+the tool call run. Your approvals stay valid, but these hooks now block when
+they fail. Chat names them once at launch and then records each approval with
+the timeout it showed.
 
 | Event | omp lifecycle point | Notes |
 | --- | --- | --- |

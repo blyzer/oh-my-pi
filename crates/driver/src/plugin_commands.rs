@@ -23,7 +23,10 @@
 //! passed with `--plugin-dir`) under its manifest `name`, at its manifest
 //! `version`.
 
-use std::path::{Path, PathBuf};
+use std::{
+	fmt::Write as _,
+	path::{Path, PathBuf},
+};
 
 use omp_core::{
 	Hash32, Str,
@@ -34,11 +37,13 @@ use omp_envd::{
 	plugin_commands::AgentPluginLaunches,
 };
 use omp_ext::{
+	claude_hooks::HookFailurePolicy,
 	claude_plugin::{ClaudeCodeHome, ClaudePlugin, ClaudePlugins, PluginLayout},
 	plugin_command::{
 		CommandApprovals, PluginCommandBlocked, PluginId, PluginLaunch, plugin_command_digest,
+		plugin_command_digest_without_terms,
 	},
-	trust::{GrantPersistenceError, GrantsFile, PluginCommandGrant, grants_path},
+	trust::{GrantPersistenceError, GrantsFile, HookApproval, PluginCommandGrant, grants_path},
 	workspace_trust::WorkspaceTrust,
 };
 
@@ -310,6 +315,24 @@ pub fn approve_commands(
 	selection: CommandSelection<'_>,
 	granted_by: Str,
 ) -> Result<ApprovedCommands, ApproveCommandsError> {
+	approve_commands_as(data_dir, sets, plugin, selection, granted_by, None)
+}
+
+/// [`approve_commands`], the failure of every selected hook doing
+/// `on_failure` instead of what the plugin declares. Only an operator channel
+/// may pass [`HookFailurePolicy::Continue`].
+///
+/// # Errors
+///
+/// As [`approve_commands`].
+pub fn approve_commands_as(
+	data_dir: &Path,
+	sets: &[PluginCommandSet],
+	plugin: &PluginId<str>,
+	selection: CommandSelection<'_>,
+	granted_by: Str,
+	on_failure: Option<HookFailurePolicy>,
+) -> Result<ApprovedCommands, ApproveCommandsError> {
 	if sets.is_empty() {
 		return Err(ApproveCommandsError::UnknownPlugin { plugin: plugin.to_owned() });
 	}
@@ -341,8 +364,16 @@ pub fn approve_commands(
 					.push((set.plugin.clone(), launch.clone()));
 				continue;
 			}
-			approve_launch(data_dir, &set.plugin, &set.version, launch, granted_by.clone())?;
+			let granted_by = granted_by.clone();
+			approve_launch_as(data_dir, &set.plugin, &set.version, launch, granted_by, on_failure)?;
 			outcome.approved.push((set.plugin.clone(), launch.clone()));
+		}
+		if outcome
+			.approved
+			.iter()
+			.any(|(_, launch)| launch.hook.is_some())
+		{
+			supersede_hooks(data_dir, set)?;
 		}
 	}
 	Ok(outcome)
@@ -372,9 +403,9 @@ pub fn command_approvals(data_dir: &Path) -> CommandApprovals {
 ///
 /// `granted_by` records the approving channel. A later session admits the
 /// launch until the plugin's version or the launch's command, arguments,
-/// environment, working directory, (for a hook) trigger, or the contents of
-/// a plugin file it names change. A launch naming a plugin file that cannot
-/// be read is never admitted, approved or not.
+/// environment, working directory, (for a hook) trigger, failure policy or
+/// timeout, or the contents of a plugin file it names change. A launch naming
+/// a plugin file that cannot be read is never admitted, approved or not.
 pub fn approve_launch(
 	data_dir: &Path,
 	plugin: &PluginId,
@@ -382,9 +413,171 @@ pub fn approve_launch(
 	launch: &PluginLaunch,
 	granted_by: Str,
 ) -> Result<(), GrantPersistenceError> {
-	GrantsFile::persist_plugin_command(
-		&grants_path(data_dir),
-		PluginCommandGrant::approve(plugin, version, launch, granted_by),
-	)
+	approve_launch_as(data_dir, plugin, version, launch, granted_by, None)
+}
+
+/// [`approve_launch`], the failure of a hook doing `on_failure` instead of
+/// what the plugin declares.
+fn approve_launch_as(
+	data_dir: &Path,
+	plugin: &PluginId,
+	version: &Str,
+	launch: &PluginLaunch,
+	granted_by: Str,
+	on_failure: Option<HookFailurePolicy>,
+) -> Result<(), GrantPersistenceError> {
+	let path = grants_path(data_dir);
+	let grant = PluginCommandGrant::approve(plugin, version, launch, granted_by);
+	match HookApproval::of(plugin, version, launch, on_failure) {
+		Some(hook) => {
+			let earlier = plugin_command_digest_without_terms(plugin, version, launch);
+			GrantsFile::persist_plugin_hook(&path, grant, hook, earlier)
+		},
+		None => GrantsFile::persist_plugin_command(&path, grant),
+	}
 	.map(drop)
+}
+
+/// Drops the earlier approvals that `set`'s current hooks replace: those of
+/// the same trigger, once every current hook with that trigger is approved.
+/// Until then an update cannot trade one approved guard for an unapproved
+/// one, and a guard with no counterpart stays required until it is withdrawn.
+fn supersede_hooks(data_dir: &Path, set: &PluginCommandSet) -> Result<(), GrantPersistenceError> {
+	GrantsFile::update(&grants_path(data_dir), |grants| {
+		let current = set
+			.launches
+			.iter()
+			.filter_map(|launch| HookApproval::of(&set.plugin, &set.version, launch, None))
+			.collect::<Vec<_>>();
+		let approvals = grants.command_approvals();
+		let replaced = grants
+			.plugin_hooks
+			.iter()
+			.filter(|old| old.plugin == set.plugin)
+			.filter(|old| current.iter().all(|hook| hook.digest != old.digest))
+			.filter(|old| {
+				let mut same = current
+					.iter()
+					.filter(|hook| hook.trigger == old.trigger && hook.project == old.project)
+					.peekable();
+				same.peek().is_some() && same.all(|hook| approvals.approves(&set.plugin, &hook.digest))
+			})
+			.map(|old| old.digest)
+			.collect::<Vec<_>>();
+		for digest in replaced {
+			grants.revoke_plugin_commands(&set.plugin, Some(&digest));
+		}
+	})
+}
+
+/// Withdraws the operator's approval of the command with `digest`, present or
+/// missing: it no longer runs, and a mandatory hook is no longer required.
+/// `sets` finds an approval from before hook terms were bound. Returns how
+/// many approvals were dropped.
+///
+/// # Errors
+///
+/// The grant file cannot be written.
+pub fn withdraw_command(
+	data_dir: &Path,
+	sets: &[PluginCommandSet],
+	plugin: &PluginId<str>,
+	digest: &Hash32,
+) -> Result<usize, GrantPersistenceError> {
+	let earlier = sets
+		.iter()
+		.flat_map(|set| set.launches.iter().map(move |launch| (set, launch)))
+		.filter(|(set, launch)| set.command_digest(launch) == *digest)
+		.filter_map(|(set, launch)| {
+			plugin_command_digest_without_terms(&set.plugin, &set.version, launch)
+		})
+		.collect::<Vec<_>>();
+	let mut dropped = 0;
+	GrantsFile::update(&grants_path(data_dir), |grants| {
+		dropped = std::iter::once(digest)
+			.chain(&earlier)
+			.map(|digest| grants.revoke_plugin_commands(plugin, Some(digest)))
+			.sum();
+	})?;
+	Ok(dropped)
+}
+
+/// Hooks approved before failure policies existed, which now block.
+///
+/// Its message is what the operator reads once; [`Self::record`] then binds
+/// each approval to the terms the message named.
+#[derive(Debug, thiserror::Error)]
+#[error(
+	"plugin hooks that fail now block: when an approved PreToolUse hook cannot start, crashes, times \
+	 out or prints invalid output, the tool call is refused (before, it ran). This changes {}. \
+	 Approvals stay valid and now also cover the timeout shown. If a hook is only advisory, let calls \
+	 go ahead with `omp ext trust <plugin> --approve-command <digest> --on-failure continue`; to turn \
+	 it off, use `omp ext trust <plugin> --revoke-command <digest>`; then `/restart`",
+	self.names()
+)]
+pub struct HookMigration {
+	hooks: Vec<(PluginId, Str, PluginLaunch, Hash32)>,
+}
+
+impl HookMigration {
+	/// The hooks of `plugins` that only an approval without terms admits;
+	/// `None` when there are none.
+	#[must_use]
+	pub fn pending(plugins: &ClaudePlugins) -> Option<Self> {
+		let hooks = plugins
+			.plugins
+			.iter()
+			.flat_map(|plugin| {
+				plugin
+					.hook_launches()
+					.filter(|(_, launch)| launch.files.unreadable().is_none())
+					.filter(|(_, launch)| plugin.approved_without_terms(launch))
+					.map(|(_, launch)| {
+						let digest = plugin.command_digest(&launch);
+						(plugin.id.clone(), plugin.version.clone(), launch, digest)
+					})
+			})
+			.collect::<Vec<_>>();
+		(!hooks.is_empty()).then_some(Self { hooks })
+	}
+
+	/// Binds each approval to its hook's current terms, failing closed
+	/// whatever the plugin declares, so the message is not shown again. Call
+	/// it only after the operator saw the message.
+	///
+	/// # Errors
+	///
+	/// The grant file cannot be written.
+	pub fn record(&self, data_dir: &Path) -> Result<(), GrantPersistenceError> {
+		for (plugin, version, launch, _) in &self.hooks {
+			approve_launch_as(
+				data_dir,
+				plugin,
+				version,
+				launch,
+				Str::new_static("migrated"),
+				Some(HookFailurePolicy::Block),
+			)?;
+		}
+		Ok(())
+	}
+
+	fn names(&self) -> String {
+		let mut names = String::new();
+		for (plugin, _, launch, digest) in &self.hooks {
+			if !names.is_empty() {
+				names.push_str(", ");
+			}
+			let _ = write!(names, "plugin `{plugin}` hook `{}` (", launch.server);
+			if let Some(terms) = &launch.hook {
+				let _ = if terms.detached {
+					write!(names, "runs in the background, never blocks, ")
+				} else {
+					write!(names, "timeout {:?}, ", terms.timeout)
+				};
+			}
+			let _ = write!(names, "digest {digest})");
+		}
+		names
+	}
 }
