@@ -451,6 +451,7 @@ pub struct Workpool {
 	owner:        Str,
 	name:         Str,
 	agent:        Str,
+	context:      Option<Str>,
 	policy:       Arc<dyn WorkpoolPolicy>,
 	fresh_agents: bool,
 	state:        Arc<Mutex<Snapshot>>,
@@ -462,6 +463,15 @@ pub struct Workpool {
 }
 
 impl Workpool {
+	/// What each agent of this pool starts with, besides its item.
+	#[must_use]
+	pub fn terms(&self) -> omp_contract::eval_bridge::WorkpoolTerms {
+		omp_contract::eval_bridge::WorkpoolTerms {
+			agent:   self.agent.clone(),
+			context: self.context.clone(),
+		}
+	}
+
 	/// Queues items and returns stable ids in input order.
 	pub async fn push(&self, items: Vec<Str>) -> Result<Vec<Str>, WorkpoolSchedulerError> {
 		if self.state.lock().closed {
@@ -696,7 +706,7 @@ impl SchedulerRegistry {
 			eval_owner: self.eval_owner.clone(),
 			name: name.clone(),
 			agent: request.agent.clone(),
-			context: request.context,
+			context: request.context.clone(),
 			eval_tools,
 			producer,
 			spill: self.spill.clone(),
@@ -715,6 +725,7 @@ impl SchedulerRegistry {
 			owner: self.owner.clone(),
 			name: name.clone(),
 			agent: request.agent,
+			context: request.context,
 			policy: Arc::clone(&self.policy),
 			fresh_agents,
 			state,
@@ -1098,6 +1109,10 @@ where
 
 	fn workpool_available(&self) -> bool {
 		true
+	}
+
+	fn workpool_terms(&self, name: &str) -> Option<omp_contract::eval_bridge::WorkpoolTerms> {
+		self.scheduler.get(name).map(|pool| pool.terms())
 	}
 
 	async fn workpool(

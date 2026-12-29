@@ -739,6 +739,15 @@ fn approve_without_terms(fixture: &Fixture) {
 	}
 }
 
+/// omp's own approval policy decides about a call that the model makes itself.
+#[tokio::test]
+async fn a_hook_that_asks_leaves_the_models_own_call_to_the_approval_policy() {
+	let asks = r#"echo '{"hookSpecificOutput":{"permissionDecision":"ask"}}'"#;
+	let fixture = Fixture::new(&guard(asks, ""), true).approved();
+	let outcome = fixture.run(BASH).await;
+	assert!(fixture.root.join("marker.txt").exists(), "{}", outcome.journal);
+}
+
 /// An extension may retarget a call to `bash@<owner>`, which runs `bash`.
 #[tokio::test]
 async fn a_guard_judges_a_call_retargeted_to_a_named_owner_of_its_tool() {

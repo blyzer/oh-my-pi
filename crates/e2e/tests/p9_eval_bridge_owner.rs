@@ -145,15 +145,16 @@ impl Gateway {
 	/// Starts a gateway whose registry declares `py_eval`, so the model may call
 	/// it.
 	///
-	/// It declares `read` and `bash` too: a cell's nested call is held to the
-	/// roster the kernel advertises, so the kernel and the gateway must both
-	/// know the tool.
+	/// It declares `read`, `bash` and `task` too: a cell's nested call is held
+	/// to the roster the kernel advertises, so the kernel and the gateway must
+	/// both know the tool.
 	async fn start_with_py_eval(scratch: &std::path::Path) -> Result<Self> {
 		let mut registry = omp_tool::Registry::new();
 		for spec in [
 			omp_tools::eval::py_eval_spec(),
 			omp_tools::eval::spec(Str::new_static("Run a Python cell")),
 			omp_tools::read::spec(omp_tools::read::ReadPolicy::default()),
+			omp_tools::task::spec(),
 			omp_tools::shell::spec(&omp_tools::shell::ShellPromptSnapshot {
 				sibling_tools:       Arc::from([]),
 				platform:            Str::new_static("test"),
@@ -569,15 +570,26 @@ async fn an_eval_defined_tool_of_a_composed_kernel_is_forwarded_under_its_eval_o
 
 /// Reads a file from a cell: 1 when the call ran, 7 when it was refused with
 /// an exception that names the plugin and its hook, 2 on any other failure.
-const GUARDED_READ: &str =
-	"def attempt():\n    try:\n        tool.read(path='bridged.txt')\n        return 1\n    except \
-	 Exception as error:\n        text = str(error)\n        return 7 if 'hooky@m' in text and \
-	 'PreToolUse' in text else 2\nattempt()";
+const GUARDED_READ: &str = "
+def attempt():
+    try:
+        tool.read(path='bridged.txt')
+        return 1
+    except Exception as error:
+        text = str(error)
+        print(text)
+        return 7 if 'hooky@m' in text and 'PreToolUse' in text else 2
+attempt()";
 
-/// Installs plugin `hooky@m` with one `PreToolUse` hook on `Read`, approves
+/// Installs plugin `hooky@m` with one `PreToolUse` hook on `matcher`, approves
 /// it, and returns the resolved plugins. The hook logs each run to
 /// `hook.log`, then runs `then`; `extra` holds further handler fields.
-fn install_guard(workspace: &Workspace, then: &str, extra: &str) -> Result<Arc<ClaudePlugins>> {
+fn install_guard(
+	workspace: &Workspace,
+	matcher: &str,
+	then: &str,
+	extra: &str,
+) -> Result<Arc<ClaudePlugins>> {
 	let plugin = workspace.root.join("plugins/hooky");
 	fs::create_dir_all(plugin.join("hooks")).context("plugin")?;
 	let command = serde_json::to_string(&format!(
@@ -588,7 +600,7 @@ fn install_guard(workspace: &Workspace, then: &str, extra: &str) -> Result<Arc<C
 	fs::write(
 		plugin.join("hooks/hooks.json"),
 		format!(
-			r#"{{"hooks":{{"PreToolUse":[{{"matcher":"Read","hooks":[{{"type":"command","command":{command}{extra}}}]}}]}}}}"#
+			r#"{{"hooks":{{"PreToolUse":[{{"matcher":"{matcher}","hooks":[{{"type":"command","command":{command}{extra}}}]}}]}}}}"#
 		),
 	)
 	.context("hooks.json")?;
@@ -634,7 +646,7 @@ fn install_guard(workspace: &Workspace, then: &str, extra: &str) -> Result<Arc<C
 /// how often the hook ran.
 async fn guarded_read(then: &str, extra: &str) -> Result<(Vec<String>, usize)> {
 	let workspace = Workspace::new()?;
-	let plugins = install_guard(&workspace, then, extra)?;
+	let plugins = install_guard(&workspace, "Read", then, extra)?;
 	let gateway = Gateway::start_with_py_eval(&workspace.root).await?;
 	let (mut kernel, mut session) = compose_eval_kernel_with(&workspace, &gateway, |options| {
 		options.claude_plugins = Some(plugins);
@@ -688,6 +700,17 @@ async fn a_guard_that_allows_a_nested_call_lets_it_run() -> Result<()> {
 	let (journal, runs) = guarded_read("exit 0", "").await?;
 	assert!(journal_holds_result(&journal, 1), "{}", journal.join("\n"));
 	assert_eq!(runs, 1, "the hook judged the nested call once");
+	Ok(())
+}
+
+/// A cell cannot open a prompt, so a hook that wants the user to decide refuses
+/// the call.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_guard_that_asks_the_user_refuses_a_tool_call_made_by_a_cell() -> Result<()> {
+	let asks = r#"echo '{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"ask","permissionDecisionReason":"look first"}}'"#;
+	let (journal, runs) = guarded_read(asks, "").await?;
+	assert_refused_by_the_hook(&journal, runs);
+	assert!(journal.join("\n").contains("look first"), "the cell sees the hook's reason");
 	Ok(())
 }
 
@@ -791,6 +814,122 @@ def watch(event, ctx):
 	&[],
 )
 .trusting();
+
+/// Pushes to a pool from a cell: 1 when the push ran, 7 when it was refused
+/// with an exception that names the guard, 2 on any other failure.
+const GUARDED_PUSH: &str = "
+def attempt():
+    pool = workpool('task', name='p9')
+    try:
+        pool.push('look around')
+        return 1
+    except Exception as error:
+        text = str(error)
+        print(text)
+        return 7 if 'p9_guard' in text or 'hooky@m' in text else 2
+attempt()";
+
+/// Reads the arguments that the model's `task` calls have. It lets the pool
+/// itself pass: a pool starts no agent before its first push.
+static BATCH_GUARD: PythonExtension = PythonExtension::new(
+	"p9_guard",
+	r#"
+import omp
+
+
+@omp.hook("tool_call", phase=omp.HookPhase.PRECHECK)
+def guard(event, ctx):
+    if event.target.name == "task":
+        for child in event.target.args.get("tasks", []):
+            if child.get("agent") == "task" and child["task"] == "look around":
+                return omp.Deny("not this agent")
+    return omp.Defer()
+"#,
+	&[],
+)
+.trusting();
+
+/// Runs [`GUARDED_PUSH`] in a kernel with `adjust` applied to its options.
+async fn push_from_a_cell(
+	workspace: &Workspace,
+	adjust: impl FnOnce(&mut KernelOptions),
+) -> Result<Vec<String>> {
+	let gateway = Gateway::start_with_py_eval(&workspace.root).await?;
+	let (mut kernel, mut session) = compose_eval_kernel_with(workspace, &gateway, |options| {
+		adjust(options);
+		if let Some(tools) = &mut options.tools {
+			tools.push(Str::new_static("task"));
+		}
+	})
+	.await?;
+	let approver = approve_everything(&mut kernel);
+	gateway.call_eval("eval-push", GUARDED_PUSH)?;
+	gateway.answer("Done.");
+	// A push that no guard refuses keeps the run open for its agent. The cell has
+	// ended long before, and only its result matters here.
+	let run = kernel.run_turn(
+		&mut session,
+		TurnInput {
+			text:        Str::new_static("start an agent from a cell"),
+			attachments: Vec::new(),
+		},
+		RunControl::new(CancellationToken::new(), None),
+	);
+	if let Ok(ended) = tokio::time::timeout(Duration::from_secs(20), run).await {
+		ended.map_err(at("the turn"))?;
+	}
+	approver.abort();
+	Ok(journal_text(&session))
+}
+
+fn assert_push_refused(journal: &[String]) {
+	assert!(
+		journal_holds_result(journal, 7),
+		"the guard did not refuse the push:\n{}",
+		journal.join("\n")
+	);
+}
+
+/// A guard on `task` sees the agent class of the pool that a cell pushes to.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_extension_guard_judges_the_agents_that_a_cell_pushes_to() -> Result<()> {
+	let workspace = Workspace::new()?;
+	let mut spec = BATCH_GUARD.host_spec(&workspace.project)?;
+	spec.host_executable = Some(omp_binary().context("the omp executable")?);
+	let journal =
+		push_from_a_cell(&workspace, |options| options.extensions.trusted = vec![spec]).await?;
+	assert_push_refused(&journal);
+	Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_plugin_guard_judges_the_agents_that_a_cell_pushes_to() -> Result<()> {
+	let workspace = Workspace::new()?;
+	// The three parts in any order: the order of JSON keys means nothing.
+	let guard = r#"input=$(cat)
+for part in '"tasks":[' '"agent":"task"' 'look around'; do
+	case "$input" in *"$part"*) ;; *) exit 0 ;; esac
+done
+echo not this agent >&2; exit 2"#;
+	let plugins = install_guard(&workspace, "Task", guard, "")?;
+	let journal =
+		push_from_a_cell(&workspace, |options| options.claude_plugins = Some(plugins)).await?;
+	assert_push_refused(&journal);
+	Ok(())
+}
+
+/// The control for the two refusals above: a push that the guard allows runs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_push_that_a_guard_allows_starts_its_agent() -> Result<()> {
+	let workspace = Workspace::new()?;
+	let plugins = install_guard(&workspace, "Task", "exit 0", "")?;
+	let journal =
+		push_from_a_cell(&workspace, |options| options.claude_plugins = Some(plugins)).await?;
+	assert!(journal_holds_result(&journal, 1), "{}", journal.join("\n"));
+	let log = fs::read_to_string(workspace.root.join("hook.log")).unwrap_or_default();
+	assert_eq!(log.lines().count(), 2, "the hook judged the pool and the push");
+	Ok(())
+}
 
 /// What [`GUARDED_BASH`] did in a session with one Python extension.
 struct ShellAttempt {
@@ -1029,7 +1168,7 @@ async fn a_daemon_starts_no_cell_whose_calls_the_sessions_hooks_cannot_judge() -
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_guard_refuses_a_tool_call_made_by_a_subagents_cell() -> Result<()> {
 	let workspace = Workspace::new()?;
-	let plugins = install_guard(&workspace, "echo no reads >&2; exit 2", "")?;
+	let plugins = install_guard(&workspace, "Read", "echo no reads >&2; exit 2", "")?;
 	let gateway = Gateway::start_with_py_eval(&workspace.root).await?;
 	let sessions = Arc::new(omp_driver::sessions::SessionRegistry::new());
 	let (_parent, _parent_session) = compose_eval_kernel_with(&workspace, &gateway, |options| {

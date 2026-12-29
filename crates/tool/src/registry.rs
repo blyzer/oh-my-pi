@@ -1870,6 +1870,40 @@ struct RegistryEntry {
 	locus:        ToolLocus,
 }
 
+/// One claimant's live registration of a name ([`Registry::claimed`]).
+///
+/// A name alone selects the winning claimant, so a caller that decided about an
+/// exact revision runs it through this.
+#[derive(Clone, Copy)]
+pub struct ClaimedTool<'a> {
+	registry: &'a Registry,
+	entry:    &'a RegistryEntry,
+}
+
+impl<'a> ClaimedTool<'a> {
+	/// Returns the execution route.
+	#[must_use]
+	pub fn route(self) -> &'a ToolRoute {
+		self.entry.tool.route()
+	}
+
+	/// Whether the tool is listed but refuses calls ([`Registry::list_only`]).
+	#[must_use]
+	pub fn list_only(self) -> bool {
+		self.entry.tool.list_only()
+	}
+
+	/// Dispatches this registration.
+	pub fn invoke(self, mut params: IncomingParams<'a>) -> Result<ErasedStream<'a>, RegistryError> {
+		let tool = &self.entry.tool;
+		if !matches!(tool.route(), ToolRoute::Native) {
+			return Err(external_error(tool.spec(), "invoke"));
+		}
+		params.bind_arg_specs(&tool.spec().rev, &self.registry.arg_specs);
+		Ok(tool.call(params))
+	}
+}
+
 /// Revision-aware tool registry.
 ///
 /// Concrete associated types are erased exactly once by
@@ -2557,6 +2591,16 @@ impl Registry {
 		Some(entry.tool.spec().identity())
 	}
 
+	/// The native registration that supplies exactly `identity`, whether its
+	/// claimant wins the name or is shadowed. `None` when no live claim has that
+	/// revision.
+	pub fn claimed(&self, identity: &ToolIdentity) -> Option<ClaimedTool<'_>> {
+		let claim = self.live.get(&identity.name)?;
+		claim_entries(claim).find(|claim| *claim.rev == identity.rev)?;
+		let entry = self.versions.get(&identity.name)?.get(&identity.rev)?;
+		Some(ClaimedTool { registry: self, entry })
+	}
+
 	/// Borrows callable prompt declarations from the exact winning registry.
 	///
 	/// `selected = None` projects all visible slots. A selected set matches
@@ -2940,14 +2984,10 @@ impl Registry {
 	pub fn invoke<'a>(
 		&'a self,
 		name: &str,
-		mut params: IncomingParams<'a>,
+		params: IncomingParams<'a>,
 	) -> Result<ErasedStream<'a>, RegistryError> {
 		if let Ok(entry) = self.live_entry(name) {
-			if !matches!(entry.tool.route(), ToolRoute::Native) {
-				return Err(external_error(entry.tool.spec(), "invoke"));
-			}
-			params.bind_arg_specs(&entry.tool.spec().rev, &self.arg_specs);
-			return Ok(entry.tool.call(params));
+			return ClaimedTool { registry: self, entry }.invoke(params);
 		}
 		let correlation = Str::from(omp_core::Ulid::generate().to_string());
 		self.invoke_host(name, correlation.clone(), correlation, params)

@@ -92,14 +92,17 @@ blocking hooks for nested calls too", in full:
    event do not run. A mandatory `PreToolUse` hook that is missing or changed
    refuses the calls it guards, as for a direct call.
 3. **Which calls.** `tool.<name>()`, `read()` of an internal URL, and `output()`.
-   `agent()` and `workpool()` (create and push) are judged as calls to `task`.
+   `agent()` and `workpool()` (create and push) are judged as calls to `task`,
+   with the batch arguments of that tool (`AgentStart`,
+   `crates/envd/src/eval/agent_start.rs`).
    Not judged, because they call no tool: `completion()`, `budget`,
    `concurrency`, `evalgate`, the read-only `dyn` catalog, and extension prelude
    helpers. File or process access by the Python code itself is no tool call
    either: a hook on `eval` judges that code.
 4. **Fail closed.** The session's own binding answers in the process that runs the
    cell. No session, a revoked binding (also when it ends while the hooks run),
-   a failed or timed-out hook, or a requested approval refuses the call with
+   a failed or timed-out hook, or a requested approval (`RequireApproval`, or
+   `permissionDecision: "ask"` of a plugin) refuses the call with
    `BridgeHostError::HookRefused` or the revoked-lease error. The cell gets an
    exception with that text, which names the plugin and `PreToolUse`, or the
    extension and its hook.

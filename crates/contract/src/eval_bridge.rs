@@ -104,6 +104,15 @@ pub trait BridgeHost: Send + Sync {
 	) -> Result<Value, BridgeHostError>;
 }
 
+/// What every agent of a workpool starts with, besides its own item.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct WorkpoolTerms {
+	/// The agent class of the pool.
+	pub agent:   Str,
+	/// The context that the pool shares, when it has one.
+	pub context: Option<Str>,
+}
+
 /// Optional capabilities owned by the live parent agent session.
 ///
 /// The environment never synthesizes these operations. A session composition
@@ -163,6 +172,14 @@ pub trait ParentSessionHost: Send + Sync {
 	/// advertisement is withheld until this returns true.
 	fn workpool_available(&self) -> bool {
 		false
+	}
+
+	/// The terms of pool `name`, which the hooks that judge a push must see.
+	/// `None` when this parent has no such pool: a push to it is refused, so a
+	/// decorator that does not forward this refuses every push.
+	fn workpool_terms(&self, name: &str) -> Option<WorkpoolTerms> {
+		let _ = name;
+		None
 	}
 
 	/// Creates or operates a parent-owned persistent subagent workpool.

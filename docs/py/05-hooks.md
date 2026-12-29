@@ -680,8 +680,23 @@ That is a privilege escalation, and splitting the event would be designing it in
 hook judge it: extension `tool_call` hooks that fail closed, and the approved `PreToolUse` hooks of
 installed plugins that block when they fail. `tool_call` is fail-closed and a subscription cannot
 lower that, so every `tool_call` hook outside `OBSERVE` judges nested calls. A cell cannot open a
-prompt: `RequireApproval` refuses the call. The code gets an exception that names the hook. A hook
-therefore runs once for each call in a loop: keep it fast.
+prompt: `RequireApproval` refuses the call, and so does a plugin's `permissionDecision: "ask"`. The
+code gets an exception that names the hook. A hook therefore runs once for each call in a loop: keep
+it fast. The tool that runs is the exact revision in `event.target`, also when another claimant wins
+its name.
+
+An agent that a cell starts reaches the hooks with the batch arguments of `task`:
+`{"context": ..., "tasks": [{"task": ..., "agent": ...}]}`.
+
+| Cell code | `tasks` |
+| --- | --- |
+| `agent(prompt, ...)` | One entry: `task` is the prompt, and the other arguments keep their names. |
+| `workpool(agent, ...)` | One entry with an empty `task`, because a pool starts no agent before a push. `name` is the pool, and `tools` are its tools. |
+| `pool.push(*items)` | One entry for each item, with the `agent` of the pool. `name` is the pool. |
+
+As in a call of the model, an entry without `agent` selects the default agent. A hook can change these
+arguments. A change that the cell's call cannot carry, such as another `agent` for a push, refuses the
+call.
 
 No other tool hook fires for a nested call: `tool_call` hooks in `OBSERVE`, `call_open`,
 `tool_execution_start`/`_end` and `tool_result` fire only for the outer `eval` call. A nested call

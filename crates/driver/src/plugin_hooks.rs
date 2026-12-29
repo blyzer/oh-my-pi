@@ -858,14 +858,22 @@ impl PluginHookHost {
 		effects
 			.into_iter()
 			.find_map(|effect| {
-				let HookEffect { plugin, block, .. } = effect;
+				let HookEffect { plugin, block, ask, .. } = effect;
 				// The cell sees only this text.
-				block.map(|reason| {
-					if nested && !reason.contains(plugin.as_str()) {
+				if let Some(reason) = block {
+					return Some(if nested && !reason.contains(plugin.as_str()) {
 						sf!("PreToolUse hook of plugin `{plugin}`: {reason}")
 					} else {
 						reason
-					}
+					});
+				}
+				// The approval policy asks about the model's own calls. A nested
+				// call cannot open a prompt.
+				ask.filter(|_| nested).map(|reason| {
+					sf!(
+						"PreToolUse hook of plugin `{plugin}` asked for an approval, which a nested \
+						 call cannot open: {reason}"
+					)
 				})
 			})
 			.map_or_else(NativeReply::defer, deny)
@@ -1633,6 +1641,8 @@ struct HookEffect {
 	plugin:   Str,
 	/// A blocking reason: exit 2's stderr, or a JSON block/deny reason.
 	block:    Option<Str>,
+	/// Why the hook wants the user to decide (`permissionDecision: "ask"`).
+	ask:      Option<Str>,
 	/// Model-visible context.
 	context:  Vec<Str>,
 	/// `continue: false` with its stop reason.
@@ -1648,6 +1658,7 @@ impl HookEffect {
 		Self {
 			plugin,
 			block: None,
+			ask: None,
 			context: Vec::new(),
 			halt: None,
 			notices: Vec::new(),
@@ -1730,9 +1741,14 @@ impl HookEffect {
 			self.messages.push(message.clone());
 		}
 		let specific = output.hook_specific_output.as_ref();
-		let permission_deny = specific
-			.and_then(|specific| specific.permission_decision)
-			.is_some_and(|decision| decision == PermissionWire::Deny);
+		let permission = specific.and_then(|specific| specific.permission_decision);
+		let permission_deny = permission == Some(PermissionWire::Deny);
+		if permission == Some(PermissionWire::Ask) {
+			self.ask = specific
+				.and_then(|specific| specific.permission_decision_reason.clone())
+				.or_else(|| output.reason.clone())
+				.or_else(|| Some(Str::new_static("it gave no reason")));
+		}
 		let blocked = output.decision == Some(DecisionWire::Block) || permission_deny;
 		if blocked {
 			let reason = specific
@@ -1802,7 +1818,8 @@ struct SpecificWire {
 }
 
 /// `permissionDecision`: `deny` blocks; `allow`, `ask`, and `defer` leave
-/// the call to omp's own approval policy.
+/// the call to omp's own approval policy. That policy never asks about a call
+/// that `eval` code makes, so there `ask` blocks too.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq)]
 #[serde(rename_all = "lowercase")]
 enum PermissionWire {

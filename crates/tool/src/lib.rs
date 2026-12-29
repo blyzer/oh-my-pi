@@ -39,13 +39,14 @@ pub use omp_proto::inference::v1::{Fallback, InvokeInput};
 use omp_proto::policy::v1;
 pub use pins::{InvocationPins, ResolutionPin};
 pub use registry::{
-	AvailabilityDelta, Claim, Claims, ConstraintDisposition, DeviceMetadata, DeviceTarget, ErasedEv,
-	ErasedOutcome, ErasedStream, GoalToolState, HostToolExecutor, HostToolInvocation,
-	HostToolResult, HostToolSpec, HostToolUpdateSink, InclusionPolicy, LeafCatalogSnapshot,
-	LeafOwner, LeafReplacementError, LeafReplacementRegistry, LeafVersion, LoweredTool,
-	LoweringCaps, MemoryToolState, MountedDevice, Precedence, ProjectedCall, ProjectedVerdict,
-	ProjectionKey, ProjectionRequest, PublishedLeaf, Registry, RegistryError, RegistryLeaf,
-	ShadowClaim, ToolLocus, ToolPromptEntry, ToolPromptProjection, ToolRoute, WorkerSiteKind,
+	AvailabilityDelta, Claim, ClaimedTool, Claims, ConstraintDisposition, DeviceMetadata,
+	DeviceTarget, ErasedEv, ErasedOutcome, ErasedStream, GoalToolState, HostToolExecutor,
+	HostToolInvocation, HostToolResult, HostToolSpec, HostToolUpdateSink, InclusionPolicy,
+	LeafCatalogSnapshot, LeafOwner, LeafReplacementError, LeafReplacementRegistry, LeafVersion,
+	LoweredTool, LoweringCaps, MemoryToolState, MountedDevice, Precedence, ProjectedCall,
+	ProjectedVerdict, ProjectionKey, ProjectionRequest, PublishedLeaf, Registry, RegistryError,
+	RegistryLeaf, ShadowClaim, ToolLocus, ToolPromptEntry, ToolPromptProjection, ToolRoute,
+	WorkerSiteKind,
 };
 pub use restrictions::{
 	ROSTER_RESTRICTED, ROSTER_UNAVAILABLE, RosterDenial, RosterRule, ToolNameList, ToolRestrictions,

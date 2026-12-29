@@ -188,7 +188,9 @@ new call. `"block"` has no effect on another event, nor on a hook with
 
 A `PreToolUse` hook that blocks also judges the tool calls that code in an
 `eval` cell makes, and the agents that it starts (as `Task`). The code gets an
-exception that names the plugin. Hooks with `"continue"` or `async: true` and
+exception that names the plugin. `permissionDecision: "ask"` blocks these calls,
+because a cell cannot open a prompt. An agent start has the arguments of `task`
+(`tool_input.tasks[].agent`). Hooks with `"continue"` or `async: true` and
 hooks on other events do not run for these calls, and `additionalContext` is not
 added. A hook on `Read` therefore runs once for each `tool.read()` in a loop:
 keep it fast and its matcher narrow. The `tool_call` hooks of Python extensions

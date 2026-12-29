@@ -38,7 +38,7 @@ use thiserror::Error;
 use tokio::{runtime::Handle, time};
 use tokio_util::sync::CancellationToken;
 
-use super::PYTHON_PRELUDE;
+use super::{PYTHON_PRELUDE, agent_start::AgentStart};
 use crate::admission::ApprovalPolicy;
 
 /// The tool whose hooks also judge the agents a cell starts.
@@ -829,32 +829,32 @@ impl RegistryBridgeHost {
 	pub(crate) const fn new(registry: Arc<Registry>) -> Self {
 		Self { registry }
 	}
-}
 
-#[async_trait]
-impl BridgeHost for RegistryBridgeHost {
-	async fn call(
+	/// Runs exactly the revision that `identity` names, also when another
+	/// claimant wins its name.
+	async fn run(
 		&self,
-		name: &str,
+		identity: &ToolIdentity,
 		mut args: Value,
 		progress: &dyn BridgeProgressSink,
 	) -> Result<Value, BridgeHostError> {
-		let Some((live_name, revision)) = self.registry.live_identity(name) else {
-			return Err(BridgeHostError::message(format!("Unknown tool from py runtime: {name}")));
-		};
+		let name = &identity.name;
+		let tool = self
+			.registry
+			.claimed(identity)
+			.ok_or_else(|| unknown_tool(name))?;
 		// Owner decision 2026-12-11 (ADR 0058 C1 P1-5): a list-only entry (the
 		// config device) is listed but never invoked from Eval.
-		if self.registry.list_only(name).map_err(registry_error)? {
+		if tool.list_only() {
 			return Err(BridgeHostError::message(format!(
 				"Device tool from py runtime is list-only from Eval and cannot be invoked: {name}"
 			)));
 		}
-		if !matches!(self.registry.route(name).map_err(registry_error)?, ToolRoute::Native) {
+		if !matches!(tool.route(), ToolRoute::Native) {
 			return Err(BridgeHostError::message(format!(
 				"Tool from py runtime is not available through the native eval bridge: {name}"
 			)));
 		}
-		let identity = ToolIdentity { name: live_name.clone(), rev: revision.clone() };
 		if let Some(object) = args.as_object_mut() {
 			object.remove("i");
 		}
@@ -867,7 +867,7 @@ impl BridgeHost for RegistryBridgeHost {
 		feed
 			.args_committed(Str::from(raw))
 			.map_err(BridgeHostError::caused)?;
-		let mut events = self.registry.invoke(name, params).map_err(registry_error)?;
+		let mut events = tool.invoke(params).map_err(registry_error)?;
 		let mut diags = Vec::<Diag>::new();
 		while let Some(event) = events.next().await {
 			match event.map_err(registry_error)? {
@@ -892,7 +892,7 @@ impl BridgeHost for RegistryBridgeHost {
 					let projected = self
 						.registry
 						.project_verdict(
-							&identity,
+							identity,
 							&verdict,
 							false,
 							&PromptCaps::for_tool(
@@ -920,6 +920,26 @@ impl BridgeHost for RegistryBridgeHost {
 			}
 		}
 		Err(BridgeHostError::message(format!("tool {name} ended without a terminal result")))
+	}
+}
+
+fn unknown_tool(name: &str) -> BridgeHostError {
+	BridgeHostError::message(format!("Unknown tool from py runtime: {name}"))
+}
+
+#[async_trait]
+impl BridgeHost for RegistryBridgeHost {
+	async fn call(
+		&self,
+		name: &str,
+		args: Value,
+		progress: &dyn BridgeProgressSink,
+	) -> Result<Value, BridgeHostError> {
+		let Some((name, rev)) = self.registry.live_identity(name) else {
+			return Err(unknown_tool(name));
+		};
+		let identity = ToolIdentity { name: name.clone(), rev: rev.clone() };
+		self.run(&identity, args, progress).await
 	}
 }
 
@@ -1072,12 +1092,11 @@ impl SessionBridgeHost {
 		if let Some(object) = args.as_object_mut() {
 			object.remove("i");
 		}
-		// An unknown name reaches no hook and no tool: the registry host refuses
-		// it.
+		// An unknown name reaches no hook and no tool.
 		let identity = registry
 			.live_identity(name)
 			.map(|(name, rev)| ToolIdentity { name: name.clone(), rev: rev.clone() });
-		let (name, args) = match (lease, identity) {
+		let (identity, args) = match (lease, identity) {
 			(Some(lease), Some(identity)) => {
 				let (identity, args) = lease
 					.parent
@@ -1085,16 +1104,22 @@ impl SessionBridgeHost {
 					.await?;
 				// The session can have ended while its hooks ran.
 				self.check_lease(lease)?;
-				(identity.name, args)
+				(identity, args)
 			},
 			(None, _) if self.owned.load(Ordering::Acquire) => return Err(revoked()),
-			_ => {
-				self.admit_nested(name, &args, restrictions)?;
-				(Str::new(name), args)
+			(_, identity) => {
+				// The rules know a tool by its bare name.
+				let known = identity
+					.as_ref()
+					.map_or(name, |identity| identity.name.as_str());
+				self.admit_nested(known, &args, restrictions)?;
+				(identity.ok_or_else(|| unknown_tool(name))?, args)
 			},
 		};
+		// The name alone would select its winning claimant, which can be another
+		// one than the hooks judged.
 		RegistryBridgeHost::new(Arc::clone(registry))
-			.call(name.as_str(), args, progress)
+			.run(&identity, args, progress)
 			.await
 	}
 
@@ -1107,10 +1132,12 @@ impl SessionBridgeHost {
 	}
 
 	/// Holds agents that a cell starts without the `task` tool to the rules and
-	/// the hooks for that tool. The host's own spawn policy still applies.
+	/// the hooks for that tool, with the arguments of that tool
+	/// ([`AgentStart`]). The host's own spawn policy still applies.
 	async fn judge_spawn(
 		&self,
 		lease: &RuntimeLease,
+		start: AgentStart,
 		args: Value,
 		restrictions: Option<&ToolRestrictions>,
 	) -> Result<Value, BridgeHostError> {
@@ -1130,7 +1157,7 @@ impl SessionBridgeHost {
 		if judged.name != TASK {
 			return Err(BridgeHostError::message("a hook replaced an agent start with another tool"));
 		}
-		Ok(args)
+		start.into_args(args)
 	}
 
 	pub(crate) fn bind_prelude(
@@ -1326,15 +1353,15 @@ impl SessionBridgeHost {
 		match name {
 			COMPLETION => parent.completion(args, progress).await,
 			AGENT => {
-				let args = self.judge_spawn(lease, args, restrictions).await?;
+				let (start, args) = AgentStart::agent(args)?;
+				let args = self.judge_spawn(lease, start, args, restrictions).await?;
 				parent.agent(args, progress).await
 			},
 			WORKPOOL => {
-				let spawns = matches!(args.get("op").and_then(Value::as_str), Some("create" | "push"));
-				let args = if spawns {
-					self.judge_spawn(lease, args, restrictions).await?
-				} else {
-					args
+				let (start, args) = AgentStart::workpool(args, parent.as_ref())?;
+				let args = match start {
+					Some(start) => self.judge_spawn(lease, start, args, restrictions).await?,
+					None => args,
 				};
 				parent.workpool(args, progress).await
 			},
@@ -1685,6 +1712,7 @@ mod tests {
 
 	use async_stream::stream;
 	use futures::Stream;
+	use omp_contract::eval_bridge::WorkpoolTerms;
 	use omp_tool::{
 		Claims, Constraint, DiagKind, Effects, Ev, Precedence, Presentation, Rev, Tool, ToolSpec,
 		ToolTerminal, Unit,
@@ -2369,7 +2397,8 @@ mod tests {
 		restrictions
 	}
 
-	/// A parent whose hooks refuse, rewrite or outlive a call.
+	/// A parent with one pool, `p`, whose hooks refuse, rewrite or outlive a
+	/// call.
 	struct JudgingParent {
 		asked: Mutex<Vec<(Str, Value)>>,
 		judge: Box<
@@ -2390,6 +2419,11 @@ mod tests {
 
 		fn workpool_available(&self) -> bool {
 			true
+		}
+
+		fn workpool_terms(&self, name: &str) -> Option<WorkpoolTerms> {
+			(name == "p")
+				.then(|| WorkpoolTerms { agent: sf!("scout"), context: Some(sf!("shared")) })
 		}
 
 		async fn authorize_call(
@@ -2462,8 +2496,10 @@ mod tests {
 		for (name, args) in [
 			("read", json!({"path": "a", "i": "py prelude"})),
 			(AGENT, json!({"prompt": "go"})),
-			(WORKPOOL, json!({"op": "create"})),
-			(WORKPOOL, json!({"op": "push"})),
+			(WORKPOOL, json!({"op": "create", "agent": "scout", "name": "p"})),
+			(WORKPOOL, json!({"op": "push", "name": "p", "items": ["one", "two"]})),
+			// The scheduler trims these, so this is a push too.
+			(WORKPOOL, json!({"op": " push", "name": " p", "items": ["one"]})),
 		] {
 			let error = call(name, args).await.expect_err(name);
 			assert!(matches!(error, BridgeHostError::HookRefused { .. }), "{name}: {error}");
@@ -2475,9 +2511,22 @@ mod tests {
 		call(COMPLETION, json!({})).await.expect("is no tool call");
 		assert_eq!(*parent.asked.lock(), vec![
 			(sf!("read"), json!({"path": "a"})),
-			(sf!("task"), json!({"prompt": "go"})),
-			(sf!("task"), json!({"op": "create"})),
-			(sf!("task"), json!({"op": "push"})),
+			(sf!("task"), json!({"context": "", "tasks": [{"task": "go"}]})),
+			(
+				sf!("task"),
+				json!({"context": "", "tasks": [{"task": "", "agent": "scout", "name": "p"}]})
+			),
+			(
+				sf!("task"),
+				json!({"context": "shared", "tasks": [
+					{"task": "one", "agent": "scout", "name": "p"},
+					{"task": "two", "agent": "scout", "name": "p"},
+				]})
+			),
+			(
+				sf!("task"),
+				json!({"context": "shared", "tasks": [{"task": "one", "agent": "scout", "name": "p"}]})
+			),
 		]);
 	}
 
@@ -2510,7 +2559,7 @@ mod tests {
 			for (name, args) in [
 				(AGENT, json!({"prompt": "go"})),
 				(WORKPOOL, json!({"op": "create"})),
-				(WORKPOOL, json!({"op": "push"})),
+				(WORKPOOL, json!({"op": "push", "name": "p", "items": ["go"]})),
 			] {
 				let refused = call(name, args).await.expect_err(name);
 				assert_eq!(
@@ -2565,6 +2614,133 @@ mod tests {
 			.await
 			.expect_err("after the session released the cell");
 		assert!(refused.to_string().contains("revoked"), "{refused}");
+	}
+
+	/// Naming the claimant does not get a call past the rules for its tool.
+	#[tokio::test]
+	async fn a_nested_call_to_a_named_claimant_obeys_the_explicit_deny() {
+		let session = Bytes::from_static(b"cell-session");
+		let error = restricted_host()
+			.call_for("bare-owner", &session, "bash@omp/core", json!({}), None, &NoopBridgeProgress)
+			.await
+			.expect_err("the deny covers every claimant");
+		assert!(matches!(&error, BridgeHostError::ApprovalDenied { tool } if tool == "bash"));
+	}
+
+	/// Counts its calls, so that a test sees which claimant of a name ran.
+	struct ClaimedProbe {
+		probe: StreamingProbe,
+		ran:   Arc<AtomicUsize>,
+	}
+
+	impl Tool for ClaimedProbe {
+		type Fault = Value;
+		type Params = Value;
+		type Payload = Value;
+		type Update = ProbeUpdate;
+
+		fn spec(&self) -> &ToolSpec {
+			self.probe.spec()
+		}
+
+		fn call<'c>(
+			&'c self,
+			params: IncomingParams<'c>,
+		) -> impl Stream<Item = Ev<Self::Update, Self::Payload, Self::Fault>> + Send + 'c {
+			self.ran.fetch_add(1, Ordering::Relaxed);
+			self.probe.call(params)
+		}
+
+		fn prompt(&self, view: Result<&Value, &Value>, caps: &PromptCaps) -> Vec<Part> {
+			self.probe.prompt(view, caps)
+		}
+	}
+
+	/// The hooks judge one claimant of a name, and that one runs, whichever
+	/// claimant wins the name: when the cell asks for it, and when a hook
+	/// selects it.
+	#[tokio::test]
+	async fn a_nested_call_runs_the_claimant_that_its_hooks_judged() {
+		for (asked, hook_selects_core, expected) in [
+			("bash@core", false, (1, 0)),
+			("bash", true, (1, 0)),
+			("bash", false, (0, 1)),
+			("bash@omp/override", false, (0, 1)),
+		] {
+			let core = Arc::new(AtomicUsize::new(0));
+			let winner = Arc::new(AtomicUsize::new(0));
+			let mut registry = Registry::new();
+			for (n, claimant, precedence, ran) in [
+				(1, "core", Precedence::DEFAULT, &core),
+				(2, "omp/override", Precedence::ENHANCEMENT, &winner),
+			] {
+				let mut probe = StreamingProbe::new("bash", false);
+				probe.spec.rev.n = n;
+				registry
+					.register(ClaimedProbe { probe, ran: Arc::clone(ran) }, Presentation::Slot, Claims {
+						precedence,
+						claimant: sf!(claimant),
+						replaces: None,
+					})
+					.expect("register claimant");
+			}
+			let host = SessionBridgeHost::new();
+			host
+				.bind_registry(Arc::new(registry))
+				.expect("bind registry");
+			let parent = Arc::new(JudgingParent {
+				asked: Mutex::new(Vec::new()),
+				judge: Box::new(move |mut identity, args| {
+					if hook_selects_core {
+						identity.rev.n = 1;
+					}
+					Ok((identity, args))
+				}),
+			});
+			let _binding = host
+				.bind_sdk_parent(sf!("owner"), parent)
+				.expect("bind parent");
+			let session = Bytes::from_static(b"cell-session");
+			host
+				.freeze_runtime("owner", &session)
+				.expect("freeze runtime");
+			host
+				.call_for("owner", &session, asked, json!({}), None, &NoopBridgeProgress)
+				.await
+				.expect(asked);
+			assert_eq!(
+				(core.load(Ordering::Relaxed), winner.load(Ordering::Relaxed)),
+				expected,
+				"calls of (core, override) for `{asked}`, hook selects core: {hook_selects_core}"
+			);
+		}
+	}
+
+	/// A guard that reads the arguments of the `task` tool judges the agents
+	/// that a cell starts too.
+	#[tokio::test]
+	async fn hooks_see_an_agent_of_a_cell_as_a_batch_of_the_task_tool() {
+		let host = restricted_host();
+		let parent = Arc::new(JudgingParent {
+			asked: Mutex::new(Vec::new()),
+			judge: Box::new(|identity, args| Ok((identity, args))),
+		});
+		let _binding = host
+			.bind_sdk_parent(sf!("owner"), parent.clone())
+			.expect("bind parent");
+		let session = Bytes::from_static(b"cell-session");
+		host
+			.freeze_runtime("owner", &session)
+			.expect("freeze runtime");
+		let args = json!({"prompt": "go", "agent": "scout", "isolated": true});
+		host
+			.call_for("owner", &session, AGENT, args, None, &NoopBridgeProgress)
+			.await
+			.expect("the agent starts");
+		assert_eq!(*parent.asked.lock(), vec![(
+			sf!("task"),
+			json!({"context": "", "tasks": [{"task": "go", "agent": "scout", "isolated": true}]})
+		)]);
 	}
 
 	#[tokio::test]
