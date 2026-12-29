@@ -99,8 +99,9 @@ client and framing boundary; it does not contain an alternate host.
   browser's own sandbox (user, PID and network namespaces, `chroot`, no mounts)
   is not affected; Chromium itself starts only with the network enabled, because
   the seccomp filter refuses its Unix sockets otherwise, with the guard or not. What stays open: a named pipe in a protected place *below* a writable
-  directory (such as `.git/hooks` in the workspace), and then the plan does not
-  claim `ipc.restrict`; reading from any named pipe in view; and, with the
+  directory (such as `.git/hooks` in the workspace), or in a folder below
+  `/dev/shm` whose reading was approved, and then the plan does not claim
+  `ipc.restrict`; reading from any named pipe in view; and, with the
   network enabled, Unix sockets. Landlock rules only add up, so a protected
   place cannot be taken out of its parent's rule, and rules for its neighbors
   instead would refuse every file made beside them later: git could not create

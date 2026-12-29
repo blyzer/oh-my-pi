@@ -240,6 +240,55 @@ fn live_bubblewrap_a_pipe_in_a_protected_place_below_the_grant_stays_open() {
 	assert!(received(&mut reader));
 }
 
+/// A denial of the whole grant is a mount over it, which leaves no rule.
+#[test]
+fn live_bubblewrap_a_protected_grant_refuses_its_pipes() {
+	if !available() {
+		return;
+	}
+	let guard = PipeGuard::detect();
+	let tree = Tree::new();
+	fs::create_dir(tree.path("work/approved")).expect("folder");
+	let mut denied = tree.pipe("work/pipe");
+	let mut approved = tree.pipe("work/approved/pipe");
+	let mut spec = tree.spec(&format!(
+		"printf '{MESSAGE}' > approved/pipe && : > approved/file && printf '{MESSAGE}' > pipe"
+	));
+	spec.deny_write(tree.path("work")).expect("write denial");
+	spec
+		.allow_write_override(tree.path("work/approved"))
+		.expect("approved write");
+	let (plan, _) = prepare(&spec, guard);
+	assert_eq!(plan.enforced().contains(Capability::IpcRestrict), guard.blocks());
+	let output = run(&spec, guard);
+	assert_eq!(received(&mut denied), !guard.blocks(), "{output:?}");
+	assert_eq!(output.status.success(), !guard.blocks(), "{output:?}");
+	assert!(received(&mut approved), "{output:?}");
+	assert!(tree.path("work/approved/file").exists(), "{output:?}");
+}
+
+/// Programs write the shared memory of the sandbox, and rules add up.
+#[test]
+fn live_bubblewrap_a_pipe_of_an_approved_read_in_shared_memory_stays_open() {
+	if !available() {
+		return;
+	}
+	let guard = PipeGuard::detect();
+	let tree = Tree::new();
+	let shared = tempfile::tempdir_in("/dev/shm").expect("shared memory");
+	let pipe = shared.path().join("pipe");
+	let mut reader = tree.pipe(pipe.to_str().expect("text"));
+	let mut spec = tree.spec(&format!("printf '{MESSAGE}' > '{}'", pipe.display()));
+	spec
+		.allow_read_override(shared.path())
+		.expect("approved read");
+	let (plan, _) = prepare(&spec, guard);
+	assert!(!plan.enforced().contains(Capability::IpcRestrict));
+	assert!(caveat(&plan).is_some(), "{:?}", plan.caveats());
+	assert_works("the known gap", &run(&spec, guard));
+	assert!(received(&mut reader));
+}
+
 /// What the plan says about local IPC.
 fn caveat(plan: &Plan) -> Option<&str> {
 	plan

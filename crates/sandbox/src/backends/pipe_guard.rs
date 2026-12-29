@@ -12,13 +12,13 @@
 //! already hold signals, and abstract sockets are in reach with the network
 //! enabled only, where a scope would change what programs can use today.
 
+use std::{collections::BTreeMap, ffi::OsString, path::Path};
 #[cfg(target_os = "linux")]
 use std::{
 	ffi::OsStr,
 	io,
 	os::fd::{BorrowedFd, RawFd},
 };
-use std::{ffi::OsString, path::Path};
 #[cfg(target_os = "linux")]
 use std::{fs, path::PathBuf};
 
@@ -28,6 +28,9 @@ use super::landlock::Policy;
 #[cfg(target_os = "linux")]
 use crate::{Backend, SandboxError, SandboxOperation};
 use crate::{Capability, Caveat, Plan};
+
+#[cfg(test)]
+mod mount_replay_tests;
 
 /// Helper argument before the ABI and the policy of the domain.
 #[cfg(target_os = "linux")]
@@ -44,7 +47,6 @@ const TRUNCATE_ABI: u32 = 3;
 
 /// Shared memory of the sandbox's own `/dev`: POSIX semaphores and segments,
 /// such as those of Python's `multiprocessing`, are files made here.
-#[cfg(target_os = "linux")]
 const SHARED_MEMORY: &str = "/dev/shm";
 
 /// What a command writes besides the writable mounts, as files that exist: none
@@ -144,7 +146,8 @@ pub fn plan(plan: &mut Plan, guard: PipeGuard) {
 			"programs in the sandbox cannot mount file systems, also not in a user namespace of \
 			 their own, so bwrap, podman and `unshare --mount` fail in it",
 		));
-		if !has_read_only_place_in_a_writable_one(plan.argv()) {
+		let (_, gap) = write_rules(mounts(plan.argv()));
+		if !gap {
 			return;
 		}
 		"a host named pipe in a write-protected place below a writable directory can still be \
@@ -156,7 +159,12 @@ pub fn plan(plan: &mut Plan, guard: PipeGuard) {
 /// The arguments of the Bubblewrap that confines the command, up to its `--`.
 fn mounts(args: &[OsString]) -> &[OsString] {
 	let own = &args[own_arguments(args)..];
-	&own[..own.iter().position(|arg| arg == "--").unwrap_or(own.len())]
+	let mut end = 0;
+	while own.get(end).is_some_and(|arg| arg != "--") {
+		// The text of a link is the workspace's, and may be `--` too.
+		end += if own[end] == "--symlink" { 3 } else { 1 };
+	}
+	&own[..end.min(own.len())]
 }
 
 /// Where the arguments of the Bubblewrap that confines the command start: after
@@ -169,49 +177,100 @@ pub fn own_arguments(args: &[OsString]) -> usize {
 		.unwrap_or(0)
 }
 
-/// Where `option` mounts something, in the view of the command.
-fn places<'a>(mounts: &'a [OsString], option: &'a str) -> impl Iterator<Item = &'a Path> {
-	mounts
-		.windows(3)
-		.filter(move |window| window[0] == option)
-		.map(|window| Path::new(&window[2]))
+/// What a mount puts in its place.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Layer {
+	/// Files that the command may write.
+	Writable,
+	/// Files of the host that it may only read, named pipes among them.
+	ReadOnly,
+	/// An empty file system.
+	Empty,
+	/// Processes or devices of the sandbox's own.
+	Private,
 }
 
-/// Landlock rules add up, so a rule for a writable directory also covers what
-/// is mounted read-only below it.
-fn has_read_only_place_in_a_writable_one(args: &[OsString]) -> bool {
-	let mounts = mounts(args);
-	places(mounts, "--ro-bind")
-		.any(|place| places(mounts, "--bind").any(|root| place != root && place.starts_with(root)))
+/// Adds a mount to those in view, which hides what is at its place and below.
+fn cover<'a>(visible: &mut BTreeMap<&'a Path, Layer>, place: &'a Path, mut layer: Layer) {
+	// A folder that is mounted entry by entry starts as an empty file system.
+	// It stays one writable place: a rule for each entry might not fit.
+	if layer == Layer::Empty && visible.get(place) == Some(&Layer::Writable) {
+		layer = Layer::Writable;
+	}
+	let hidden = visible
+		.range::<&Path, _>(place..)
+		.map(|(below, _)| *below)
+		.take_while(|below| below.starts_with(place))
+		.collect::<Vec<_>>();
+	for below in hidden {
+		visible.remove(below);
+	}
+	visible.insert(place, layer);
 }
 
-/// The places in the view of the command that `mounts` make writable. One
-/// below another is left out, so that the policy fits in one argument.
+/// Makes `mounts` in their order and returns those that are still in view at
+/// the end, by place.
+fn visible(mounts: &[OsString]) -> BTreeMap<&Path, Layer> {
+	let mut visible = BTreeMap::new();
+	let mut rest = mounts;
+	while let [option, operands @ ..] = rest {
+		// Operands are skipped with their option, because the text of a link may
+		// look like one. `--remount-ro` seals file systems of the sandbox only.
+		let (layer, count) = match option.to_str() {
+			Some("--bind" | "--bind-try") => (Some(Layer::Writable), 2),
+			Some("--ro-bind" | "--ro-bind-try" | "--dev-bind") => (Some(Layer::ReadOnly), 2),
+			Some("--tmpfs") => (Some(Layer::Empty), 1),
+			Some("--proc" | "--dev") => (Some(Layer::Private), 1),
+			Some("--symlink") => (None, 2),
+			_ => (None, 0),
+		};
+		let (operands, next) = operands.split_at(count.min(operands.len()));
+		if let (Some(layer), Some(place)) = (layer, operands.last()) {
+			cover(&mut visible, Path::new(place), layer);
+		}
+		if option == "--dev" {
+			cover(&mut visible, Path::new(SHARED_MEMORY), Layer::Writable);
+		}
+		rest = next;
+	}
+	visible
+}
+
+/// The places that need a rule for writing after `mounts`, and whether one of
+/// these rules also covers files that the command may only read: rules add up,
+/// so none can take a read-only mount out of a writable place.
+///
+/// A place below another gets no rule of its own, so that the policy fits in
+/// one argument.
+fn write_rules(mounts: &[OsString]) -> (Vec<&Path>, bool) {
+	let mut rules = Vec::<&Path>::new();
+	let mut gap = false;
+	// In this order everything below a place follows it directly.
+	for (place, layer) in visible(mounts) {
+		let covered = rules.last().is_some_and(|rule| place.starts_with(rule));
+		match layer {
+			Layer::Writable if !covered => rules.push(place),
+			Layer::ReadOnly if covered => gap = true,
+			_ => {},
+		}
+	}
+	(rules, gap)
+}
+
+/// The places of [`write_rules`] that name what they seem to.
 #[cfg(target_os = "linux")]
 fn writable_places(mounts: &[OsString]) -> Vec<PathBuf> {
-	let mut writable = places(mounts, "--bind")
-		.map(Path::to_path_buf)
-		.collect::<Vec<_>>();
-	writable.sort();
-	writable.dedup();
-	let roots = writable.clone();
-	writable.retain(|place| {
-		!roots
-			.iter()
-			.any(|root| root != place && place.starts_with(root))
-			// Through a link it may lie elsewhere.
-			|| !fs::canonicalize(place).is_ok_and(|real| real == *place)
-	});
-	// Another mount over the private `/dev` would bring the host's into view.
-	let private = mounts.iter().rposition(|arg| arg == "--dev");
-	if private.is_some_and(|dev| {
-		!["--bind", "--ro-bind"].iter().any(|option| {
-			places(&mounts[dev..], option).any(|place| Path::new(SHARED_MEMORY).starts_with(place))
+	let (places, _) = write_rules(mounts);
+	places
+		.into_iter()
+		.filter(|place| {
+			// In the private `/dev` this is a folder, whatever the host has there.
+			*place == Path::new(SHARED_MEMORY)
+				// Through a link it may lie elsewhere.
+				|| fs::canonicalize(place).is_ok_and(|real| real == *place)
 		})
-	}) {
-		writable.push(PathBuf::from(SHARED_MEMORY));
-	}
-	writable
+		.map(Path::to_path_buf)
+		.collect()
 }
 
 /// Hands the helper in `args` the policy that follows from the mounts there.
