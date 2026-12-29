@@ -183,6 +183,11 @@ async fn a_cancel_ends_a_command_that_nobody_reads() {
 		assert_eq!(status.outcome, ExecOutcome::Cancelled as i32, "pty: {pty}");
 		let line: &[u8] = if pty { b"y\r\n" } else { b"y\n" };
 		assert_eq!(shown.len(), LIVE_OUTPUT_BYTES, "pty: {pty}");
+		if pty && cfg!(target_os = "macos") {
+			// The kernel repeats the carriage return of a line that did not fit
+			// into the full buffer of the terminal: `y\r\r\n`.
+			shown.dedup_by(|next, last| *next == b'\r' && *last == b'\r');
+		}
 		assert!(
 			shown
 				.chunks(line.len())
