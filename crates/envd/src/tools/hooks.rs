@@ -28,8 +28,8 @@ use omp_ai::{
 use omp_cache::telemetry_cache::TelemetryIndex;
 use omp_catalog::ProviderId;
 use omp_contract::{
-	GateDecision, GateEvent, GateOutcome, HookDispatch as AgentHookDispatch, HookGate, HookPatch,
-	HookPhase, OBSERVE_HANDLER_CAP,
+	CallOrigin, GateDecision, GateEvent, GateOutcome, HookDispatch as AgentHookDispatch, HookGate,
+	HookPatch, HookPhase, OBSERVE_HANDLER_CAP,
 };
 use omp_core::{ExposeSecret as _, InvocationPhase, LifecyclePhase, SecretString, Str, Ulid, sf};
 use omp_proto::{prost::Message as _, toolhost::v1::HookEventId};
@@ -121,6 +121,16 @@ pub struct HookSubscription {
 	/// Event policy frozen with the Python registry declaration.
 	pub event_policy: HookEventPolicy,
 }
+
+impl HookSubscription {
+	/// Whether the event is refused when this callback fails. An observer
+	/// decides nothing.
+	fn guards(&self) -> bool {
+		self.phase != "observe"
+			&& self.on_failure.unwrap_or(self.event_policy.on_failure) == HookFailurePolicy::Deny
+	}
+}
+
 #[derive(Clone)]
 struct ExtensionUsageFetcher {
 	provider:    ProviderId,
@@ -644,9 +654,7 @@ impl HookControlFactory {
 		let fail_closed = subscriptions
 			.values()
 			.flatten()
-			.filter(|row| {
-				row.on_failure.unwrap_or(row.event_policy.on_failure) == HookFailurePolicy::Deny
-			})
+			.filter(|row| row.guards())
 			.filter_map(|row| hook_event_id(row.event.as_str()))
 			.fold(0_u128, |mask, event| mask | (1_u128 << event as u32));
 		self.admission_gate.replace_masks(mask, fail_closed);
@@ -1046,10 +1054,45 @@ impl HookControlFactory {
 		let _ = futures::future::join_all(deliveries).await;
 	}
 
+	/// Runs the decision procedure of one event. A tool call that `eval` code
+	/// makes goes to the fail-closed subscriptions only, and a refusal names the
+	/// hook, because the code sees nothing but that text.
 	async fn compose(
 		&self,
 		context: &ControlRequestContext,
 		arguments: &JsonMap<String, JsonValue>,
+	) -> Result<JsonValue, ControlProtocolError> {
+		let nested = arguments.get("event").and_then(JsonValue::as_str) == Some("tool_call")
+			&& arguments
+				.get("payload")
+				.and_then(|payload| payload.get("origin"))
+				.and_then(JsonValue::as_str)
+				== Some(<&str>::from(CallOrigin::Eval));
+		let mut last = None;
+		let mut decision = self
+			.compose_rows(context, arguments, nested, &mut last)
+			.await?;
+		if nested
+			&& decision.get("kind").and_then(JsonValue::as_str) == Some("deny")
+			&& let Some((hook, extension)) = last
+		{
+			let reason = decision
+				.get("reason")
+				.and_then(JsonValue::as_str)
+				.unwrap_or("no reason given");
+			let reason = sf!("hook {hook} of extension {extension}: {reason}");
+			decision["reason"] = JsonValue::String(reason.to_string());
+		}
+		Ok(decision)
+	}
+
+	/// [`Self::compose`]; `last` is the hook asked last and its extension.
+	async fn compose_rows(
+		&self,
+		context: &ControlRequestContext,
+		arguments: &JsonMap<String, JsonValue>,
+		nested: bool,
+		last: &mut Option<(Str, Str)>,
 	) -> Result<JsonValue, ControlProtocolError> {
 		require_active_invocation(context)?;
 		let event = required_string(arguments, "event")?;
@@ -1068,6 +1111,7 @@ impl HookControlFactory {
 			.filter(|row| {
 				row.event == event
 					&& row.phase != "observe"
+					&& (!nested || row.guards())
 					&& row.identity.session_generation == context.connection.session_generation
 					&& row.providers.as_ref().is_none_or(|providers| {
 						scoped_provider.is_none_or(|provider| {
@@ -1095,6 +1139,7 @@ impl HookControlFactory {
 		let mut modification: Option<JsonMap<String, JsonValue>> = None;
 		let mut approvals = Vec::new();
 		for row in rows {
+			*last = Some((row.name.clone(), row.identity.extension.clone()));
 			let mut callback = JsonMap::new();
 			callback.insert(String::from("event"), JsonValue::String(event.to_string()));
 			callback.insert(String::from("phase"), JsonValue::String(row.phase.to_string()));

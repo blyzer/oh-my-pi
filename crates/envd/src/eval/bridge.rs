@@ -14,11 +14,11 @@ use async_trait::async_trait;
 use bytes::Bytes;
 use futures::StreamExt as _;
 use im::OrdSet;
-use omp_contract::eval_bridge::ParentRegistry;
 pub use omp_contract::eval_bridge::{
 	BridgeHost, BridgeHostError, BridgeProgressSink, EvalSessionConfig, NoopBridgeProgress,
 	ParentBindingLease, ParentSessionHost,
 };
+use omp_contract::{CallRules, eval_bridge::ParentRegistry};
 use omp_core::{ExposeSecret as _, SecretString, Str, Ulid, sf};
 use omp_proto::toolhost::v1::PreludeParamKind;
 use omp_tool::{
@@ -947,6 +947,20 @@ fn runtime_snapshot(config: &EvalSessionConfig) -> RuntimeSnapshot {
 	}
 }
 
+/// The rules for the calls of one cell ([`SessionBridgeHost::admit_nested`]),
+/// whatever helper makes them.
+struct CellRules<'a> {
+	host:         &'a SessionBridgeHost,
+	/// The roster of the invocation that started the cell.
+	restrictions: Option<&'a ToolRestrictions>,
+}
+
+impl CallRules<BridgeHostError> for CellRules<'_> {
+	fn check(&self, tool: &str, args: &Value) -> Result<(), BridgeHostError> {
+		self.host.admit_nested(tool, args, self.restrictions)
+	}
+}
+
 #[derive(Clone)]
 struct RuntimeLease {
 	binding_owner: Str,
@@ -1067,9 +1081,7 @@ impl SessionBridgeHost {
 			(Some(lease), Some(identity)) => {
 				let (identity, args) = lease
 					.parent
-					.authorize_call(identity, args, &|name, args| {
-						self.admit_nested(name, args, restrictions)
-					})
+					.authorize_call(identity, args, &CellRules { host: self, restrictions })
 					.await?;
 				// The session can have ended while its hooks ran.
 				self.check_lease(lease)?;
@@ -1094,12 +1106,13 @@ impl SessionBridgeHost {
 			.ok_or_else(revoked)
 	}
 
-	/// Asks the hooks that guard the `task` tool about agents a cell starts
-	/// without it. The host's own spawn policy still applies.
+	/// Holds agents that a cell starts without the `task` tool to the rules and
+	/// the hooks for that tool. The host's own spawn policy still applies.
 	async fn judge_spawn(
 		&self,
 		lease: &RuntimeLease,
 		args: Value,
+		restrictions: Option<&ToolRestrictions>,
 	) -> Result<Value, BridgeHostError> {
 		let task = ToolIdentity {
 			name: Str::new_static(TASK),
@@ -1111,7 +1124,7 @@ impl SessionBridgeHost {
 		};
 		let (judged, args) = lease
 			.parent
-			.authorize_call(task, args, &|_, _| Ok(()))
+			.authorize_call(task, args, &CellRules { host: self, restrictions })
 			.await?;
 		self.check_lease(lease)?;
 		if judged.name != TASK {
@@ -1313,13 +1326,13 @@ impl SessionBridgeHost {
 		match name {
 			COMPLETION => parent.completion(args, progress).await,
 			AGENT => {
-				let args = self.judge_spawn(lease, args).await?;
+				let args = self.judge_spawn(lease, args, restrictions).await?;
 				parent.agent(args, progress).await
 			},
 			WORKPOOL => {
 				let spawns = matches!(args.get("op").and_then(Value::as_str), Some("create" | "push"));
 				let args = if spawns {
-					self.judge_spawn(lease, args).await?
+					self.judge_spawn(lease, args, restrictions).await?
 				} else {
 					args
 				};
@@ -1735,7 +1748,7 @@ mod tests {
 			args: Value,
 			rules: &omp_contract::eval_bridge::NestedRules<'_>,
 		) -> Result<(omp_tool::ToolIdentity, Value), BridgeHostError> {
-			rules(identity.name.as_str(), &args)?;
+			rules.check(identity.name.as_str(), &args)?;
 			Ok((identity, args))
 		}
 
@@ -2385,7 +2398,7 @@ mod tests {
 			args: Value,
 			rules: &omp_contract::eval_bridge::NestedRules<'_>,
 		) -> Result<(ToolIdentity, Value), BridgeHostError> {
-			rules(identity.name.as_str(), &args)?;
+			rules.check(identity.name.as_str(), &args)?;
 			self
 				.asked
 				.lock()
@@ -2466,6 +2479,54 @@ mod tests {
 			(sf!("task"), json!({"op": "create"})),
 			(sf!("task"), json!({"op": "push"})),
 		]);
+	}
+
+	/// `agent()` and `workpool()` start agents as `task` does, so what refuses
+	/// `task` refuses them, before any hook is asked.
+	#[tokio::test]
+	async fn agents_a_cell_starts_obey_the_rules_for_the_task_tool() {
+		let roster = plan_restrictions();
+		for (denied, restrictions) in [(true, None), (false, Some(&roster))] {
+			let host = SessionBridgeHost::new();
+			if denied {
+				host
+					.bind_approval_overrides(BTreeMap::from([(sf!("task"), ApprovalPolicy::Deny)]))
+					.expect("bind approval overrides");
+			}
+			let parent = Arc::new(JudgingParent {
+				asked: Mutex::new(Vec::new()),
+				judge: Box::new(|identity, args| Ok((identity, args))),
+			});
+			let _binding = host
+				.bind_sdk_parent(sf!("owner"), parent.clone())
+				.expect("bind parent");
+			let session = Bytes::from_static(b"cell-session");
+			host
+				.freeze_runtime("owner", &session)
+				.expect("freeze runtime");
+			let call = |name, args| {
+				host.call_for("owner", &session, name, args, restrictions, &NoopBridgeProgress)
+			};
+			for (name, args) in [
+				(AGENT, json!({"prompt": "go"})),
+				(WORKPOOL, json!({"op": "create"})),
+				(WORKPOOL, json!({"op": "push"})),
+			] {
+				let refused = call(name, args).await.expect_err(name);
+				assert_eq!(
+					(
+						matches!(refused, BridgeHostError::ApprovalDenied { .. }),
+						matches!(refused, BridgeHostError::RosterRestricted(_)),
+					),
+					(denied, !denied),
+					"{name}: {refused}"
+				);
+			}
+			call(WORKPOOL, json!({"op": "status"}))
+				.await
+				.expect("starts no agent");
+			assert!(parent.asked.lock().is_empty(), "a hook was asked about a refused call");
+		}
 	}
 
 	/// No live session, no answer: the call is refused, before and after its

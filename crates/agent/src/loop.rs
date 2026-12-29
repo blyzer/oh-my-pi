@@ -4727,6 +4727,19 @@ fn session_usage_json(session: &Session, turn: Handle) -> serde_json::Value {
 	})
 }
 
+/// The roster of the request that made the model's calls; `None` in a kernel
+/// that restricts no tool.
+struct RequestRoster(Option<Arc<ToolRestrictions>>);
+
+impl crate::CallRules<RosterDenial> for RequestRoster {
+	fn check(&self, tool: &str, args: &serde_json::Value) -> Result<(), RosterDenial> {
+		self
+			.0
+			.as_deref()
+			.map_or(Ok(()), |roster| roster.check_call(tool, args))
+	}
+}
+
 /// Asks [`crate::LifecycleHooks::authorize_call`] about the model's calls.
 struct CallGate {
 	hooks:        Option<crate::LifecycleHooks>,
@@ -4754,12 +4767,7 @@ impl CallGate {
 		let Ok(value) = serde_json::from_str::<serde_json::Value>(args.get()) else {
 			return ToolGate::Deny(Str::new_static("tool-call arguments are not valid JSON"));
 		};
-		let restrictions = self.restrictions;
-		let rules = |name: &str, args: &serde_json::Value| {
-			restrictions
-				.as_deref()
-				.map_or(Ok(()), |restrictions| restrictions.check_call(name, args))
-		};
+		let rules = RequestRoster(self.restrictions);
 		let call = crate::CallRequest {
 			origin:     crate::CallOrigin::Model,
 			session_id: self.session_id.as_str(),

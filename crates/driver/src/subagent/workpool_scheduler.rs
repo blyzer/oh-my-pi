@@ -921,8 +921,14 @@ impl NestedCallAuthority {
 			Ok(AuthorizedCall { identity, args, approvals }) if approvals.is_empty() => {
 				Ok((identity, args))
 			},
-			Ok(_) => Err(refused(Str::new_static(
-				"a hook asked for an approval, which a nested call cannot open",
+			// The last evidence of an approval names the hook that asked for it.
+			Ok(AuthorizedCall { approvals, .. }) => Err(refused(sf!(
+				"a hook asked for an approval, which a nested call cannot open: {}",
+				approvals.first().map_or("", |spec| spec
+					.evidence
+					.last()
+					.unwrap_or(&spec.title)
+					.as_str())
 			))),
 			Err(CallRefusal::Rules { denial, .. }) => Err(denial),
 			Err(CallRefusal::Hook(reason)) => Err(refused(reason)),

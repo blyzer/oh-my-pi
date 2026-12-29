@@ -191,7 +191,9 @@ A `PreToolUse` hook that blocks also judges the tool calls that code in an
 exception that names the plugin. Hooks with `"continue"` or `async: true` and
 hooks on other events do not run for these calls, and `additionalContext` is not
 added. A hook on `Read` therefore runs once for each `tool.read()` in a loop:
-keep it fast and its matcher narrow.
+keep it fast and its matcher narrow. The `tool_call` hooks of Python extensions
+judge these calls too, unless they are in the `OBSERVE` phase
+([`05-hooks.md`](../../docs/py/05-hooks.md)).
 
 If a hook command starts `omp`, the hooks of that session run too, up to three
 levels deep. In the third session every hook fails without running: one that

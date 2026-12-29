@@ -83,10 +83,14 @@ blocking hooks for nested calls too", in full:
    cell's calls: the caller's rules (roster, and for a nested call the explicit
    `deny`), then the hooks, then the rules again if a hook changed the call. The
    payload records the origin (`model` or `eval`).
-2. **Which hooks.** For a nested call, the approved `PreToolUse` hooks that block
-   when they fail. Advisory (`onFailure: "continue"`) and `async` hooks, every
-   other event, and extension `tool_call` hooks do not run. A mandatory hook
-   that is missing or changed refuses the calls it guards, as for a direct call.
+2. **Which hooks.** For a nested call, every hook that is fail-closed: the
+   approved `PreToolUse` hooks that block when they fail, and the extension
+   `tool_call` subscriptions whose failure policy is `DENY`. `tool_call` is
+   fail-closed and a subscription cannot lower that, so this is every extension
+   `tool_call` hook outside the `OBSERVE` phase. Hooks that fail open
+   (`onFailure: "continue"`, `DEFER`), `async` hooks, observers and every other
+   event do not run. A mandatory `PreToolUse` hook that is missing or changed
+   refuses the calls it guards, as for a direct call.
 3. **Which calls.** `tool.<name>()`, `read()` of an internal URL, and `output()`.
    `agent()` and `workpool()` (create and push) are judged as calls to `task`.
    Not judged, because they call no tool: `completion()`, `budget`,
@@ -97,7 +101,8 @@ blocking hooks for nested calls too", in full:
    cell. No session, a revoked binding (also when it ends while the hooks run),
    a failed or timed-out hook, or a requested approval refuses the call with
    `BridgeHostError::HookRefused` or the revoked-lease error. The cell gets an
-   exception with that text, which names the plugin and `PreToolUse`.
+   exception with that text, which names the plugin and `PreToolUse`, or the
+   extension and its hook.
 5. **No loops.** A hook command is not a tool call, so no hook judges it. A hook
    that starts `omp` passes on `OMP_PLUGIN_HOOK_DEPTH`; at depth 3 hooks fail
    without running, under their own failure policy. The depth counts hook
@@ -109,7 +114,7 @@ It supersedes these sentences:
 
 | Line | Sentence | Now |
 | --- | --- | --- |
-| 151-153 | "**Hooks on nested calls are not implemented.** Pre- and post-tool hooks fire only for the outer `eval` call, not for nested `tool.<name>()` calls inside a cell, because `omp-envd` dispatches no tool hooks." | False for mandatory `PreToolUse` hooks; true for all others. |
+| 151-153 | "**Hooks on nested calls are not implemented.** Pre- and post-tool hooks fire only for the outer `eval` call, not for nested `tool.<name>()` calls inside a cell, because `omp-envd` dispatches no tool hooks." | False for the hooks of rule 2; true for all others. |
 | 153-154 | "They will be addressed together with per-call admission (the proposed `sv_eval_nested_approval`) once route- or session-scoped approvals exist." | Only for the hooks still excluded. |
 | 173 | "Pre- and post-tool hooks: none fire for nested calls." and "Not implemented, by decision: they come with per-call admission (amendment above)." | As above. |
 | 222 | "The 2026-10-04 deferral of per-call admission (`sv_eval_nested_approval`) and of hooks on nested calls stands." | Stands for per-call prompts and for the excluded hooks. |
@@ -132,12 +137,34 @@ The runs were on different machines. The decision itself takes 1.4 µs without
 and 37 µs with an in-process host, so most of the first two differences is not
 its cost.
 
+An extension `tool_call` hook in Python that only defers, measured the same way:
+2.8 s without it, 16.9 s with it, so about 14 ms for each call.
+
+### Callers of `authorize_call` and their rules
+
+The rules are a named type (`CallRules`), not a closure, so rules that allow
+everything need a type that says so. Production has two:
+
+| Caller | Rules | They check |
+| --- | --- | --- |
+| the model loop and provider workflows (`CallGate::judge`, `crates/agent/src/loop.rs`) | `RequestRoster` | the roster of the request; explicit `deny` follows in tool admission |
+| a cell's tool calls (`call_native`, `crates/envd/src/eval/bridge.rs`) | `CellRules` | explicit `deny`, then the roster of the invocation |
+| agents that a cell starts (`judge_spawn`, same file) | `CellRules`, for `task` | the same |
+
+`NestedCallAuthority` and the `evalgate` and `workpool` hosts in `crates/driver`
+only pass the rules on.
+
 ### Limits of this amendment
 
 - A session attached to a project daemon runs no cell. The daemon has no binding
   to the session and refuses `eval` before it starts ("not bound for this
   owner"), as before this change. Whoever makes `eval` work there must relay
   `authorize_call` to the session first.
+- An extension that fails to start, or whose registry is refused, has no hooks:
+  omp logs a warning and its calls run unguarded, those of the model and those of
+  a cell. `docs/py/05-hooks.md` (§3.13) promises a refusal from the manifest
+  declaration instead; it is not built (`activate_control_hosts` and `spawn`,
+  `crates/envd/src/worker.rs`).
 - `dyn <tool>` in a `bash` command, and `omp.devices.invoke` in an extension,
   reach a tool without the hooks of that tool, from the model's calls and from a
   cell alike. The `bash` call itself is judged.
@@ -149,7 +176,7 @@ In `docs/adr/0087-local-programmatic-tool-orchestration.md`, lines of commit
 
 | Line | What it says | Change |
 | --- | --- | --- |
-| 173 | "State that no hooks fire for nested calls" | Mandatory `PreToolUse` hooks fire. |
+| 173 | "State that no hooks fire for nested calls" | The hooks of rule 2 fire. |
 | 181, 190, 907 | the deferral of hooks on ordinary nested calls stands | Superseded for mandatory hooks. |
 | 215 | S3 scope: "no hooks" | Must call `authorize_call`. |
 | 273, 323 | `orchestration_host_fires_no_tool_hooks_for_nested_calls` | Keep for the excluded hooks; add a mandatory hook that refuses. |
@@ -158,7 +185,7 @@ In `docs/adr/0087-local-programmatic-tool-orchestration.md`, lines of commit
 | 382-384 | option (b), run the hook for each nested call; recommendation "(a) for phase 1" | The decision above is option (b), limited to mandatory hooks. The owner has not said that it also answers question 1 for `__dispatch__`; ask. |
 | 591, 595 | G4: "no hooks"; "Hooks on nested calls stay deferred (ADR 0006, O-11)." | As line 173. |
 | 614 | comparison row, `PreToolUse` hook: does not run for a nested call | A mandatory hook runs for an ordinary `eval` nested call, and can refuse it. |
-| 615 | "Other tool hooks": do not fire | Unchanged. |
+| 615 | "Other tool hooks": do not fire | Fail-closed extension `tool_call` hooks do; the rest is unchanged. |
 | 773 | "Native route and no hooks" | Reword with G4. |
 
 ## Source

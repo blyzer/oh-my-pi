@@ -71,6 +71,7 @@ class CallOrigin(StrEnum):
     """Identify who issued a logical call."""
 
     MODEL = "model"
+    EVAL = "eval"
     USER = "user"
     SUBAGENT = "subagent"
     REPLAY = "replay"

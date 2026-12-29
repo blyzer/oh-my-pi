@@ -67,15 +67,9 @@ impl PythonExtension {
 		format!("{}.1", self.module)
 	}
 
-	/// Writes the module under `root` and builds the host spec and DATA
-	/// endpoint scoped to `session_id` and `generation`.
-	pub(super) fn install(
-		&self,
-		root: &Path,
-		state: &Path,
-		session_id: &str,
-		generation: u64,
-	) -> Result<ExtensionInstall> {
+	/// Writes the module under `root` and builds the host spec, for a
+	/// composition that binds the DATA endpoint itself.
+	pub fn host_spec(&self, root: &Path) -> Result<ExtHostSpec> {
 		let entry = root.join(format!("{}.py", self.module));
 		fs::write(&entry, self.source).context("install extension module")?;
 		let key = HostKey::new("workspace", "trusted", self.module);
@@ -126,12 +120,30 @@ impl PythonExtension {
 		if self.trusted {
 			manifest.trust_runtime_declarations();
 		}
-		let mut spec = ExtHostSpec::new(key.clone(), manifest);
+		let mut spec = ExtHostSpec::new(key, manifest);
 		spec.data_grants = Grants::supported(self.data_grants.iter().copied());
 		spec.python_site = Some(root.to_path_buf());
 		spec.entry_path = Some(entry);
-		let mut binding =
-			ExtensionDataBinding::scoped(state, key, session_id, generation, spec.data_grants.clone());
+		Ok(spec)
+	}
+
+	/// [`Self::host_spec`] with a DATA endpoint scoped to `session_id` and
+	/// `generation`.
+	pub(super) fn install(
+		&self,
+		root: &Path,
+		state: &Path,
+		session_id: &str,
+		generation: u64,
+	) -> Result<ExtensionInstall> {
+		let mut spec = self.host_spec(root)?;
+		let mut binding = ExtensionDataBinding::scoped(
+			state,
+			spec.key.clone(),
+			session_id,
+			generation,
+			spec.data_grants.clone(),
+		);
 		binding
 			.prepare_endpoint()
 			.context("prepare scoped extension DATA socket")?;

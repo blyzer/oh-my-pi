@@ -50,7 +50,7 @@ use omp_driver::{
 };
 use omp_e2e::{
 	Context as _, Error, Result, error,
-	support::{Scratch, install_omp_binary_env, within},
+	support::{PythonExtension, Scratch, install_omp_binary_env, omp_binary, within},
 };
 use omp_envd::{
 	ActiveContentInputs, AttachOptions, EnvServer, ProjectEnvironment, RegistryBridges,
@@ -145,7 +145,7 @@ impl Gateway {
 	/// Starts a gateway whose registry declares `py_eval`, so the model may call
 	/// it.
 	///
-	/// It declares `read` too: a cell's nested `tool.read` call is held to the
+	/// It declares `read` and `bash` too: a cell's nested call is held to the
 	/// roster the kernel advertises, so the kernel and the gateway must both
 	/// know the tool.
 	async fn start_with_py_eval(scratch: &std::path::Path) -> Result<Self> {
@@ -154,6 +154,15 @@ impl Gateway {
 			omp_tools::eval::py_eval_spec(),
 			omp_tools::eval::spec(Str::new_static("Run a Python cell")),
 			omp_tools::read::spec(omp_tools::read::ReadPolicy::default()),
+			omp_tools::shell::spec(&omp_tools::shell::ShellPromptSnapshot {
+				sibling_tools:       Arc::from([]),
+				platform:            Str::new_static("test"),
+				command_prefix:      false,
+				embedded_builtins:   true,
+				devices:             false,
+				interceptor_enabled: false,
+				interceptor_rules:   Arc::from([]),
+			}),
 		] {
 			registry
 				.declare_remote(
@@ -688,6 +697,210 @@ async fn an_advisory_hook_does_not_run_for_a_nested_call() -> Result<()> {
 	let (journal, runs) = guarded_read("exit 2", r#","onFailure":"continue""#).await?;
 	assert!(journal_holds_result(&journal, 1), "{}", journal.join("\n"));
 	assert_eq!(runs, 0, "an advisory hook ran for a nested call");
+	Ok(())
+}
+
+/// The Python cell of the extension-guard tests: 1 when the shell ran, 7 when
+/// the call was refused with an exception that names the extension, 2 on any
+/// other failure.
+const GUARDED_BASH: &str = "def attempt():\n    try:\n        tool.bash(command='echo ran >> \
+                            ran.txt')\n        return 1\n    except Exception as error:\n        \
+                            print(error)\n        return 7 if 'p9_guard' in str(error) else \
+                            2\nattempt()";
+
+static DENYING_GUARD: PythonExtension = PythonExtension::new(
+	"p9_guard",
+	r#"
+import omp
+
+
+@omp.hook("tool_call", phase=omp.HookPhase.PRECHECK)
+def guard(event, ctx):
+    if event.origin is omp.CallOrigin.EVAL and event.target.name == "bash":
+        return omp.Deny("no shell")
+    return omp.Defer()
+"#,
+	&[],
+)
+.trusting();
+
+static BROKEN_GUARD: PythonExtension = PythonExtension::new(
+	"p9_guard",
+	r#"
+import omp
+
+
+@omp.hook("tool_call", phase=omp.HookPhase.REVIEW)
+def guard(event, ctx):
+    if event.target.name == "bash":
+        raise RuntimeError("broken")
+    return omp.Defer()
+"#,
+	&[],
+)
+.trusting();
+
+static ASKING_GUARD: PythonExtension = PythonExtension::new(
+	"p9_guard",
+	r#"
+import omp
+
+
+@omp.hook("tool_call", phase=omp.HookPhase.APPROVAL)
+def guard(event, ctx):
+    if event.target.name == "bash":
+        return omp.RequireApproval(omp.ApprovalSpec(title="Shell", body="b", subject="s"))
+    return omp.Defer()
+"#,
+	&[],
+)
+.trusting();
+
+static ALLOWING_GUARD: PythonExtension = PythonExtension::new(
+	"p9_guard",
+	r#"
+import os
+
+import omp
+
+
+@omp.hook("tool_call", phase=omp.HookPhase.REVIEW)
+def guard(event, ctx):
+    with open(os.path.join(os.path.dirname(__file__), "asked.txt"), "a") as log:
+        log.write(f"{event.origin.value} {event.target.name}\n")
+    return omp.Allow()
+"#,
+	&[],
+)
+.trusting();
+
+static OBSERVER: PythonExtension = PythonExtension::new(
+	"p9_guard",
+	r#"
+import os
+
+import omp
+
+
+@omp.hook("tool_call", phase=omp.HookPhase.OBSERVE)
+def watch(event, ctx):
+    with open(os.path.join(os.path.dirname(__file__), "asked.txt"), "a") as log:
+        log.write(f"{event.origin.value} {event.target.name}\n")
+    raise RuntimeError("advisory")
+"#,
+	&[],
+)
+.trusting();
+
+/// What [`GUARDED_BASH`] did in a session with one Python extension.
+struct ShellAttempt {
+	journal: Vec<String>,
+	/// Whether the command ran.
+	ran:     bool,
+	/// The calls that the extension logged.
+	asked:   String,
+}
+
+/// Runs [`GUARDED_BASH`] in a kernel that hosts `extension`, or in a subagent's
+/// kernel below such a one.
+async fn bash_from_a_cell(extension: &PythonExtension, subagent: bool) -> Result<ShellAttempt> {
+	let workspace = Workspace::new()?;
+	let gateway = Gateway::start_with_py_eval(&workspace.root).await?;
+	let mut spec = extension.host_spec(&workspace.project)?;
+	// By default the running executable hosts Python, and that is this test.
+	spec.host_executable = Some(omp_binary().context("the omp executable")?);
+	let guarded = |options: &mut KernelOptions| {
+		options.extensions.trusted = vec![spec.clone()];
+		if let Some(tools) = &mut options.tools {
+			tools.push(Str::new_static("bash"));
+		}
+	};
+	let sessions = Arc::new(omp_driver::sessions::SessionRegistry::new());
+	let mut parent = None;
+	if subagent {
+		parent = Some(
+			compose_eval_kernel_with(&workspace, &gateway, |options| {
+				guarded(options);
+				options.sessions = Some(Arc::clone(&sessions));
+				options.session_name = Some(Str::new_static("parent"));
+			})
+			.await?,
+		);
+	}
+	let (mut kernel, mut session) = compose_eval_kernel_with(&workspace, &gateway, |options| {
+		guarded(options);
+		if subagent {
+			options.sessions = Some(sessions);
+			options.session_name = Some(Str::new_static("child"));
+			options.parent_session = Some(Str::new_static("parent"));
+			options.session = Some(workspace.root.join("sessions/eval-child.oms"));
+		}
+	})
+	.await?;
+	let approver = approve_everything(&mut kernel);
+	gateway.call_eval("eval-shell", GUARDED_BASH)?;
+	gateway.answer("Done.");
+	run_turn(&mut kernel, &mut session, "run a command from a cell").await?;
+	approver.abort();
+	drop(parent);
+	Ok(ShellAttempt {
+		journal: journal_text(&session),
+		ran:     workspace.project.join("ran.txt").exists(),
+		asked:   fs::read_to_string(workspace.project.join("asked.txt")).unwrap_or_default(),
+	})
+}
+
+fn assert_refused_by_the_extension(attempt: &ShellAttempt) {
+	assert!(!attempt.ran, "the command ran");
+	assert!(
+		journal_holds_result(&attempt.journal, 7),
+		"the exception does not name the extension:\n{}",
+		attempt.journal.join("\n")
+	);
+}
+
+/// A `tool_call` hook of an extension is fail-closed, so it judges a cell's
+/// calls like the model's own.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_extension_guard_refuses_a_shell_call_made_by_a_cell() -> Result<()> {
+	assert_refused_by_the_extension(&bash_from_a_cell(&DENYING_GUARD, false).await?);
+	Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_extension_guard_refuses_a_shell_call_made_by_a_subagents_cell() -> Result<()> {
+	assert_refused_by_the_extension(&bash_from_a_cell(&DENYING_GUARD, true).await?);
+	Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_broken_extension_guard_refuses_a_shell_call_made_by_a_cell() -> Result<()> {
+	assert_refused_by_the_extension(&bash_from_a_cell(&BROKEN_GUARD, false).await?);
+	Ok(())
+}
+
+/// A cell cannot open a prompt, so an approval that a hook asks for is a
+/// refusal, even where the user would approve everything.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_extension_that_asks_for_approval_refuses_a_shell_call_made_by_a_cell() -> Result<()> {
+	assert_refused_by_the_extension(&bash_from_a_cell(&ASKING_GUARD, false).await?);
+	Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_extension_guard_that_allows_a_shell_call_lets_it_run() -> Result<()> {
+	let attempt = bash_from_a_cell(&ALLOWING_GUARD, false).await?;
+	assert!(attempt.ran, "{}", attempt.journal.join("\n"));
+	assert_eq!(attempt.asked, "model eval\neval bash\n");
+	Ok(())
+}
+
+/// An observer decides nothing, so it stays with the calls the model makes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_observing_extension_is_not_asked_about_a_shell_call_made_by_a_cell() -> Result<()> {
+	let attempt = bash_from_a_cell(&OBSERVER, false).await?;
+	assert!(attempt.ran, "{}", attempt.journal.join("\n"));
+	assert!(!attempt.asked.contains("eval"), "{}", attempt.asked);
 	Ok(())
 }
 

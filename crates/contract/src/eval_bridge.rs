@@ -70,7 +70,7 @@ impl BridgeHostError {
 
 /// The environment's own rules for one nested call: the explicit deny list and
 /// the invocation's roster.
-pub type NestedRules<'a> = dyn Fn(&str, &Value) -> Result<(), BridgeHostError> + Send + Sync + 'a;
+pub type NestedRules<'a> = dyn crate::CallRules<BridgeHostError> + 'a;
 
 /// Correlated, ordered progress destination for one bridge request.
 pub trait BridgeProgressSink: Send + Sync {
