@@ -1477,6 +1477,10 @@ mod sandbox_tests {
 	#[cfg(unix)]
 	mod cancel_grace_tests;
 	#[cfg(unix)]
+	mod job_queue_tests;
+	#[cfg(unix)]
+	mod named_pipe_tests;
+	#[cfg(unix)]
 	mod pipeline_stage_tests;
 	#[cfg(unix)]
 	mod wrapped_property_tests;

@@ -12,8 +12,13 @@
 //!
 //! Background jobs and coprocesses have limits of their own. They can run for
 //! as long as the session does, and nothing waits for them, so they must not
-//! take what a pipeline needs. A process substitution counts as a stage: the
-//! command that it is part of waits for it.
+//! take what a pipeline needs. One above the limit is never refused: a script
+//! that starts many and then waits for them all would not notice. It waits
+//! until there is room or its run is cancelled.
+//!
+//! A process substitution counts as a stage: the command that it is part of
+//! waits for it. One that `exec` keeps for the rest of the session takes the
+//! place of a job, but is refused as a stage is.
 
 use std::{
 	future,
@@ -67,7 +72,7 @@ impl StageSlots {
 
 	async fn take(
 		self: Arc<Self>,
-		patience: Duration,
+		patience: Option<Duration>,
 		refusal: fn(usize) -> ErrorKind,
 	) -> Result<Slot, ErrorKind> {
 		if let Ok(permit) = Arc::clone(&self.free).try_acquire_owned() {
@@ -75,6 +80,10 @@ impl StageSlots {
 		}
 		// One future for the whole wait, because it holds the place in the queue.
 		let mut permit = Box::pin(Arc::clone(&self.free).acquire_owned());
+		let Some(patience) = patience else {
+			let permit = permit.await.map_err(|_| refusal(self.limit))?;
+			return Ok(Slot { slots: self, _permit: permit });
+		};
 		loop {
 			let ended = self.ended.load(Ordering::Relaxed);
 			match time::timeout(patience, permit.as_mut()).await {
@@ -108,7 +117,8 @@ pub(crate) struct StageSlot {
 pub(crate) struct StageLimits {
 	session:  Arc<StageSlots>,
 	process:  Arc<StageSlots>,
-	patience: Duration,
+	/// How long to wait while nothing ends. `None` is for ever.
+	patience: Option<Duration>,
 	/// The error for a limit that is reached.
 	refusal:  fn(usize) -> ErrorKind,
 	/// Fires when the run that asks for a slot is cancelled.
@@ -125,7 +135,7 @@ impl StageLimits {
 		Self {
 			session: Arc::new(StageSlots::new(session)),
 			process,
-			patience,
+			patience: Some(patience),
 			refusal: |limit| ErrorKind::TooManyStages { limit },
 			run: None,
 		}
@@ -136,10 +146,24 @@ impl StageLimits {
 		Self::new(SESSION_JOB_LIMIT, Arc::clone(&PROCESS_JOB_SLOTS), PATIENCE).of_jobs()
 	}
 
-	/// Names background jobs, not stages, in the error for a limit.
+	/// Makes these the limits of background jobs, which wait without end.
 	pub(crate) fn of_jobs(mut self) -> Self {
 		self.refusal = |limit| ErrorKind::TooManyJobs { limit };
+		self.patience = None;
 		self
+	}
+
+	/// The same slots for what a command waits for, and so must not wait for
+	/// ever itself.
+	pub(crate) fn with_patience(mut self) -> Self {
+		self.patience = Some(PATIENCE);
+		self
+	}
+
+	/// How many slots of the session are taken.
+	#[cfg(test)]
+	pub(crate) fn taken(&self) -> usize {
+		self.session.limit - self.session.free.available_permits()
 	}
 
 	/// Asks for one run, whose stages do not start any more once `run` fires.

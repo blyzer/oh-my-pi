@@ -65,6 +65,29 @@ async fn live_bubblewrap_a_session_blocks_a_visible_named_pipe_or_says_that_it_d
 	assert_eq!(said.matches("cannot mount file systems").count(), usize::from(blocks), "{said}");
 }
 
+/// The policy lets the shell wait for the other end of a pipe without a thread
+/// for it, so the script reaches the command that opens this end.
+#[tokio::test]
+async fn live_bubblewrap_both_ends_of_a_named_pipe_meet_in_one_session() {
+	if !live_bubblewrap_available() {
+		return;
+	}
+	let tree = Tree::new(&["key"], &[]);
+	let pipe = tree.workspace().join("pipe");
+	nix::unistd::mkfifo(&pipe, nix::sys::stat::Mode::S_IRWXU).expect("mkfifo");
+	let host = crate::exec::ExecHost::new();
+	host.configure_sandbox(tree.settings(), tree.workspace());
+	for script in [
+		"/bin/cat <pipe & echo fed >pipe; wait; echo ended",
+		"{ cat <pipe; } & echo fed >pipe; wait; echo ended",
+		"echo fed >pipe & cat <pipe; wait; echo ended",
+	] {
+		let (_, output, said) =
+			run_with_diags(&host, tree.workspace(), script, Duration::from_secs(30)).await;
+		assert!(output.contains("fed") && output.contains("ended"), "{script}: {output}{said}");
+	}
+}
+
 /// A program that needs a mount is told why it failed, and that nothing can be
 /// set. One that only prints such a text is not.
 #[tokio::test]

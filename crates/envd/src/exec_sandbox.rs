@@ -1261,6 +1261,18 @@ impl PathPolicy for ExecSandboxAttempt {
 		}
 		result
 	}
+
+	fn open_without_waiting(
+		&self,
+		path: &Path,
+		request: OpenRequest,
+	) -> Result<fs::File, OpenError> {
+		let result = self.sandbox.file_policy.open_without_waiting(path, request);
+		if let Err(OpenError::Denied(denied)) = &result {
+			self.record_denied(denied);
+		}
+		result
+	}
 }
 
 impl Drop for ExecSandboxAttempt {
@@ -1705,6 +1717,32 @@ impl FilePolicy {
 	/// `NotFound`, and a name [`PathAccess::CreateNew`] finds taken stays
 	/// `AlreadyExists`, so a caller can try another name.
 	fn open(&self, path: &Path, request: OpenRequest) -> Result<fs::File, OpenError> {
+		self.open_with(path, request, Waits::Yes)
+	}
+
+	fn open_without_waiting(
+		&self,
+		path: &Path,
+		request: OpenRequest,
+	) -> Result<fs::File, OpenError> {
+		self.open_with(path, request, Waits::No)
+	}
+}
+
+/// Whether the open of a named pipe waits until its other end is open too.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Waits {
+	Yes,
+	No,
+}
+
+impl FilePolicy {
+	fn open_with(
+		&self,
+		path: &Path,
+		request: OpenRequest,
+		waits: Waits,
+	) -> Result<fs::File, OpenError> {
 		let access = request.access;
 		let is_read = matches!(access, PathAccess::Read | PathAccess::ReadWrite);
 		// Admission walks the path once and returns the physical path it judged;
@@ -1783,8 +1821,12 @@ impl FilePolicy {
 			} else {
 				request
 			};
-			let opened = open_beneath_root(root, &opened_path, request).map_err(|error| {
-				if matches!(error.kind(), io::ErrorKind::NotFound | io::ErrorKind::AlreadyExists) {
+			let opened = open_beneath_root(root, &opened_path, request, waits).map_err(|error| {
+				// The walk refuses a link in the way with another error.
+				let nobody_reads = waits == Waits::No && error.raw_os_error() == Some(libc::ENXIO);
+				if nobody_reads
+					|| matches!(error.kind(), io::ErrorKind::NotFound | io::ErrorKind::AlreadyExists)
+				{
 					OpenError::Io(error)
 				} else {
 					OpenError::Denied(Self::denied(&opened_path, access))
@@ -1813,7 +1855,7 @@ impl FilePolicy {
 		}
 		#[cfg(not(unix))]
 		{
-			let _ = access;
+			let _ = waits;
 			Err(Self::denied(path, access).into())
 		}
 	}
@@ -1949,7 +1991,12 @@ fn open_root(root: &Path) -> io::Result<rustix::fd::OwnedFd> {
 }
 
 #[cfg(unix)]
-fn open_beneath_root(root: &Path, path: &Path, request: OpenRequest) -> io::Result<fs::File> {
+fn open_beneath_root(
+	root: &Path,
+	path: &Path,
+	request: OpenRequest,
+	waits: Waits,
+) -> io::Result<fs::File> {
 	use std::{
 		ffi::CString,
 		os::{
@@ -2006,6 +2053,9 @@ fn open_beneath_root(root: &Path, path: &Path, request: OpenRequest) -> io::Resu
 		PathAccess::Append => libc::O_WRONLY | libc::O_CREAT | libc::O_APPEND,
 		PathAccess::ReadWrite => libc::O_RDWR | libc::O_CREAT,
 		PathAccess::Write => libc::O_WRONLY | libc::O_CREAT,
+	} | match waits {
+		Waits::Yes => 0,
+		Waits::No => libc::O_NONBLOCK,
 	};
 	#[cfg(test)]
 	pause::at("open file");

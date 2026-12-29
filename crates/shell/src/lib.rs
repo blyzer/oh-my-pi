@@ -41,6 +41,8 @@ mod interp;
 mod ioutils;
 pub mod jobs;
 mod keywords;
+#[cfg(unix)]
+mod named_pipes;
 pub mod namedoptions;
 pub mod openfiles;
 pub mod options;

@@ -742,6 +742,15 @@ impl PathPolicy for RunPolicy {
 		self.admit(path, request.access)?;
 		self.attempt.open(path, request)
 	}
+
+	fn open_without_waiting(
+		&self,
+		path: &Path,
+		request: OpenRequest,
+	) -> Result<fs::File, OpenError> {
+		self.admit(path, request.access)?;
+		self.attempt.open_without_waiting(path, request)
+	}
 }
 
 /// The spawn wrapper of one attempt, for as long as its run lasts. A run

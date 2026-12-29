@@ -25,7 +25,7 @@ const TIME_LIMIT: Duration = Duration::from_secs(20);
 /// Each script starts a program after the part that reads: while the shell
 /// waits for it, the only worker is free to run that part, which would then
 /// block it for good.
-fn output_on_one_worker(script: &str) -> crate::TestResult<String> {
+pub(super) fn output_on_one_worker(script: &str) -> crate::TestResult<String> {
 	let dir = tempfile::tempdir()?;
 	let (sender, receiver) = mpsc::channel();
 	let (text, path) = (script.to_owned(), dir.path().to_path_buf());
@@ -189,6 +189,9 @@ const WAITING: &[(&str, &str)] = &[
 	("left by a job", "{ : > >(: >started; read -r a <&3); } & wait"),
 	("left by a subshell", "(: > >(: >started; read -r a <&3))"),
 	("coprocess", "coproc { : >started; read -r a <&3; }"),
+	("open to write", "/usr/bin/mkfifo q; { : >started; echo x >q; } &"),
+	("open to read", "/usr/bin/mkfifo q; { : >started; read -r a <q; } &"),
+	("open for a program", "/usr/bin/mkfifo q; { : >started; } & /bin/cat <q &"),
 ];
 
 /// What a script leaves waiting stays when the script ends, and is gone, with
@@ -271,29 +274,42 @@ async fn a_disowned_job_goes_on_after_its_session() -> crate::TestResult<()> {
 	Ok(())
 }
 
-fn limits(session: usize, patience: Duration) -> StageLimits {
+pub(super) fn limits(session: usize, patience: Duration) -> StageLimits {
 	StageLimits::new(session, Arc::new(StageSlots::new(100)), patience)
 }
 
 /// Jobs that never end take nothing from the pipelines. One more than there is
-/// room for is refused, says why, and the script goes on.
+/// room for waits, however long, and runs once another one ends.
 #[tokio::test(flavor = "multi_thread")]
 async fn waiting_jobs_leave_room_for_pipelines() -> crate::TestResult<()> {
 	let dir = tempfile::tempdir()?;
-	let script = "/usr/bin/mkfifo p; exec 3<>p 2>err
+	let script = "/usr/bin/mkfifo p q; exec 3<>p 5<>q 2>err
 		{ : >one; read -r a <&3; } &
-		coproc { : >two; read -r a <&3; }
+		coproc { : >two; read -r a <&5; }
 		while [[ ! -e one || ! -e two ]]; do /bin/sleep 0.01; done
 		{ echo piped; } | { read -r a; echo \"$a\" >out; }
 		{ : >three; } &
-		wait %3; echo \"status $?\" >>out";
+		jobs >jobs";
 	let jobs = limits(2, Duration::from_millis(100)).of_jobs();
 	let stages = limits(2, TIME_LIMIT);
-	let session = limited_session_after(script, dir.path(), Some((jobs, stages))).await?;
+	let mut session = limited_session_after(script, dir.path(), Some((jobs, stages))).await?;
 	let errors = fs::read_to_string(dir.path().join("err"))?;
-	assert_eq!(fs::read_to_string(dir.path().join("out"))?, "piped\nstatus 1\n", "{errors}");
-	assert_eq!(errors, "error: cannot start another background job: 2 are running\n");
+	assert_eq!(fs::read_to_string(dir.path().join("out"))?, "piped\n", "{errors}");
+	assert_eq!(errors, "");
+	let jobs = fs::read_to_string(dir.path().join("jobs"))?;
+	assert_eq!(jobs.lines().filter(|line| line.contains("Running")).count(), 3, "{jobs}");
 	assert!(!dir.path().join("three").exists());
+
+	let mut pipe = fs::File::options()
+		.read(true)
+		.write(true)
+		.open(dir.path().join("p"))?;
+	io::Write::write_all(&mut pipe, b"go\n")?;
+	let params = session.shell.default_exec_params();
+	let source = SourceInfo::from("(wait)");
+	let wait = session.shell.run_string("wait %3", &source, &params);
+	assert!(time::timeout(TIME_LIMIT, wait).await??.is_success());
+	assert!(dir.path().join("three").exists());
 	drop(session.shell);
 	Session::nothing_left(session.held).await
 }
@@ -316,7 +332,7 @@ async fn jobs_above_the_limit_wait_their_turn() -> crate::TestResult<()> {
 
 /// Waits until it is cancelled, without blocking.
 #[derive(clap::Parser)]
-struct Pause {}
+pub(super) struct Pause {}
 
 impl builtins::Command for Pause {
 	type Error = crate::Error;
@@ -362,21 +378,21 @@ async fn jobs_that_never_block_are_not_limited() -> crate::TestResult<()> {
 		Ok((errors, last))
 	};
 
-	let free = "exec 2>err; for i in {1..20}; do pause & /bin/sleep 60 & A=1 /bin/sleep 60 & done
-		{ : >last; } & wait %61";
+	let free = "exec 2>err; for i in {1..20}; do
+			pause & A=1 pause & pause 9</dev/null & /bin/sleep 60 & A=1 /bin/sleep 60 &
+		done
+		{ : >last; } & wait %101";
 	assert_eq!(run(free).await?, (String::new(), true));
 
-	let refused = "error: cannot start another background job: 1 are running\n";
+	// These take the only slot, so the next job stays in the queue.
 	for job in [
 		"{ pause; }",
-		"pause 9</dev/null",
-		"A=1 pause",
 		"pause && :",
 		"f() { pause; }; f",
 		"pause() { read -r a < <(/bin/sleep 60); }; pause",
 	] {
-		let script = std::format!("exec 2>err; {job} & {{ : >last; }} & wait %2");
-		assert_eq!(run(&script).await?, (refused.to_owned(), false), "{job}");
+		let script = std::format!("exec 2>err; {job} & {{ : >last; }} &");
+		assert_eq!(run(&script).await?, (String::new(), false), "{job}");
 	}
 	Ok(())
 }
@@ -386,7 +402,7 @@ async fn jobs_that_never_block_are_not_limited() -> crate::TestResult<()> {
 async fn a_substitution_above_the_limit_is_refused() -> crate::TestResult<()> {
 	let dir = tempfile::tempdir()?;
 	let script = "/usr/bin/mkfifo p; exec 3<>p 2>err
-		exec 4< <(: >one; read -r a <&3)
+		{ read -r a < <(: >one; read -r a <&3); } &
 		while [[ ! -e one ]]; do /bin/sleep 0.01; done
 		read -r b < <(echo never); echo \"status $? [$b]\" >out";
 	let all = Some((limits(1, TIME_LIMIT).of_jobs(), limits(1, Duration::from_millis(100))));

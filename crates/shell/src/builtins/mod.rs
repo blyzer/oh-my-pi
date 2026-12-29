@@ -241,6 +241,10 @@ pub struct Registration<SE: extensions::ShellExtensions> {
 
 	/// Does the builtin wait without ever blocking its thread?
 	pub never_blocks: bool,
+
+	/// For a builtin that only waits for the command in its arguments: which of
+	/// them is the name of that command, if they are valid.
+	pub wrapped_command: Option<fn(&[&str]) -> Option<usize>>,
 }
 
 impl<SE: extensions::ShellExtensions> Registration<SE> {
@@ -262,6 +266,12 @@ impl<SE: extensions::ShellExtensions> Registration<SE> {
 	/// needs no thread, and any number of them can run.
 	pub fn never_blocks(self) -> Self {
 		Self { never_blocks: true, ..self }
+	}
+
+	/// Marks this builtin as one that blocks its thread only if the command in
+	/// its arguments does. `name_at` finds the name of that command.
+	pub fn wraps_command(self, name_at: fn(&[&str]) -> Option<usize>) -> Self {
+		Self { wrapped_command: Some(name_at), ..self }
 	}
 }
 
@@ -597,6 +607,7 @@ pub fn simple_builtin<B: SimpleCommand + Send + Sync + 'static, SE: extensions::
 -> Registration<SE> {
 	Registration {
 		execute_func: Arc::new(exec_simple_builtin::<B, SE>),
+		wrapped_command: None,
 		never_blocks: false,
 		content_func: B::get_content,
 		disabled: false,
@@ -612,6 +623,7 @@ pub fn builtin<B: Command + Send + Sync + 'static, SE: extensions::ShellExtensio
 -> Registration<SE> {
 	Registration {
 		execute_func: Arc::new(exec_builtin::<B, SE>),
+		wrapped_command: None,
 		never_blocks: false,
 		content_func: get_builtin_content::<B>,
 		disabled: false,
@@ -630,6 +642,7 @@ pub fn decl_builtin<
 >() -> Registration<SE> {
 	Registration {
 		execute_func: Arc::new(exec_declaration_builtin::<B, SE>),
+		wrapped_command: None,
 		never_blocks: false,
 		content_func: get_builtin_content::<B>,
 		disabled: false,
@@ -655,6 +668,7 @@ pub fn raw_arg_builtin<
 >() -> Registration<SE> {
 	Registration {
 		execute_func: Arc::new(exec_raw_arg_builtin::<B, SE>),
+		wrapped_command: None,
 		never_blocks: false,
 		content_func: get_builtin_content::<B>,
 		disabled: false,

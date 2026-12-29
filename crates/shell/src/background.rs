@@ -120,9 +120,25 @@ where
 	})
 }
 
+/// Makes a job on the runtime of `rest`, which has begun already. `aborted` is
+/// the token that it runs with, and fires when the job is aborted.
+pub(crate) fn go_on_as_job(
+	aborted: CancellationToken,
+	rest: impl Future<Output = StageResult> + Send + 'static,
+) -> JobJoinHandle {
+	let guard = aborted.drop_guard();
+	tokio::spawn(async move {
+		let result = rest.await;
+		guard.disarm();
+		result
+	})
+}
+
 /// Runs `body`, the command of a process substitution, for as long as `shell`
-/// lets it. Nobody asks for its result.
+/// lets it. Nobody asks for its result. One that is `kept`, by `exec`, is there
+/// for as long as a job can be, and takes the place of one.
 pub(crate) fn spawn_substitution<SE: ShellExtensions, Body>(
+	kept: bool,
 	shell: Shell<SE>,
 	mut params: ExecutionParameters,
 	body: impl FnOnce(Shell<SE>, ExecutionParameters) -> Body,
@@ -131,7 +147,11 @@ pub(crate) fn spawn_substitution<SE: ShellExtensions, Body>(
 {
 	let aborted = params.split_cancel_token();
 	let lifetime = shell.lifetime.clone();
-	let limits = shell.stage_limits.clone();
+	let limits = if kept {
+		shell.job_limits.clone().with_patience()
+	} else {
+		shell.stage_limits.clone()
+	};
 	let substitution = run(limits, aborted, shell, params, body);
 	tokio::spawn(async move {
 		tokio::select! {

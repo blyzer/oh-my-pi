@@ -77,6 +77,7 @@ pub(crate) fn registration<SE: ShellExtensions>(host: Arc<dyn DynHost>) -> Regis
 		declaration_builtin: false,
 		transparent_background_wrapper: false,
 		never_blocks: false,
+		wrapped_command: None,
 	}
 }
 

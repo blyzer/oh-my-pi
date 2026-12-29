@@ -19,13 +19,15 @@ use std::{
 use itertools::Itertools;
 use tokio_util::sync::CancellationToken;
 
+#[cfg(unix)]
+use crate::named_pipes;
 use crate::{
 	ShellFd, SourceInfo,
 	arithmetic::{self, ExpandAndEvaluate},
 	background::{self, JobPlace},
 	commands::{self, CommandArg},
 	env::{EnvironmentLookup, EnvironmentScope, ScopeGuard, valid_variable_name},
-	error, expansion, extendedtests, extensions, ioutils, jobs, openfiles,
+	error, expansion, extendedtests, extensions, ioutils, jobs, keywords, openfiles,
 	openfiles::{OpenFile, OpenFileEntry, OpenFiles},
 	parser::ast::{self, CommandPrefixOrSuffixItem},
 	processes::CancelGrace,
@@ -150,6 +152,18 @@ pub trait PathPolicy: Send + Sync {
 	/// callers report it as the ordinary failure it is, not as a sandbox
 	/// denial.
 	fn open(&self, path: &Path, request: OpenRequest) -> Result<fs::File, OpenError>;
+
+	/// Does the same for a named pipe, but never waits for its other end. The
+	/// file gets `O_NONBLOCK`, and an open for writing while nobody reads is an
+	/// [`OpenError::Io`] with `ENXIO`. A policy that does not override this
+	/// blocks the thread until the other end is there.
+	fn open_without_waiting(
+		&self,
+		path: &Path,
+		request: OpenRequest,
+	) -> Result<fs::File, OpenError> {
+		self.open(path, request)
+	}
 }
 
 /// Failure of one [`PathPolicy::open`].
@@ -321,6 +335,11 @@ pub struct ExecutionParameters {
 	/// Whether builtins must preserve the embedding process's image and global
 	/// state.
 	protect_host_process:     bool,
+	/// Fires when a redirection begins to wait for the other end of a named
+	/// pipe, for whoever has something else to do meanwhile.
+	pipe_wait_begun:          Option<CancellationToken>,
+	/// Whether the redirections are those of an `exec` that keeps them.
+	kept_by_exec:             bool,
 }
 
 impl ExecutionParameters {
@@ -339,6 +358,10 @@ impl ExecutionParameters {
 			.map_or_else(CancellationToken::new, CancellationToken::child_token);
 		self.cancel_token = Some(token.clone());
 		token
+	}
+
+	pub(crate) const fn pipe_wait_begun(&self) -> Option<&CancellationToken> {
+		self.pipe_wait_begun.as_ref()
 	}
 
 	pub(crate) const fn cancel_grace(&self) -> &CancelGrace {
@@ -853,11 +876,42 @@ async fn try_spawn_pipeline_as_job<SE: extensions::ShellExtensions>(
 	let mut subshell = shell.clone();
 	subshell.options_mut().interactive = false;
 
-	let spawn_results = spawn_pipeline_processes(pipeline, &mut subshell, params).await?;
+	let mut params = params.clone();
+	let aborted = params.split_cancel_token();
+	let waits = CancellationToken::new();
+	params.pipe_wait_begun = Some(waits.clone());
+	let cancel_token = params.cancel_token();
+	let cancel_grace = params.cancel_grace.clone();
+	let pipeline = pipeline.clone();
+	let mut spawning =
+		Box::pin(async move { spawn_pipeline_processes(&pipeline, &mut subshell, &params).await });
+	let spawn_results = tokio::select! {
+		biased;
+		spawned = &mut spawning => spawned?,
+		// The other end of a named pipe may be opened only by what the script does
+		// next, so the script goes on, and the job starts its program later.
+		() = waits.cancelled() => {
+			let job = background::go_on_as_job(aborted, async move {
+				let mut result = ExecutionResult::success();
+				for spawned in spawning.await? {
+					result = match spawned
+						.wait_with_grace(cancel_token.clone(), &cancel_grace)
+						.await?
+					{
+						ExecutionWaitResult::Completed(result) => result,
+						ExecutionWaitResult::Stopped(_) => ExecutionResult::stopped(),
+					};
+				}
+				Ok(result)
+			});
+			let task = jobs::JobTask::Internal(job);
+			return Ok(Some(jobs::Job::new([task], command_line, jobs::JobState::Running)));
+		},
+	};
 	let mut tasks = VecDeque::new();
 
 	for spawn_result in spawn_results {
-		if let ExecutionWaitResult::Stopped(child) = spawn_result.poll(params.cancel_token()).await? {
+		if let ExecutionWaitResult::Stopped(child) = spawn_result.poll(cancel_token.clone()).await? {
 			tasks.push_back(jobs::JobTask::External(child));
 		}
 	}
@@ -868,34 +922,79 @@ async fn try_spawn_pipeline_as_job<SE: extensions::ShellExtensions>(
 
 	Ok(Some(jobs::Job::new(tasks, command_line, jobs::JobState::Running)))
 }
-
-/// Where a job that is not one external program runs. Only a plain call of a
-/// builtin that never blocks can do without a thread. A redirection could wait
-/// for the other end of a named pipe, and what `time`, `nohup`, an assignment
-/// or an expanded name lead to is not looked into.
+/// Where a job that is not one external program runs. Only a call of a builtin
+/// that never blocks can do without a thread. What else a command consists of
+/// does not matter: expansions and substitutions have threads of their own, and
+/// a redirection does not block (see [`open_redirection`]).
 fn place_of_job<SE: extensions::ShellExtensions>(
 	ao_list: &ast::AndOrList,
 	shell: &Shell<SE>,
 ) -> JobPlace {
 	if ao_list.additional.is_empty()
 		&& let ast::Pipeline { timed: None, bang: false, seq } = &ao_list.first
-		&& let [ast::Command::Simple(simple)] = seq.as_slice()
-		&& let ast::SimpleCommand { prefix: None, word_or_name: Some(name), suffix } = simple
-		&& suffix
-			.iter()
-			.flat_map(|suffix| &suffix.0)
-			.all(|item| matches!(item, CommandPrefixOrSuffixItem::Word(_)))
-		&& let name = &*name.value
-		&& !shell.aliases().contains_key(name)
-		&& shell.funcs().get(name).is_none()
-		&& let Some(builtin) = shell.builtins().get(name)
-		&& !builtin.disabled
-		&& builtin.never_blocks
+		&& let [ast::Command::Simple(command)] = seq.as_slice()
+		&& never_blocks(command, shell)
 	{
 		JobPlace::Runtime
 	} else {
 		JobPlace::Thread
 	}
+}
+
+/// Whether `command` is known to be a builtin that never blocks, or one that
+/// only waits for such a builtin or for a program. If in doubt, it is not.
+fn never_blocks<SE: extensions::ShellExtensions>(
+	command: &ast::SimpleCommand,
+	shell: &Shell<SE>,
+) -> bool {
+	// A name that is one by itself, not the result of an expansion.
+	let is_plain = |word: &str| {
+		!word.is_empty()
+			&& word
+				.bytes()
+				.all(|byte| byte.is_ascii_alphanumeric() || b"/._-+:,@%".contains(&byte))
+			&& !keywords::KEYWORDS.contains(word)
+	};
+	let is_shadowed =
+		|name: &str| shell.aliases().contains_key(name) || shell.funcs().get(name).is_some();
+	let Some(name) = command.word_or_name.as_ref().map(|name| &*name.value) else {
+		return false;
+	};
+	let Some(builtin) = shell.builtins().get(name) else {
+		return false;
+	};
+	if builtin.disabled || is_shadowed(name) {
+		return false;
+	}
+	if builtin.never_blocks {
+		return true;
+	}
+	let Some(name_at) = builtin.wrapped_command else {
+		return false;
+	};
+	let args: Vec<&str> = command
+		.suffix
+		.iter()
+		.flat_map(|suffix| &suffix.0)
+		.filter_map(|item| match item {
+			CommandPrefixOrSuffixItem::Word(word)
+			| CommandPrefixOrSuffixItem::AssignmentWord(_, word) => Some(&*word.value),
+			CommandPrefixOrSuffixItem::ProcessSubstitution(..) => Some("<()"),
+			CommandPrefixOrSuffixItem::IoRedirect(_) => None,
+		})
+		.collect();
+	let Some(wrapped) = name_at(&args).and_then(|at| args.get(..=at)) else {
+		return false;
+	};
+	// An expansion before the name could move it.
+	wrapped.iter().all(|word| is_plain(word))
+		&& wrapped.last().is_some_and(|name| {
+			!is_shadowed(name)
+				&& shell
+					.builtins()
+					.get(*name)
+					.is_none_or(|builtin| builtin.disabled || builtin.never_blocks)
+		})
 }
 
 fn spawn_async_ao_list_in_task<SE: extensions::ShellExtensions>(
@@ -1920,6 +2019,7 @@ impl<SE: extensions::ShellExtensions> ExecuteInPipeline<SE> for ast::SimpleComma
 			.as_ref()
 			.map(|won| CommandPrefixOrSuffixItem::Word(won.clone()));
 
+		params.kept_by_exec = is_exec_of_redirections(self);
 		let mut assignments = vec![];
 		let mut args: Vec<CommandArg> = vec![];
 		let mut command_takes_assignments = false;
@@ -1933,6 +2033,9 @@ impl<SE: extensions::ShellExtensions> ExecuteInPipeline<SE> for ast::SimpleComma
 			match item {
 				CommandPrefixOrSuffixItem::IoRedirect(redirect) => {
 					if let Err(e) = setup_redirect(&mut context.shell, &mut params, redirect).await {
+						if matches!(e.kind(), error::ErrorKind::Interrupted) {
+							return Err(e);
+						}
 						writeln!(params.stderr(&context.shell), "error: {e}")?;
 						return Ok(ExecutionResult::general_error().into());
 					}
@@ -2378,7 +2481,7 @@ pub(crate) async fn setup_redirect(
 			}
 
 			let expanded_file_path = expanded_fields.remove(0);
-			setup_redirect_output_and_error_to(shell, params, &expanded_file_path, *append)?;
+			setup_redirect_output_and_error_to(shell, params, &expanded_file_path, *append).await?;
 		},
 
 		ast::IoRedirect::File(specified_fd_num, kind, target) => {
@@ -2455,9 +2558,8 @@ pub(crate) async fn setup_redirect(
 					};
 
 					let fd_num = specified_fd_num.unwrap_or(default_fd_if_unspecified);
-					let opened_file = shell
-						.open_file(&options, &expanded_file_path, params, access)
-						.map_err(|error| redirection_error(&expanded_file_path, &error))?;
+					let opened_file =
+						open_redirection(shell, &options, &expanded_file_path, params, access).await?;
 					#[cfg(target_os = "linux")]
 					let opened_file = if access == PathAccess::Read {
 						confine_opened_file(params, opened_file)
@@ -2547,7 +2649,8 @@ pub(crate) async fn setup_redirect(
 						// given by `expanded`.
 						setup_redirect_output_and_error_to(
 							shell, params, &expanded, false, /* append? */
-						)?;
+						)
+						.await?;
 					} else {
 						return Err(error::ErrorKind::InvalidRedirection.into());
 					}
@@ -2650,6 +2753,28 @@ async fn confine_opened_file(params: &ExecutionParameters, file: OpenFile) -> io
 	.map(OpenFile::from)
 }
 
+/// Opens the file of a redirection. For a named pipe that waits until its other
+/// end is open too, but blocks no thread.
+async fn open_redirection(
+	shell: &Shell<impl extensions::ShellExtensions>,
+	options: &fs::OpenOptions,
+	path: &Path,
+	params: &ExecutionParameters,
+	access: PathAccess,
+) -> Result<OpenFile, error::Error> {
+	#[cfg(unix)]
+	let opened = named_pipes::open_redirection(shell, options, path, params, access).await;
+	#[cfg(not(unix))]
+	let opened = shell.open_file(options, path, params, access);
+	opened.map_err(|error| {
+		if params.is_cancelled() && error.kind() == io::ErrorKind::Interrupted {
+			error::ErrorKind::Interrupted.into()
+		} else {
+			redirection_error(path, &error).into()
+		}
+	})
+}
+
 fn redirection_error(path: &Path, error: &io::Error) -> error::ErrorKind {
 	PathDenied::from_open(error).map_or_else(
 		|| {
@@ -2668,7 +2793,7 @@ fn redirection_error(path: &Path, error: &io::Error) -> error::ErrorKind {
 /// * `params` - The execution parameters to modify.
 /// * `file_path` - The path to the file to redirect output and error to.
 /// * `append` - Whether to append. If `false`, the file will be truncated.
-fn setup_redirect_output_and_error_to(
+async fn setup_redirect_output_and_error_to(
 	shell: &Shell<impl extensions::ShellExtensions>,
 	params: &mut ExecutionParameters,
 	file_path: &str,
@@ -2683,18 +2808,12 @@ fn setup_redirect_output_and_error_to(
 		.truncate(!append)
 		.append(append);
 
-	let stdout_file = shell
-		.open_file(
-			&file_options,
-			&abs_file_path,
-			params,
-			if append {
-				PathAccess::Append
-			} else {
-				PathAccess::Truncate
-			},
-		)
-		.map_err(|error| redirection_error(&abs_file_path, &error))?;
+	let access = if append {
+		PathAccess::Append
+	} else {
+		PathAccess::Truncate
+	};
+	let stdout_file = open_redirection(shell, &file_options, &abs_file_path, params, access).await?;
 
 	let stderr_file = stdout_file.try_clone()?;
 
@@ -2716,6 +2835,20 @@ const fn get_default_fd_for_redirect_kind(kind: &ast::IoFileRedirectKind) -> She
 	}
 }
 
+/// Whether `command` is an `exec` that opens files for the shell itself.
+fn is_exec_of_redirections(command: &ast::SimpleCommand) -> bool {
+	command
+		.word_or_name
+		.as_ref()
+		.is_some_and(|name| &*name.value == "exec")
+		&& command.suffix.as_ref().is_some_and(|suffix| {
+			suffix
+				.0
+				.iter()
+				.all(|item| matches!(item, CommandPrefixOrSuffixItem::IoRedirect(_)))
+		})
+}
+
 fn setup_process_substitution(
 	shell: &Shell<impl extensions::ShellExtensions>,
 	params: &ExecutionParameters,
@@ -2728,6 +2861,7 @@ fn setup_process_substitution(
 	// Set up execution parameters for the child execution.
 	let mut child_params = params.clone();
 	child_params.process_group_policy = ProcessGroupPolicy::SameProcessGroup;
+	child_params.kept_by_exec = false;
 
 	// Starting at 63 (a.k.a. 64-1)--and decrementing--look for an
 	// available fd before starting the substitution command.
@@ -2757,9 +2891,12 @@ fn setup_process_substitution(
 	// Asynchronously spawn off the subshell; we intentionally don't block on its
 	// completion.
 	let subshell_cmd = subshell_cmd.to_owned();
-	background::spawn_substitution(subshell, child_params, async move |mut shell, params| {
-		subshell_cmd.list.execute(&mut shell, &params).await
-	});
+	background::spawn_substitution(
+		params.kept_by_exec,
+		subshell,
+		child_params,
+		async move |mut shell, params| subshell_cmd.list.execute(&mut shell, &params).await,
+	);
 
 	Ok((candidate_fd_num, target_file))
 }
