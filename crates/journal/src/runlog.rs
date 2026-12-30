@@ -284,14 +284,17 @@ impl PhaseDispatch {
 }
 
 /// How a phase attempt ended.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, strum::IntoStaticStr)]
 #[serde(rename_all = "snake_case")]
 pub enum SettleStatus {
 	/// The phase met its acceptance condition.
+	#[strum(serialize = "accepted")]
 	Accepted,
 	/// The phase completed but did not meet it.
+	#[strum(serialize = "rejected")]
 	Rejected,
 	/// The phase's host stopped before it produced a result.
+	#[strum(serialize = "failed")]
 	Failed,
 }
 
@@ -349,25 +352,31 @@ pub const INDEPENDENCE_RULE: &str = "0053-C1/1";
 /// Only the host writes a code. A judge's own `reject` or `needs_human` and a
 /// gate rejection leave `reason` absent, and a judge's verdict has no key for
 /// it, so a judge cannot claim one.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, IntoStaticStr)]
-#[strum(serialize_all = "kebab-case")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, strum::IntoStaticStr)]
 pub enum SettleReason {
 	/// The evidence bundle or one of its digests could not be built (D6-G6,
 	/// RF-4).
+	#[strum(serialize = "evidence-uncomputable")]
 	EvidenceUncomputable,
 	/// A producing phase had no criteria, no passing gate and no honored claim
 	/// (D5-G8, RF-6).
+	#[strum(serialize = "unverified")]
 	Unverified,
 	/// The phase requires an independent verdict and did not get one (D5-G6,
 	/// D5-G7).
+	#[strum(serialize = "independence-required")]
 	IndependenceRequired,
 	/// The judge's answer is not a valid verdict (D4-G2).
+	#[strum(serialize = "verdict-unparseable")]
 	VerdictUnparseable,
 	/// The judge accepted and the host did not count the accept (RF-2).
+	#[strum(serialize = "accept-not-counted")]
 	AcceptNotCounted,
 	/// A reviewer's decision blocks the synthesizer's accept (RF-9).
+	#[strum(serialize = "reviewer-floor")]
 	ReviewerFloor,
 	/// The judge was excluded (RF-13).
+	#[strum(serialize = "judge-excluded")]
 	JudgeExcluded,
 }
 

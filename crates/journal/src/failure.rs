@@ -159,14 +159,17 @@ pub enum NotEvaluable {
 }
 
 /// How a gate did not pass.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, strum::IntoStaticStr)]
 #[serde(rename_all = "kebab-case")]
 pub enum GateFactResult {
 	/// The check failed.
+	#[strum(serialize = "failed")]
 	Failed,
 	/// The check gave no answer.
+	#[strum(serialize = "inconclusive")]
 	Inconclusive,
 	/// The policy itself could not be evaluated.
+	#[strum(serialize = "not-evaluable")]
 	NotEvaluable(NotEvaluable),
 }
 

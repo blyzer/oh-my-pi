@@ -506,11 +506,7 @@ fn summarize(effects: &[EffectKey], results: &[Reconciliation]) -> String {
 		.iter()
 		.zip(results)
 		.map(|(effect, result)| {
-			let found = match result {
-				Reconciliation::Happened(_) => "happened",
-				Reconciliation::NotHappened => "not happened",
-				Reconciliation::Unknown => "unknown",
-			};
+			let found: &'static str = result.into();
 			format!("{}: {found}", effect.effect.as_str())
 		})
 		.collect::<Vec<_>>()

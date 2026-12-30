@@ -19,13 +19,16 @@ use thiserror::Error;
 pub type EvidenceRef = Str;
 
 /// What a reconciler found for one effect of one attempt.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, strum::IntoStaticStr)]
 pub enum Reconciliation {
 	/// The owning system has the effect; the reference is its evidence.
+	#[strum(serialize = "happened")]
 	Happened(EvidenceRef),
 	/// The owning system has no such effect.
+	#[strum(serialize = "not happened")]
 	NotHappened,
 	/// The reconciler cannot decide. Recovery treats this as needing a human.
+	#[strum(serialize = "unknown")]
 	Unknown,
 }
 
