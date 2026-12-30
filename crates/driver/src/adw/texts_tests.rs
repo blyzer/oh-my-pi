@@ -152,6 +152,7 @@ fn accepted() -> PhaseResult {
 		probability:  None,
 		refusal:      None,
 		facts:        None,
+		hint:         None,
 	}
 }
 
