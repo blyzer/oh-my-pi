@@ -185,7 +185,8 @@ be silently disabled."
    its hooks installed, opens them. A failed start, a refused registry, a failed
    activation, a lost host, a failed reload and a quarantine close them.
 3. The hooks that the code registers are added before the registry is accepted or
-   refused, so a manifest cannot hide a guard.
+   refused, and also when the code then fails to load, so a manifest cannot hide a
+   guard. A child that dies first can report nothing: then the manifest decides.
 4. Coverage is unknown when the manifest cannot be read, when it names an event
    that omp does not know, and for a module that may declare hooks at run time and
    did not. Then every event of class `DENY` is refused.

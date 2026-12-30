@@ -7,20 +7,19 @@
 
 use std::{
 	collections::{BTreeMap, BTreeSet},
-	fmt::{self, Write as _},
-	fs, io, mem,
+	fmt, fs, io, mem,
 	path::{Path, PathBuf},
 	str::FromStr as _,
 	sync::OnceLock,
 };
 
 use omp_agent::HookPhase;
-use omp_core::{ArtifactDigest, Hash32, Provenance, Str, StrMut, process_files};
+use omp_core::{ArtifactDigest, Hash32, Provenance, Str, process_files, sf};
 use omp_envd::{
 	exec_settings::ExecSandboxMode,
 	exthost::{
-		DeclarationSet, ExtensionManifest, GuardCoverage, HookDeclarationKey, ServiceManifest,
-		ToolDeclarationKey, UnadmittedExtension,
+		DeclarationSet, ErrorChain, ExtensionManifest, GuardCoverage, HookDeclarationKey,
+		ServiceManifest, ToolDeclarationKey, UnadmittedExtension,
 	},
 	policy::{CONTROL_CAPABILITIES, Grants},
 	worker::{ExtHostSpec, HostKey},
@@ -239,17 +238,12 @@ impl NativeAdmissionReport {
 		coverage: GuardCoverage,
 		error: NativeExtensionError,
 	) {
-		let mut cause = StrMut::new(error.to_string());
-		let mut source = std::error::Error::source(&error);
-		while let Some(error) = source {
-			let _ = write!(cause, ": {error}");
-			source = error.source();
-		}
+		let cause = sf!("{}", ErrorChain(&error));
 		self.unadmitted.push(UnadmittedExtension {
 			id,
 			layer: Str::new_static(origin.layer()),
 			coverage,
-			cause: cause.freeze(),
+			cause,
 		});
 		self.errors.push(error);
 	}
@@ -415,7 +409,8 @@ impl NativeExtensionError {
 		let (Self::Manifest { path, .. } | Self::PyProject { path, .. }) = self else {
 			return None;
 		};
-		let document = toml::from_str::<toml::Value>(&process_files::read_to_string(path).ok()?).ok()?;
+		let document =
+			toml::from_str::<toml::Value>(&process_files::read_to_string(path).ok()?).ok()?;
 		let table = match document.get("tool") {
 			Some(tool) => tool.get("omp")?,
 			None => &document,
@@ -785,11 +780,10 @@ fn default_features(manifest: &DeploymentManifest) -> Vec<Str> {
 
 /// What a readable manifest guards, whether or not it can be admitted.
 fn declared_guards(manifest: &DeploymentManifest) -> GuardCoverage {
-	manifest
-		.project(&default_features(manifest))
-		.map_or_else(|_| GuardCoverage::unknown(), |projection| {
-			GuardCoverage::declared(&projection.declarations)
-		})
+	manifest.project(&default_features(manifest)).map_or_else(
+		|_| GuardCoverage::unknown(),
+		|projection| GuardCoverage::declared(&projection.declarations),
+	)
 }
 
 fn lower_manifest(
@@ -2997,14 +2991,13 @@ default = false
 		let root = home.join(".o2/agent/extensions/guard");
 		fs::create_dir_all(&root).expect("extension directory");
 		fs::write(root.join("omp.toml"), manifest).expect("manifest");
-		let report =
-			admit_native_extensions_contained(tree.path(), &home, NativeAdmissionOptions {
-				explicit_roots: &[],
-				mode: NativeLoadMode::Merge,
-				include_workspace: false,
-				setting_overrides: &[],
-				disabled,
-			});
+		let report = admit_native_extensions_contained(tree.path(), &home, NativeAdmissionOptions {
+			explicit_roots: &[],
+			mode: NativeLoadMode::Merge,
+			include_workspace: false,
+			setting_overrides: &[],
+			disabled,
+		});
 		let gate = omp_agent::HookGate::channel().0;
 		for extension in &report.unadmitted {
 			extension.close(&gate);
@@ -3041,7 +3034,7 @@ failure = "fail-closed"
 		assert!(call.is_some() && agent.is_some(), "its coverage is not known");
 
 		// Readable enough to name it, so the user can also disable it.
-		let invalid = "id = \"acme.guard\"\nentry = \"absent\"\nomp_api = \"new\"\n";
+		let invalid = "id = \"acme.guard\"\nentry = \"absent\"\ncapabilities = \"env.fs\"\n";
 		let [call, agent] = refusals_of_user_manifest(invalid, &[]);
 		assert!(agent.is_some(), "its coverage is not known");
 		let call = call.expect("the call is refused");

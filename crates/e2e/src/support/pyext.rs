@@ -120,6 +120,7 @@ impl PythonExtension {
 				kind: Str::new_static("hook"),
 				module: Str::new_static(self.module),
 				key: Str::new_static(hook),
+				trigger: Str::new_static("eager-prompt"),
 				api: 1,
 				failure: Str::new_static("fail-closed"),
 				..StaticDeclaration::default()

@@ -1095,8 +1095,8 @@ impl HookControlFactory {
 		Ok(decision)
 	}
 
-	/// [`Self::compose`]; `last` is the hook asked last and its extension, unless
-	/// the decision names them.
+	/// [`Self::compose`]; `last` is the hook asked last and its extension,
+	/// unless the decision names them.
 	async fn compose_rows(
 		&self,
 		context: &ControlRequestContext,
@@ -1170,11 +1170,9 @@ impl HookControlFactory {
 				.await;
 			let result = match result {
 				Ok(result) => result,
-				Err(error) => {
-					match failed_hook_decision(&row, &policy, error, last) {
-						None => continue,
-						Some(decision) => return Ok(decision),
-					}
+				Err(error) => match failed_hook_decision(&row, &policy, error, last) {
+					None => continue,
+					Some(decision) => return Ok(decision),
 				},
 			};
 			let result = if row.phase == "domain" {
@@ -2166,8 +2164,7 @@ fn failed_hook_decision(
 		row.identity.extension,
 		error.message
 	);
-	let mut decision =
-		hook_callback_failure(row.on_failure.unwrap_or(policy.on_failure), error)?;
+	let mut decision = hook_callback_failure(row.on_failure.unwrap_or(policy.on_failure), error)?;
 	decision["reason"] = JsonValue::String(reason.to_string());
 	*last = None;
 	Some(decision)

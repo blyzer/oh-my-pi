@@ -38,12 +38,8 @@ def guard(event, ctx):
 async fn refusal(harness: &InProcessEnvHarness) -> Result<Option<Str>> {
 	let hooks = LifecycleHooks::new(harness.server().admission_gate());
 	let spec = json!({ "task": "look around", "agent": "task" });
-	match within(
-		"the agent guard",
-		STEP,
-		hooks.gate(HookEventId::HookEventSubagentSpawn, spec),
-	)
-	.await?
+	match within("the agent guard", STEP, hooks.gate(HookEventId::HookEventSubagentSpawn, spec))
+		.await?
 	{
 		Ok(_) => Ok(None),
 		Err(LifecycleHookError::Denied { reason, .. }) => Ok(Some(reason)),
@@ -63,10 +59,16 @@ async fn a_quarantined_guard_refuses_what_it_covers() -> Result<()> {
 	let harness = InProcessEnvHarness::spawn_with_extension(Scratch::new()?, &GUARD).await?;
 	assert_eq!(refusal(&harness).await?, None, "control: the running guard lets it start");
 
-	harness.server().quarantine_extensions(&[sf!("other")]).await;
+	harness
+		.server()
+		.quarantine_extensions(&[sf!("other")])
+		.await;
 	assert_eq!(refusal(&harness).await?, None, "control: another extension was quarantined");
 
-	harness.server().quarantine_extensions(&[sf!("p9_guard")]).await;
+	harness
+		.server()
+		.quarantine_extensions(&[sf!("p9_guard")])
+		.await;
 	assert_names_the_way_out(refusal(&harness).await?, "quarantined");
 	harness.shutdown().await;
 	Ok(())
@@ -85,7 +87,7 @@ async fn a_guard_that_cannot_be_reloaded_refuses_what_it_covers() -> Result<()> 
 	fs::write(harness.project().join("broken"), "").context("breaking the guard")?;
 	let reloaded = harness.server().reload_extension("p9_guard").await;
 	assert!(reloaded.is_err(), "the guard loaded again");
-	assert_names_the_way_out(refusal(&harness).await?, "it could not be reloaded");
+	assert_names_the_way_out(refusal(&harness).await?, "no policy file");
 	harness.shutdown().await;
 	Ok(())
 }

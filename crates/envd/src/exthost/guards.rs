@@ -7,7 +7,12 @@
 //! Only a running host opens them; the user can disable the extension, which
 //! then has no guards in the next session.
 
-use std::{collections::BTreeMap, fmt::Display, sync::Arc};
+use std::{
+	collections::BTreeMap,
+	error::Error,
+	fmt::{self, Display},
+	sync::Arc,
+};
 
 use omp_contract::{ClosedGuard, HOOK_EVENTS, HookEventDescriptor, HookGate};
 use omp_core::{Str, sf};
@@ -156,6 +161,27 @@ fn remedy(layer: &str, extension: &str) -> Str {
 	)
 }
 
+/// An error with everything that caused it, on one line.
+pub struct ErrorChain<'a>(pub &'a (dyn Error + 'a));
+
+impl Display for ErrorChain<'_> {
+	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+		let mut told = self.0.to_string();
+		f.write_str(&told)?;
+		let mut source = self.0.source();
+		while let Some(error) = source {
+			let text = error.to_string();
+			// Many errors already print their source.
+			if !told.ends_with(&text) {
+				write!(f, ": {text}")?;
+			}
+			told = text;
+			source = error.source();
+		}
+		Ok(())
+	}
+}
+
 /// One bounded line of a cause that extension code may have written.
 fn brief(cause: impl Display) -> Str {
 	let mut line = String::new();
@@ -218,13 +244,14 @@ impl ExtensionGuards {
 	}
 
 	fn publish(&self, coverage: &GuardCoverage, cause: &str) {
-		self
-			.gate
-			.close_guards(self.owner.clone(), coverage.refusals(self.extension(), cause, &self.remedy));
+		self.gate.close_guards(
+			self.owner.clone(),
+			coverage.refusals(self.extension(), cause, &self.remedy),
+		);
 	}
 
-	/// Host `generation` is down. A cause that [`Self::fail`] gave stays: it says
-	/// more.
+	/// Host `generation` is down. A cause that [`Self::fail`] gave stays: it
+	/// says more.
 	pub(crate) fn close(&self, generation: u64, cause: impl Display) {
 		let state = self.state.lock();
 		if generation == state.generation && state.closed {
@@ -256,6 +283,14 @@ impl ExtensionGuards {
 	/// refuses that registry. A manifest that hides a guard must not make a
 	/// refused registry mean "nothing was guarded".
 	pub(crate) fn learn(&self, registry: &JsonValue) {
+		// The registry is everything that a module without a manifest declares.
+		self.state.lock().coverage.unknown = false;
+		self.learn_hooks(registry);
+	}
+
+	/// Adds what the code had registered when it failed to load. It may have
+	/// been about to register more.
+	pub(crate) fn learn_hooks(&self, registry: &JsonValue) {
 		let Some(hooks) = registry.get("hooks").and_then(JsonValue::as_array) else {
 			return;
 		};
@@ -265,8 +300,6 @@ impl ExtensionGuards {
 				.map(str::to_owned)
 		};
 		let mut state = self.state.lock();
-		// The registry is everything that a module without a manifest declares.
-		state.coverage.unknown = false;
 		for row in hooks {
 			let denies = text(row, "on_failure")
 				.or_else(|| text(row, "event_on_failure"))
@@ -329,11 +362,7 @@ mod tests {
 				row("turn_start/review", ""),
 			]),
 			(
-				vec![
-					sf!("subagent_spawn/review"),
-					sf!("tool_call/precheck"),
-					sf!("user_input/review"),
-				],
+				vec![sf!("subagent_spawn/review"), sf!("tool_call/precheck"), sf!("user_input/review"),],
 				false,
 			),
 		);
@@ -387,7 +416,8 @@ mod tests {
 		let refusal = gate
 			.closed_guard(HookEventId::HookEventToolCall)
 			.expect("the call is refused");
-		for part in ["acme.guard", "tool_call/precheck", "line one line two", "cl_disabled_extensions"]
+		for part in
+			["acme.guard", "tool_call/precheck", "line one line two", "cl_disabled_extensions"]
 		{
 			assert!(refusal.contains(part), "{part} is missing: {refusal}");
 		}

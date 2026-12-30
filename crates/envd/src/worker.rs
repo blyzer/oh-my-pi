@@ -2,7 +2,7 @@
 
 use std::{
 	collections::{BTreeMap, BTreeSet, HashSet},
-	env, fmt, io, mem,
+	env, error, fmt, io, mem,
 	path::{Path, PathBuf},
 	str,
 	sync::{
@@ -51,9 +51,9 @@ use crate::{
 	exthost::{
 		ActivationCause, ActivationEvent, ActivationTrigger, AvailabilityBatch, AvailabilitySink,
 		CallbackConcurrency, CancellationOutcome, ControlAuthority, ControlAuthorityFactory,
-		ControlCompositionError, ControlQuotaRuntime, EventDeadline, ExtensionGuards,
-		ExtensionManifest, GenerationFence, HostControlAuthorityFactory, LifecycleHost, RunningHost, RunningHostError,
-		ServiceBroker, ServiceKey, ServiceResponse, SpawnSpec, SpawnedHost,
+		ControlCompositionError, ControlQuotaRuntime, ErrorChain, EventDeadline, ExtensionGuards,
+		ExtensionManifest, GenerationFence, HostControlAuthorityFactory, LifecycleHost, RunningHost,
+		RunningHostError, ServiceBroker, ServiceKey, ServiceResponse, SpawnSpec, SpawnedHost,
 		control::{
 			ContributedValueDelivery, ControlAuthoritySnapshot, ControlConnectionIdentity,
 			ControlDispatch, ControlEffect, ControlHandle, ControlInvocationAuthority,
@@ -1524,7 +1524,7 @@ async fn freeze_control_registry(
 	authority.phase = InvocationPhase::Open;
 	authority.lifecycle = LifecyclePhase::Frozen;
 	authority.event = Some(sf!("freeze"));
-	let mut payload = control
+	let frozen = control
 		.dispatch(ControlDispatch {
 			operation: sf!("omp.lifecycle.freeze"),
 			arguments: serde_json::Map::new(),
@@ -1532,11 +1532,15 @@ async fn freeze_control_registry(
 			policy: CallbackConcurrency::Serialized,
 			deadline: EventDeadline { at: std::time::Instant::now() + timeout },
 		})
-		.await
-		.map_err(ExtHostError::ControlRuntime)?;
+		.await;
 	if let Some(guards) = guards {
-		guards.learn(&payload);
+		match &frozen {
+			Ok(payload) => guards.learn(payload),
+			Err(ControlRuntimeError::Remote(rejection)) => guards.learn_hooks(&rejection.details),
+			Err(_) => {},
+		}
 	}
+	let mut payload = frozen.map_err(ExtHostError::ControlRuntime)?;
 	normalize_control_availability(manifest, &mut payload)?;
 	if let Some(generation) = scheme_generation {
 		let fetch = scheme_fetch_capability(identity.capabilities.as_ref());
@@ -1941,7 +1945,8 @@ impl ExtHostSupervisor {
 			let extension_guards = guards.get(&extension.key);
 			// One extension that does not start costs the session that extension and
 			// what it guards, nothing else.
-			let contain = |failure: &'static str, error: &dyn fmt::Display| {
+			let contain = |failure: &'static str, error: &dyn error::Error| {
+				let error = ErrorChain(error);
 				tracing::warn!(
 					extension_id = %extension.key.extension(),
 					%error,
@@ -2297,8 +2302,10 @@ impl ExtHostSupervisor {
 							error = %error,
 							"Python extension hook registry was rejected; containing failure",
 						);
-						activation
-							.fail_guards(format_args!("its hook registry was refused: {error}"));
+						activation.fail_guards(format_args!(
+							"its hook registry was refused: {}",
+							ErrorChain(&error)
+						));
 						self.frozen_registry.lock().remove(&(
 							activation.identity.layer.clone(),
 							activation.identity.tier.clone(),
@@ -2317,7 +2324,8 @@ impl ExtHostSupervisor {
 						error = %error,
 						"Python extension activation failed; containing failure",
 					);
-					activation.fail_guards(format_args!("its activation failed: {error}"));
+					activation
+						.fail_guards(format_args!("its activation failed: {}", ErrorChain(&error)));
 					self.frozen_registry.lock().remove(&(
 						activation.identity.layer.clone(),
 						activation.identity.tier.clone(),
@@ -4254,7 +4262,8 @@ async fn run_control_supervisor(
 								"Python extension replacement failed verification",
 							);
 							activation.fail_guards(format_args!(
-								"its host was lost and the new one failed: {error}"
+								"its host was lost and the new one failed: {}",
+								ErrorChain(&error)
 							));
 						},
 					}
@@ -4465,7 +4474,8 @@ async fn run_control_supervisor(
 										"cancelled extension host could not install a verified replacement",
 									);
 									activation.fail_guards(format_args!(
-										"its host was stopped and the new one failed: {error}"
+										"its host was stopped and the new one failed: {}",
+										ErrorChain(&error)
 									));
 									break;
 								}
@@ -4534,7 +4544,8 @@ async fn run_control_supervisor(
 				match &result {
 					Ok(_) => breaker.restored(),
 					Err(error) => {
-						activation.fail_guards(format_args!("it could not be reloaded: {error}"));
+						activation
+							.fail_guards(format_args!("it could not be reloaded: {}", ErrorChain(error)));
 					},
 				}
 				let _ = reply.send(result);

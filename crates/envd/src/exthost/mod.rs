@@ -42,7 +42,7 @@ pub use extensions::{
 	register_extension_setting_convars, seal_registry_evidence,
 };
 pub(crate) use guards::ExtensionGuards;
-pub use guards::{GuardCoverage, UnadmittedExtension};
+pub use guards::{ErrorChain, GuardCoverage, UnadmittedExtension};
 pub use lifecycle::{
 	ActivateReason, ActivationCause, ActivationDisposition, ActivationEvent, ActivationTrigger,
 	AvailabilityBatch, AvailabilitySink, ControlLifecycleHost, DeclarationDrift, DeclarationSet,

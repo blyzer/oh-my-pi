@@ -1071,7 +1071,11 @@ async fn bash_from_the_model(
 	})
 	.await?;
 	let approver = approve_everything(&mut kernel);
-	gateway.call_tool("model-shell", "bash", serde_json::json!({ "command": "echo ran >> ran.txt" }))?;
+	gateway.call_tool(
+		"model-shell",
+		"bash",
+		serde_json::json!({ "command": "echo ran >> ran.txt" }),
+	)?;
 	gateway.answer("Done.");
 	run_turn(&mut kernel, &mut session, "run a command").await?;
 	approver.abort();
@@ -1163,14 +1167,14 @@ async fn a_guard_whose_host_cannot_start_refuses_the_models_call() -> Result<()>
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_guard_that_cannot_be_loaded_refuses_the_models_call() -> Result<()> {
 	let attempt = bash_from_the_model(&Workspace::new()?, &UNLOADABLE_GUARD, None).await?;
-	assert_refused_by_the_stub(&attempt, "tool_call/precheck", "");
+	assert_refused_by_the_stub(&attempt, "tool_call/precheck", "no policy file");
 	Ok(())
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_guard_whose_registry_is_refused_refuses_the_models_call() -> Result<()> {
 	let attempt = bash_from_the_model(&Workspace::new()?, &UNDECLARED_GUARD, None).await?;
-	assert_refused_by_the_stub(&attempt, "tool_call/precheck", "its registry was refused");
+	assert_refused_by_the_stub(&attempt, "tool_call/precheck", "undeclared hooks");
 	Ok(())
 }
 
@@ -1206,7 +1210,11 @@ async fn an_agent_guard_that_did_not_start_refuses_agents_only() -> Result<()> {
 	spec.host_executable = Some(omp_binary().context("the omp executable")?);
 	let journal =
 		push_from_a_cell(&workspace, |options| options.extensions.trusted = vec![spec]).await?;
-	assert_refused_by_the_stub(&(false, journal.join("\n")), "subagent_spawn/review", "");
+	assert_refused_by_the_stub(
+		&(false, journal.join("\n")),
+		"subagent_spawn/review",
+		"no policy file",
+	);
 
 	let (ran, journal) =
 		bash_from_the_model(&Workspace::new()?, &UNLOADABLE_AGENT_GUARD, None).await?;
