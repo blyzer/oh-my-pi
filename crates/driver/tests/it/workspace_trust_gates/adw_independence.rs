@@ -364,6 +364,60 @@ async fn feedback_reaches_no_session_telemetry_log_or_memory() {
 	assert!(!lines.contains(MARKER), "a log line holds it");
 }
 
+/// A retry can hand the feedback to a subagent, whose session lies in the
+/// session directory of the project and stays there. It gets the registry of
+/// its parent, and with it the rule that nothing of it is written.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_subagent_of_a_withheld_session_writes_nothing_either() {
+	const MARKER: &str = "JUDGE-MARKER-7f3a";
+	let workspace = Workspace::new();
+	let scratch = tempfile::tempdir().expect("gateway scratch");
+	let gateway = Gateway::start(scratch.path()).await;
+	for withheld in [true, false] {
+		let sessions = tempfile::tempdir().expect("sessions");
+		let registry = Arc::new(omp_driver::sessions::SessionRegistry::new());
+		let options = |child: bool| KernelOptions {
+			ephemeral: !child,
+			no_tools: true,
+			withheld: withheld && !child,
+			session: child.then(|| sessions.path().join("child.oms")),
+			sessions_dir: Some(sessions.path().to_path_buf()),
+			sessions: Some(Arc::clone(&registry)),
+			session_name: Some(Str::new_static(if child { "child" } else { "parent" })),
+			parent_session: child.then(|| Str::new_static("parent")),
+			gateway: Some(omp_rpc::GatewayConnection::new(gateway.channel.clone(), None)),
+			..KernelOptions::default()
+		};
+		let compose = |child: bool| {
+			Box::pin(compose_kernel(
+				&workspace.data,
+				&workspace.project,
+				gateway.model.as_str(),
+				Arc::clone(&workspace.con),
+				options(child),
+			))
+		};
+		let _parent = compose(false).await.expect("parent");
+		let (mut kernel, mut session, _) = compose(true).await.expect("child");
+		gateway.answer("JUDGE-MARKER-7f3a is met now.");
+		let outcome = kernel
+			.run_turn(
+				&mut session,
+				TurnInput {
+					text:        Str::new_static("Correct JUDGE-MARKER-7f3a."),
+					attachments: Vec::new(),
+				},
+				RunControl::new(CancellationToken::new(), None),
+			)
+			.await
+			.expect("turn");
+		assert!(outcome.assistant_text.contains(MARKER), "the parent gets the answer");
+		drop((kernel, session));
+		let found = holders(sessions.path(), MARKER.as_bytes());
+		assert_eq!(found.is_empty(), withheld, "{found:?}");
+	}
+}
+
 /// An un-trusted workspace refuses model phases' kernels the way production
 /// does, so the host the test builds runs under the same trust the harness
 /// grants.
