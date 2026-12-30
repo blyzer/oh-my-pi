@@ -131,18 +131,7 @@ async fn execute(
 	let exit = {
 		let run =
 			omp_driver::adw::run_with_log(&definition, max_attempts, &host, &cancel, Some(&mut log));
-		tokio::pin!(run);
-		tokio::select! {
-			exit = &mut run => exit,
-			signal = tokio::signal::ctrl_c() => {
-				signal.into_diagnostic()?;
-				// The run settles as cancelled: the token stops the active
-				// phase (a code phase's process tree, a child turn) and the
-				// loop dispatches nothing further.
-				cancel.cancel();
-				run.await
-			},
-		}
+		until_stopped(&cancel, Box::pin(run)).await?
 	}
 	.into_diagnostic()?;
 	print_exit(workflow, &journal_path, 0, &exit);
@@ -153,6 +142,45 @@ async fn execute(
 		finish_export(at_end, &journal_path, &evidence_data_dir, &host.places(), now);
 	}
 	Ok((journal_path, exit.code))
+}
+
+/// Awaits `run`. When the user, the terminal or the system stops omp, it
+/// cancels the run and still waits for it: that ends the active phase (a code
+/// phase's process tree, a child turn), dispatches nothing further, and the
+/// journal says that the run was cancelled.
+async fn until_stopped<T>(
+	cancel: &CancellationToken,
+	run: impl Future<Output = T>,
+) -> miette::Result<T> {
+	tokio::pin!(run);
+	tokio::select! {
+		done = &mut run => Ok(done),
+		signal = stop_signal() => {
+			signal.into_diagnostic()?;
+			cancel.cancel();
+			Ok(run.await)
+		},
+	}
+}
+
+#[cfg(unix)]
+async fn stop_signal() -> io::Result<()> {
+	use tokio::signal::unix::{SignalKind, signal};
+
+	let mut interrupt = signal(SignalKind::interrupt())?;
+	let mut terminate = signal(SignalKind::terminate())?;
+	let mut hangup = signal(SignalKind::hangup())?;
+	tokio::select! {
+		_ = interrupt.recv() => {},
+		_ = terminate.recv() => {},
+		_ = hangup.recv() => {},
+	}
+	Ok(())
+}
+
+#[cfg(not(unix))]
+async fn stop_signal() -> io::Result<()> {
+	tokio::signal::ctrl_c().await
 }
 
 /// Prints every attempt with what confined it, and how the run ended.
@@ -186,6 +214,12 @@ fn print_exit(workflow: &str, journal: &Path, before: usize, exit: &RunExit<Prod
 			},
 			record.decision
 		);
+		if record.status != omp_driver::adw::PhaseStatus::Accepted && !record.feedback.is_empty() {
+			println!("{}", record.feedback);
+		}
+		if let Some(hint) = &record.hint {
+			println!("{hint}");
+		}
 	}
 	for line in failure_lines(journal, before) {
 		println!("{line}");
@@ -316,10 +350,9 @@ async fn resume(
 		AtEnd::new(asked, resumed_binding(journal_path, project, &data_dir, exec_policy))
 	});
 	let texts = at_end.as_ref().map(|at_end| Arc::clone(&at_end.texts));
-	let outcome =
-		resume_recorded(request, &data_dir, ctx, exec_policy, texts, &CancellationToken::new())
-			.await
-			.into_diagnostic()?;
+	let cancel = CancellationToken::new();
+	let run = Box::pin(resume_recorded(request, &data_dir, ctx, exec_policy, texts, &cancel));
+	let outcome = until_stopped(&cancel, run).await?.into_diagnostic()?;
 	match outcome {
 		ResumeOutcome::Resumed { workflow, journal, exit, .. } => {
 			println!("Resumed workflow `{workflow}` from `{}`.", journal.display());

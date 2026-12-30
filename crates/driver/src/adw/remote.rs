@@ -223,6 +223,7 @@ impl ProductionAdwHost {
 						probability:  None,
 						refusal:      None,
 						facts:        Some(Box::new(super::failed_command("just", result.outcome))),
+						hint:         None,
 					});
 				},
 				Some(ExecutionEvent::Settled(Err(error))) => {

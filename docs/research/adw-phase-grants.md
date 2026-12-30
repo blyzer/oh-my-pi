@@ -1,8 +1,7 @@
 # Declared capabilities for workflow phases
 
-Status: 2026-12-29. "External agents", "Agent phases" and "A write that the kernel denies" are built; everything
-else is a proposal. It follows the owner's decision of the
-same day:
+Status: 2026-12-30. Built, except "Other places where omp starts programs" and "Open choices". It follows the owner's
+decision of 2026-12-29:
 
 > Sandbox all command and agent phases immediately. Introduce declarative, typed, phase-scoped capability
 > requirements and workflow-level preflight approvals. Do not automatically escalate permissions or silently execute
@@ -88,15 +87,16 @@ kernel denies the write and tells the program alone, on Linux and on macOS. omp 
 any other: `on_reject = "correct"` runs the upstream agent again, which costs a model turn and cannot repair it. The
 path policy does keep a record, but only of what omp's own shell opens, such as a redirection, and that is a refusal
 already. So the run prints a hint: what the program reported, that it can be wrong, and that another attempt does not
-help if it is right. Until the declaration below exists, leave such steps out of a workflow or halt on their rejection.
+help if it is right. Where a declaration (below) would open it, the run also prints that line, for the user alone. A
+model does not get it, neither as feedback nor from the journal: it could widen its own sandbox.
 
-## What a phase needs and does not get
+## What a phase needs and does not get by itself
 
 Measured with a real `omp` and default settings: `cargo check`, `cargo test`, `make`, writes to `/tmp` and
 `venv --without-pip` pass. Refused: `git commit` (`.git/index.lock`), `git push` to a repository outside the project,
 `cargo fetch` (network) and `npm install` (`~/.npm`, macOS only). Docker and Podman were not measured.
 
-## Declaration
+## Declaration (built)
 
 `requires` cannot carry this. It is a ceiling: the phase refuses a host that permits more (`adw/src/profile.rs:98`,
 `adw/src/run.rs:323`). A second key widens the sandbox for one phase:
@@ -114,19 +114,59 @@ needs.cache = ["cargo", "npm"]         # named tool caches
 
 - An unknown key or tool name is an error, as for every phase key today (`FilePhase`, `driver/src/adw/definition.rs:392`).
 - `needs` wider than the phase's own `requires` is an error when the file loads.
-- **write:** a path in the project's protected directories, the home directory itself, `/`, and omp's own configuration,
-  state and credentials are never accepted.
-- **git:** opens the repository's git directory, which every writable root protects today (`envd/src/exec_sandbox.rs:43`),
-  except whatever makes a later git command run a program: `hooks`, `config`, `config.worktree`, `info/attributes`, and
-  the same files of submodules and linked worktrees. It gives no network and no credentials, so a push also needs its
-  host, and a push with a key stays refused.
+- **write:** a path in the project's protected directories, the home directory itself, `/`, omp's own configuration,
+  state and credentials, and the user's `~/.cargo` and `~/.npm` are never accepted. The question names every repository
+  that lies in the directory, because the phase could change its hooks and settings. A repository that appears there
+  after the answer is not named.
+- **git:** the phase commits in a repository of its own, and omp imports the commits; see the next section. It gives no
+  network and no credentials, so a push also needs its host, and a push with a key stays refused.
 - **cache:** a directory for each project in omp's state, passed through `CARGO_HOME` or `npm_config_cache`. The shared
   `~/.cargo` and `~/.npm` stay closed for writing: a phase that could write there could change what the user's own
   builds run later.
 - **No capability** for a container socket (it amounts to control of the host), for reading a denied path, or for
   running without a sandbox.
 
-## Preflight
+## Commits (built)
+
+The project's `.git` stays closed to every phase. Opening a part of it does not work: the index, an object or an
+unfinished rebase can make a later git command run a program, so omp would have to look for that after the phase. A
+process that outlives the phase plants it after the look, and an omp that is killed never looks.
+
+So a phase with `needs.git` gets a second git directory in omp's state, through `GIT_DIR`
+(`vcs/src/git/private.rs`, `driver/src/adw/git_hold.rs`). It has its own `HEAD`, index, refs and new objects, reads the
+older objects from the real one, and includes the real settings by reference. The repository's hooks run as usual, in
+the sandbox of the phase. When the phase ends:
+
+1. omp copies what says what was committed, follows no link, and takes no settings from there.
+2. It writes each new object again in a place that the phase cannot write. That gives the object's true name.
+3. It judges the result, and only then changes the real repository. A survivor cannot change what was judged.
+
+**What omp imports:** commits, new tags, new branches, branches that moved forward, a switch to another branch, and the
+index. Of the index it takes names and content, not the flags that hide a change.
+
+**What it refuses, as a whole:** a new submodule in any new commit or in the index; a file name such as `.git`; a
+deleted or rewritten branch; a moved tag; any other kind of ref, such as a stash or a replacement; a branch that is
+checked out in another worktree; an unfinished merge or rebase; files for Git LFS; a missing or damaged object; and
+anything that the user changed in the meantime. The run then stops with the reason. The commits are lost; the files in
+the project are as the phase left them. A phase may amend or rebase commits that it made itself.
+
+**When omp stops or is killed**, nothing is imported, and the next phase starts from a new directory. `omp adw run` and
+`omp adw resume` handle INT, TERM and HUP: they end the phase and write to the journal that the run was cancelled.
+
+**Limits:**
+
+- `GIT_DIR` holds for every git command of the phase. One that works in another repository (`git -C other`, `git init`
+  elsewhere, a test suite that makes repositories) must unset it. `git clone` works.
+- A repository with a reftable, with conflicts in its index or in the middle of a merge or rebase is refused before the
+  phase. So is a second run in the project while a phase commits.
+- The import writes the index before the branches. A git command of the user in that instant can make the second step
+  fail; the commits then count as refused, and their files stay staged.
+- A submodule that the user already has is not closed: a phase, like any sandboxed session, can write in its checkout,
+  and also replace its `.git` there. This is older than `needs.git` and not solved here.
+- omp does not follow a process that leaves its process group. Until it ends, it keeps what its phase was granted,
+  `needs.write` and `needs.network` included. It cannot reach the repository or a later phase's directory.
+
+## Preflight (built)
 
 1. Before the first phase, omp shows all phases with their command, `needs` and `requires`. One answer covers the
    workflow; there is no partial approval.
@@ -139,22 +179,7 @@ needs.cache = ["cargo", "npm"]         # named tool caches
    key to add. A resumed run uses the recorded grant, and stops if the file changed.
 5. The journal's start record gets the digest and the granted capabilities of each phase.
 
-## What exists and what is new
-
-| Part | Exists | New |
-|---|---|---|
-| Digest of the workflow | `RunStart.workflow_digest`; resume refuses another (`journal/src/runlog.rs:520`) | nothing |
-| Workspace trust covers workflow files | `ext/src/workspace_trust/inventory.rs:748` | trust stays necessary, and is not a grant |
-| Approval bound to what was shown | `app/src/chat_trust.rs:74` | the same for the preflight; a form without a terminal |
-| Stored grants | `GrantsFile` (`ext/src/trust.rs`) | a kind for workflow capabilities |
-| Sandbox for one command | `ExecSandbox::compile` (`envd/src/exec_sandbox.rs:594`), one policy for the host | a policy for one session, built from settings plus grant |
-| Refusal as data | `omp_exec::Refusal`, `CapabilityRefusal` in the journal | the name of the key to add |
-
-Large parts: the policy for one session, and git on Linux. Bubblewrap can only cover a path that exists, so a missing
-`config.worktree` or `hooks` directory must be created or covered in another way first. Three slices, each useful
-alone: write roots and hosts with the preflight; git; caches.
-
-## Other places where omp starts programs
+## Other places where omp starts programs (proposal)
 
 | Entry point | Today | Proposal |
 |---|---|---|
@@ -173,4 +198,3 @@ Not traced yet: extension commands. Extension hosts that a workflow loads are al
 
 - Whether commit hooks move into the sandbox in the first slice. It closes a real gap and will break hooks that write
   outside the project.
-- Whether the cache for each project is acceptable, since the first build of a project downloads everything again.

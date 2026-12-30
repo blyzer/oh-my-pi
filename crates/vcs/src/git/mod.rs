@@ -13,6 +13,7 @@ mod diff;
 mod mutate;
 mod open;
 mod patch;
+mod private;
 mod read;
 use std::{
 	path::{Path, PathBuf},
@@ -25,6 +26,7 @@ pub use cli::{
 };
 pub use mutate::detach_git_dir;
 pub use patch::{join_patches, validate_hunk_selections};
+pub use private::{PrivateError, PrivateRepo};
 
 use crate::{
 	error::{Error, Result},

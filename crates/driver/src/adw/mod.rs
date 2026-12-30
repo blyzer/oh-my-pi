@@ -17,6 +17,7 @@ pub mod evidence;
 #[cfg(test)]
 mod evidence_tests;
 pub mod failpoint;
+pub mod git_hold;
 pub mod independence;
 pub mod key_provider;
 pub mod legacy;
@@ -91,6 +92,10 @@ pub struct PhaseResult {
 	/// [`FailureFacts::correction`] gives one, `feedback` is that sentence and
 	/// no free text.
 	pub facts:        Option<Box<FailureFacts>>,
+	/// What the user could change in the workflow file, for the user alone. A
+	/// model that reads it could widen its own sandbox, so it is neither
+	/// feedback nor in the journal.
+	pub hint:         Option<Str>,
 }
 
 /// A command or an external agent that its host refuses to start.
@@ -132,6 +137,8 @@ pub struct PhaseRecord {
 	/// output, a reviewer's reason). Empty when the host stopped before
 	/// producing a result.
 	pub feedback:            Str,
+	/// As [`PhaseResult::hint`].
+	pub hint:                Option<Str>,
 	/// What confined the attempt. Absent when none was dispatched, and for an
 	/// attempt from a journal that does not record it: it is not known to have
 	/// been confined.
@@ -798,6 +805,7 @@ async fn drive<H: AdwHost>(
 					},
 					decision: describe(&outcome),
 					feedback,
+					hint: result.hint,
 					confinement: Some(confinement),
 					unconfined_programs,
 				});
@@ -936,6 +944,7 @@ fn not_verified_again(gates: &[Str]) -> PhaseResult {
 		probability:  None,
 		refusal:      None,
 		facts:        Some(Box::new(facts)),
+		hint:         None,
 	}
 }
 
@@ -1078,6 +1087,7 @@ async fn host_failed<E: StdError + 'static>(
 		attempt,
 		status: PhaseStatus::Failed,
 		decision: Str::new_static("failed"),
+		hint: None,
 		feedback: Str::default(),
 		confinement,
 		unconfined_programs: unconfined_programs.unwrap_or_default(),
@@ -1192,6 +1202,7 @@ mod tests {
 				probability:  None,
 				refusal:      None,
 				facts:        None,
+				hint:         None,
 			}))
 		}
 	}
@@ -1283,6 +1294,7 @@ mod tests {
 			attempt:             1,
 			status:              PhaseStatus::Failed,
 			decision:            Str::new_static("failed"),
+			hint:                None,
 			feedback:            Str::default(),
 			confinement:         Some(Confinement::UnverifiedExternal),
 			unconfined_programs: Vec::new(),
@@ -1445,6 +1457,7 @@ mod tests {
 				probability:  None,
 				refusal:      None,
 				facts:        None,
+				hint:         None,
 			}))
 		}
 	}
@@ -1648,6 +1661,7 @@ mod tests {
 				probability:  None,
 				refusal:      None,
 				facts:        None,
+				hint:         None,
 			}))
 		}
 	}
@@ -2139,6 +2153,7 @@ depends_on = ["build"]
 				probability:  None,
 				refusal:      None,
 				facts:        None,
+				hint:         None,
 			}))
 		}
 	}

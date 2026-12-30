@@ -548,8 +548,11 @@ fn a_commit_is_granted_in_one_repository() {
 	assert_eq!(from_record(&recorded(&granted)), granted, "the journal keeps all of it");
 	assert!(
 		sandbox_grant(&granted[0], None, Path::new("/caches")).is_empty(),
-		"nothing opens without a hold on the repository"
+		"nothing opens without a private repository"
 	);
+	let grant = sandbox_grant(&granted[0], Some(Path::new("/private")), Path::new("/caches"));
+	assert_eq!(grant.write, [PathBuf::from("/private")], "the project's own stays closed");
+	assert_eq!(grant.env, [(Str::new_static("GIT_DIR"), Str::new_static("/private"))]);
 
 	let phase = &definition.workflow().phases()[0];
 	let refused = || preflight.check(phase, &granted).expect("check").is_some();
@@ -705,4 +708,75 @@ fn a_refused_write_to_the_users_cache_names_its_key() {
 		assert_eq!(key(".npm").as_deref(), Some("needs.cache = [\"npm\"]"), "exists {exists}");
 		assert_eq!(key(".npmrc"), None, "exists {exists}");
 	}
+}
+
+/// The question names the repositories in a granted directory, because a phase
+/// that can write there decides what git runs in them.
+#[test]
+fn the_question_names_every_repository_in_a_granted_directory() {
+	let tree = Tree::new();
+	let dist = tree.work().join("dist");
+	fs::create_dir_all(dist.join("plain/deep")).expect("directory");
+	let question = |tree: &Tree| {
+		let definition = tree.needing("../dist");
+		let places = tree.places();
+		let shown = Cell::new(String::new());
+		let asked = Preflight { definition: &definition, places: &places }.authorize(Some(
+			|question: &str| {
+				shown.set(question.to_owned());
+				Ok(false)
+			},
+		));
+		assert!(matches!(asked, Err(CapabilityError::Declined)));
+		shown.take()
+	};
+	assert!(!question(&tree).contains("in the repository"), "control");
+	let checkout = dist.join("deep/checkout");
+	let linked = dist.join("linked");
+	for directory in [&checkout, &linked] {
+		fs::create_dir_all(directory).expect("directory");
+	}
+	git(&checkout, &["init", "-q"]);
+	git(&dist, &["init", "-q", "--bare", "bare"]);
+	fs::write(linked.join(".git"), "gitdir: /elsewhere\n").expect("pointer");
+	let shown = question(&tree);
+	for repository in [&checkout, &linked, &dist.join("bare")] {
+		let line = format!("in the repository {}\n", repository.display());
+		assert_eq!(shown.matches(&line).count(), 1, "{shown}");
+	}
+}
+
+/// `needs.write` cannot open the user's own tool caches, where they usually
+/// lie or where a variable puts them.
+#[test]
+fn the_users_own_tool_caches_are_never_granted() {
+	let tree = Tree::new();
+	let moved = tree.work().join("moved");
+	for directory in [
+		tree.home.join(".cargo/registry"),
+		tree.home.join(".npm/_cacache"),
+		tree.home.join(".free"),
+		moved.join("cargo/registry"),
+	] {
+		fs::create_dir_all(directory).expect("directory");
+	}
+	// SAFETY: nextest isolates tests by process; nothing else reads this.
+	unsafe {
+		std::env::set_var("CARGO_HOME", moved.join("cargo"));
+	}
+	for closed in [
+		tree.home.join(".cargo"),
+		tree.home.join(".cargo/registry"),
+		tree.home.join(".npm"),
+		tree.home.join(".npm/_cacache"),
+		moved.join("cargo/registry"),
+		moved.clone(),
+	] {
+		let declared = closed.to_str().expect("UTF-8");
+		let refused = refusals(tree.authorize(&tree.needing(declared), Some(true)));
+		assert!(refused[0].refused.text.contains("use needs.cache"), "{declared}: {refused:?}");
+	}
+	let open = tree.home.join(".free");
+	let open = open.to_str().expect("UTF-8");
+	assert!(tree.authorize(&tree.needing(open), Some(true)).is_ok(), "control");
 }

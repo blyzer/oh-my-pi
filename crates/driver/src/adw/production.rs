@@ -30,7 +30,6 @@ use omp_envd::{
 	exec_settings::{
 		ExecSandboxMode, NetworkConfinement, SV_SANDBOX_MODE, SandboxGrant, network_confinement,
 	},
-	git_access::GitHold,
 };
 use omp_exec::{
 	BackendId, Eligibility, EnvEntry, ExecHost as _, ExecutionBackend, ExecutionError,
@@ -61,6 +60,7 @@ use tokio_util::sync::CancellationToken;
 use super::{
 	AdwHost, PhaseResult, PhaseSpec, RefusedCommand, WorkflowDefinition, bounds_network,
 	capabilities::{self, Places, Preflight},
+	git_hold::GitHold,
 	independence,
 	key_provider::KeyProvider,
 	needs_isolation,
@@ -343,6 +343,7 @@ impl ProductionAdwHost {
 					probability: None,
 					refusal: None,
 					facts,
+					hint:         None,
 				})
 			},
 			Err(_) => {
@@ -362,6 +363,7 @@ impl ProductionAdwHost {
 						host: Some(HostCause::VerificationIncomplete),
 						..FailureFacts::default()
 					})),
+					hint:         None,
 				})
 			},
 		}
@@ -534,13 +536,13 @@ impl ProductionAdwHost {
 	async fn granted_environment(
 		&self,
 		held: &PhaseCapabilities,
-		hold: Option<&GitHold>,
+		private: Option<&Path>,
 	) -> Result<omp_envd::ProjectEnvironment, ProductionError> {
 		let state_dir = omp_env::project_state::directory(&self.data_dir, &self.root)?;
 		fs::create_dir_all(&state_dir)?;
 		let mut options = attach_options(&self.root, &self.ctx, self.workspace_trust.trust());
 		options.bridges.selected_roster = Some(omp_tools::roster::SelectedRoster::confined());
-		options.bridges.sandbox_grant = self.sandbox_grant(held, hold)?;
+		options.bridges.sandbox_grant = self.sandbox_grant(held, private)?;
 		Ok(omp_envd::ProjectEnvironment::attach(&self.root, &state_dir, options).await?)
 	}
 
@@ -550,7 +552,7 @@ impl ProductionAdwHost {
 	fn sandbox_grant(
 		&self,
 		held: &PhaseCapabilities,
-		hold: Option<&GitHold>,
+		private: Option<&Path>,
 	) -> Result<SandboxGrant, ProductionError> {
 		let state_dir = omp_env::project_state::directory(&self.data_dir, &self.root)?;
 		fs::create_dir_all(&state_dir)?;
@@ -558,7 +560,7 @@ impl ProductionAdwHost {
 		for (_, directory) in capabilities::cache_directories(held, &caches) {
 			fs::create_dir_all(directory)?;
 		}
-		Ok(capabilities::sandbox_grant(held, hold, &caches))
+		Ok(capabilities::sandbox_grant(held, private, &caches))
 	}
 
 	/// Prepares the repository for a phase that may commit, before its sandbox
@@ -579,6 +581,7 @@ impl ProductionAdwHost {
 				// lintx-allow: error-format the refusal is shown as text
 				text:     sf!("it needs git, but {error}"),
 				guidance: None,
+				text:    sf!("it needs git, but {error}"),
 			}))
 	}
 
@@ -664,7 +667,7 @@ impl ProductionAdwHost {
 		correction: Option<&Str>,
 		phase: &Phase,
 		held: Option<&PhaseCapabilities>,
-		hold: Option<&GitHold>,
+		private: Option<&Path>,
 		cancel: &CancellationToken,
 	) -> Result<(Str, Option<Str>), ProductionError> {
 		let (model, model_override) = self.model_phase_selector_for(phase.kind);
@@ -678,7 +681,7 @@ impl ProductionAdwHost {
 				offline: bounds_network(phase.requires),
 				withheld: holds_judge_text(phase.kind, correction),
 				sandbox_grant: held
-					.map(|held| self.sandbox_grant(held, hold))
+					.map(|held| self.sandbox_grant(held, private))
 					.transpose()?
 					.unwrap_or_default(),
 				..child_kernel_options(&self.workspace_trust, model_override)
@@ -695,9 +698,6 @@ impl ProductionAdwHost {
 				omp_agent::RunControl::new(cancel.clone(), None),
 			)
 			.await;
-		if let Some(hold) = hold {
-			end_all(kernel.inference().environment(), hold).await;
-		}
 		Ok((outcome?.assistant_text, dispatched))
 	}
 
@@ -917,8 +917,9 @@ impl ProductionAdwHost {
 			Ok(hold) => hold,
 			Err(refused) => return Ok(unstarted(refused)),
 		};
+		let directory = hold.as_ref().map(GitHold::directory);
 		let private = match held {
-			Some(held) => Some(self.granted_environment(held, hold.as_ref()).await?),
+			Some(held) => Some(self.granted_environment(held, directory.as_deref()).await?),
 			None => None,
 		};
 		let result =
@@ -927,10 +928,11 @@ impl ProductionAdwHost {
 		let Some(hold) = hold else {
 			return result;
 		};
-		if let Some(private) = private {
-			end_all(&private, &hold).await;
-		}
-		released(hold).map_or(result, |refused| Ok(unstarted(refused)))
+		// Ends the sandbox and what still runs in it.
+		drop(private);
+		imported(hold, cancel)
+			.await
+			.map_or(result, |refused| Ok(unstarted(refused)))
 	}
 
 	#[allow(clippy::too_many_arguments, reason = "one command with what its phase was granted")]
@@ -1042,6 +1044,7 @@ impl ProductionAdwHost {
 					probability:  None,
 					refusal:      None,
 					facts:        None,
+					hint:         None,
 				});
 			},
 			Err(error) => return Err(ProductionError::Execution(error)),
@@ -1072,7 +1075,7 @@ impl ProductionAdwHost {
 								reason: None,
 								criteria: None,
 								confidence: None,
-								probability: None, refusal: None, facts: Some(Box::new(FailureFacts { host: Some(HostCause::Cancelled), ..FailureFacts::default() })), });
+								probability: None, refusal: None, facts: Some(Box::new(FailureFacts { host: Some(HostCause::Cancelled), ..FailureFacts::default() })), hint: None, });
 					 },
 				 };
 			match event {
@@ -1095,6 +1098,7 @@ impl ProductionAdwHost {
 						probability:  None,
 						refusal:      None,
 						facts:        None,
+						hint:         None,
 					});
 				},
 				Some(ExecutionEvent::Settled(Ok(result))) => {
@@ -1102,20 +1106,18 @@ impl ProductionAdwHost {
 						StrMut::new(format!("`{binary}` ended with {:?}\n", result.outcome));
 					feedback.push_str(&String::from_utf8_lossy(&stdout));
 					feedback.push_str(&String::from_utf8_lossy(&stderr));
-					if let Some(key) = [&stderr, &stdout]
+					let hint = [&stderr, &stdout]
 						.into_iter()
 						.find_map(|output| omp_exec_local::reported_refusal(output))
 						.and_then(|path| self.places().write_key(Path::new(path)))
-					{
-						feedback.push_str("If it is right: ");
-						feedback.push_str(&crate::refusal::declare(&key));
-						feedback.push_str("\n");
-					}
+						.map(|key| {
+							sf!("If the report of `{binary}` is right: {}", crate::refusal::declare(&key))
+						});
 					return Ok(PhaseResult {
-						accepted:     false,
-						feedback:     feedback.freeze(),
-						verdict:      None,
-						independent:  None,
+						accepted: false,
+						feedback: feedback.freeze(),
+						verdict: None,
+						independent: None,
 						independence: None,
 						reason:       None,
 						criteria:     None,
@@ -1123,6 +1125,7 @@ impl ProductionAdwHost {
 						probability:  None,
 						refusal:      None,
 						facts:        Some(Box::new(super::failed_command(binary, result.outcome))),
+						hint:         hint,
 					});
 				},
 				Some(ExecutionEvent::Settled(Err(ExecutionError::Refused { refusal }))) => {
@@ -1142,14 +1145,6 @@ impl ProductionAdwHost {
 	}
 }
 
-/// Ends every process of a phase that may commit, before omp looks at the
-/// repository.
-async fn end_all(environment: &omp_envd::ProjectEnvironment, hold: &GitHold) {
-	if !environment.exec_host().end_all().await {
-		hold.outlived();
-	}
-}
-
 fn git_refusal(target: &Path) -> CapabilityRefusal {
 	CapabilityRefusal {
 		capability:  Str::new_static("git"),
@@ -1159,26 +1154,27 @@ fn git_refusal(target: &Path) -> CapabilityRefusal {
 	}
 }
 
-/// Gives the repository back after a phase. Returns the refusal of a phase that
-/// left something behind which would run a program later.
-fn released(hold: GitHold) -> Option<RefusedCommand> {
-	let seized = hold.settle();
-	let first = seized.first()?;
-	let mut text = StrMut::new(
-		"the phase left something in the repository that would make a later git command run a 		 \
-		 program. omp took it back, but not out of commits that the phase made: look at them before 		 \
-		 you use them.",
-	);
-	for seized in &seized {
-		text.push_str(&sf!("\n  {}: {}", seized.path.display(), seized.why));
-		if let Some(aside) = &seized.moved_to {
-			text.push_str(&sf!("; now {}", aside.display()));
-		}
+/// Imports what a phase committed, unless the user stopped it. Returns the
+/// refusal of a phase that left more than that.
+async fn imported(hold: GitHold, cancel: &CancellationToken) -> Option<RefusedCommand> {
+	if cancel.is_cancelled() {
+		return None;
 	}
+	let granted = hold.granted().to_path_buf();
+	let problem = match tokio::task::spawn_blocking(move || hold.import()).await {
+		Ok(Ok(())) => return None,
+		// lintx-allow: error-format the refusal is shown as text
+		Ok(Err(error)) => sf!("{error}"),
+		// lintx-allow: error-format the refusal is shown as text
+		Err(error) => sf!("{error}"),
+	};
 	Some(RefusedCommand {
-		refusal:  git_refusal(&first.path),
-		text:     text.freeze(),
-		guidance: None,
+		refusal: git_refusal(&granted),
+		text:    sf!(
+				"omp does not take over what the phase committed: {problem}.\nThe commits, branches \
+				 and 			 staged files of the project are as before the phase. The files are as the \
+				 phase left them."
+			),
 	})
 }
 
@@ -1199,6 +1195,7 @@ fn unstarted(refused: RefusedCommand) -> PhaseResult {
 		probability:  None,
 		refusal:      Some(refused.refusal),
 		facts:        Some(Box::new(FailureFacts { guidance, ..FailureFacts::default() })),
+		hint:         None,
 	}
 }
 
@@ -1220,6 +1217,7 @@ fn refused(binary: &str, refusal: &omp_exec::Refusal, stdout: &[u8], stderr: &[u
 			guidance: Some(crate::refusal::guidance(refusal)),
 			..FailureFacts::default()
 		})),
+		hint:         None,
 	}
 }
 
@@ -1504,7 +1502,7 @@ impl AdwHost for ProductionAdwHost {
 			let refusal = match shared.command_refusal() {
 				Some(refusal) => Some(refusal),
 				None => self
-					.granted_environment(held, hold.as_ref())
+					.granted_environment(held, hold.as_ref().map(GitHold::directory).as_deref())
 					.await?
 					.exec_host()
 					.command_refusal(),
@@ -1564,7 +1562,7 @@ impl AdwHost for ProductionAdwHost {
 						{
 							Ok(answer) => (answer, None),
 							Err(refused) => return Ok(unstarted(refused)),
-						}
+							Err(refused) => return Ok(unstarted(refused)),
 					},
 					// `native` names the same path (ADR 0052 D5).
 					None => {
@@ -1578,16 +1576,13 @@ impl AdwHost for ProductionAdwHost {
 							Ok(hold) => hold,
 							Err(refused) => return Ok(unstarted(refused)),
 						};
-						let answer = Box::pin(self.run_child(
-							prompt,
-							correction,
-							phase,
-							held,
-							hold.as_ref(),
-							cancel,
-						))
-						.await;
-						if let Some(refused) = hold.and_then(released) {
+						let private = hold.as_ref().map(GitHold::directory);
+						let answer =
+							Box::pin(self.run_child(prompt, phase, held, private.as_deref(), cancel))
+								.await;
+						if let Some(hold) = hold
+							&& let Some(refused) = imported(hold, cancel).await
+						{
 							return Ok(unstarted(refused));
 						}
 						answer?
@@ -1741,6 +1736,7 @@ fn judge(kind: PhaseKind, answer: &str) -> PhaseResult {
 			probability:  None,
 			refusal:      None,
 			facts:        None,
+			hint:         None,
 		};
 	}
 	verdict::settle(answer, &[])
@@ -1766,6 +1762,7 @@ fn judge_delegated(kind: PhaseKind, answer: &str) -> PhaseResult {
 				host: Some(HostCause::NoResult),
 				..FailureFacts::default()
 			})),
+			hint:         None,
 		};
 	}
 	judge(kind, answer)
@@ -1830,11 +1827,11 @@ fn judge_with_verification(
 					probability:  None,
 					refusal:      None,
 					facts:        None,
+					hint:         None,
 				},
 				GateVerdict::Fail | GateVerdict::Inconclusive => {
 					rejected_by_gates(gate_facts(&assessment))
 				},
-			},
 			Err(error) => rejected_by_gates(not_evaluable(&error)),
 		};
 	}
@@ -1861,6 +1858,7 @@ fn judge_with_verification(
 			probability:  None,
 			refusal:      None,
 			facts:        None,
+			hint:         None,
 		};
 	}
 
@@ -1883,6 +1881,7 @@ fn judge_with_verification(
 			host: Some(HostCause::NoEvidence),
 			..FailureFacts::default()
 		})),
+		hint:         None,
 	}
 }
 
@@ -1901,6 +1900,7 @@ fn rejected_by_gates(facts: FailureFacts) -> PhaseResult {
 		probability:  None,
 		refusal:      None,
 		facts:        Some(Box::new(facts)),
+		hint:         None,
 	}
 }
 
@@ -2504,6 +2504,7 @@ requires = { network = "disabled" }
 				probability:  None,
 				refusal:      None,
 				facts:        None,
+				hint:         None,
 			},
 			Err(error) => panic!("dispatch: {error:?}"),
 		}

@@ -19,12 +19,9 @@ use std::{
 
 use omp_adw::{Phase, Requirement, ToolCache, WriteScope};
 use omp_core::{Str, StrMut, sf};
-use omp_envd::{
-	exec_settings::{
-		SV_SANDBOX_WRITABLE_ROOTS, SandboxGrant, canonical_protected_location, protected_write_paths,
-		refuse_protected_write,
-	},
-	git_access::{GitAccess, GitAccessError, GitHold},
+use omp_envd::exec_settings::{
+	SV_SANDBOX_WRITABLE_ROOTS, SandboxGrant, canonical_protected_location, protected_write_paths,
+	refuse_protected_write,
 };
 use omp_exec::{MissingCapability, Refusal};
 use omp_ext::{
@@ -36,7 +33,10 @@ use omp_ext::{
 };
 use omp_journal::runlog::{CapabilityRefusal, GrantedPhase};
 
-use super::{PhaseSpec, RefusedCommand, WorkflowDefinition};
+use super::{
+	PhaseSpec, RefusedCommand, WorkflowDefinition,
+	git_hold::{GitPlace, GitPlaceError},
+};
 use crate::discovery::protected::{
 	ProtectedLocationError, check_not_group_or_other_writable, check_protected_location,
 	exec_writable_roots,
@@ -52,6 +52,12 @@ const SYSTEM_DIRECTORIES: [&str; 5] = ["/dev", "/proc", "/sys", "/run", "/var/ru
 
 /// How much of a model phase's prompt the preflight shows.
 const SHOWN_PROMPT_CHARS: usize = 160;
+
+/// How many repositories in one granted directory the preflight names.
+const SHOWN_REPOSITORIES: usize = 10;
+
+/// How many entries of a granted directory the preflight looks at.
+const SEARCHED_ENTRIES: usize = 500_000;
 
 /// One phase that may not run, and why.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -114,7 +120,7 @@ enum DirectoryError {
 	#[error("{rule}; no workflow can be granted it")]
 	Never { rule: &'static str },
 	#[error(transparent)]
-	Git(#[from] GitAccessError),
+	Git(#[from] GitPlaceError),
 	#[error(
 		"it leads to {}, outside the project, but the phase requires write = \"workspace-write\"",
 		canonical.display()
@@ -166,9 +172,16 @@ impl Places {
 			.map(|root| PathBuf::from(root.as_str()))
 			.collect::<Vec<_>>();
 		let home = omp_core::dirs::home_dir().unwrap_or_default();
-		let cargo = std::env::var_os("CARGO_HOME").map_or_else(|| home.join(".cargo"), PathBuf::from);
-		let shared = [(ToolCache::Cargo, cargo), (ToolCache::Npm, home.join(".npm"))]
+		let moved = [
+			(ToolCache::Cargo, "CARGO_HOME"),
+			(ToolCache::Npm, "npm_config_cache"),
+			(ToolCache::Npm, "NPM_CONFIG_CACHE"),
+		]
+		.into_iter()
+		.filter_map(|(tool, name)| Some((tool, PathBuf::from(std::env::var_os(name)?))));
+		let shared = [(ToolCache::Cargo, home.join(".cargo")), (ToolCache::Npm, home.join(".npm"))]
 			.into_iter()
+			.chain(moved)
 			.filter(|(_, path)| path.is_absolute())
 			.map(|(tool, path)| (tool, canonical_protected_location(&path).unwrap_or(path)))
 			.collect();
@@ -209,13 +222,22 @@ impl Places {
 		{
 			return Some("it belongs to omp, git or the system, or holds something that does");
 		}
+		if self
+			.shared
+			.iter()
+			.any(|(_, shared)| overlaps(std::slice::from_ref(shared), path))
+		{
+			return Some(
+				"your own builds run what lies in the cache of cargo or npm there; use needs.cache",
+			);
+		}
 		None
 	}
 
 	/// Finds the git directory that a phase with `needs.git` commits in.
 	fn resolve_git(&self, requires: Requirement) -> Result<PathBuf, DirectoryError> {
-		let access = GitAccess::of(&self.root)?;
-		for path in access.open() {
+		let place = GitPlace::of(&self.root)?;
+		for path in [&place.directory, &place.common] {
 			if path.to_str().is_none() {
 				return Err(DirectoryError::NotUtf8);
 			}
@@ -229,7 +251,7 @@ impl Places {
 				return Err(DirectoryError::OutsideProject { canonical: path.clone() });
 			}
 		}
-		Ok(access.directory().to_path_buf())
+		Ok(place.directory)
 	}
 
 	/// Resolves one declared directory to the one that the user is asked about.
@@ -346,7 +368,7 @@ impl Places {
 		// What lies in a protected directory of the project stays closed also
 		// when the directory above it is granted.
 		let target = directory.join(path.file_name()?);
-		if GitAccess::of(&self.root).is_ok_and(|git| git.opens(&target))
+		if GitPlace::of(&self.root).is_ok_and(|git| git.commits_to(&target))
 			&& self.resolve_git(Requirement::default()).is_ok()
 		{
 			return Some(Str::new_static("needs.git = true"));
@@ -364,6 +386,54 @@ impl Places {
 		let directory = toml::Value::String(directory.to_str()?.to_owned());
 		Some(sf!("needs.write = [{directory}]"))
 	}
+}
+
+/// The lines of the question about repositories in the granted directory
+/// `path`. Git runs programs that their settings and hooks name, so a phase
+/// that can write there decides what the user's next git command runs. The
+/// sandbox closes only the `.git` of `path` itself.
+fn nested_repositories(path: &Path) -> String {
+	let mut found = Vec::new();
+	let mut open = vec![path.to_path_buf()];
+	let mut left = SEARCHED_ENTRIES;
+	'search: while let Some(directory) = open.pop() {
+		let bare = ["HEAD", "objects", "refs"]
+			.iter()
+			.all(|name| directory.join(name).exists());
+		if bare || (directory != path && fs::symlink_metadata(directory.join(".git")).is_ok()) {
+			found.push(directory.clone());
+		}
+		if bare {
+			continue;
+		}
+		for entry in fs::read_dir(&directory).into_iter().flatten().flatten() {
+			if left == 0 {
+				break 'search;
+			}
+			left -= 1;
+			if entry.file_type().is_ok_and(|kind| kind.is_dir()) && entry.file_name() != ".git" {
+				open.push(entry.path());
+			}
+		}
+	}
+	found.sort();
+	let mut lines = String::new();
+	for repository in found.iter().take(SHOWN_REPOSITORIES) {
+		let _ = writeln!(
+			lines,
+			"      and so change what git runs for you in the repository {}",
+			shown(&repository.to_string_lossy(), usize::MAX)
+		);
+	}
+	if found.len() > SHOWN_REPOSITORIES {
+		let more = found.len() - SHOWN_REPOSITORIES;
+		let _ = writeln!(lines, "      and in {more} more repositories there");
+	}
+	if left == 0 {
+		lines
+			.push_str("      there can be more repositories: the directory is too large to search\n");
+	}
+	lines
 }
 
 /// Whether `path` lies in one of the `owned` places or holds one.
@@ -580,8 +650,9 @@ impl Preflight<'_> {
 			match held {
 				Some(held) => {
 					for path in &held.write {
-						let path = shown(&path.to_string_lossy(), usize::MAX);
-						let _ = writeln!(question, "    may write in {path}");
+						let name = shown(&path.to_string_lossy(), usize::MAX);
+						let _ = writeln!(question, "    may write in {name}");
+						question.push_str(&nested_repositories(path));
 					}
 					for endpoint in &held.network {
 						let _ = writeln!(question, "    may connect to {endpoint}");
@@ -593,7 +664,8 @@ impl Preflight<'_> {
 					if let Some(git) = &held.git {
 						let _ = writeln!(
 							question,
-							"    may commit in {}, and not change its hooks or settings",
+							"    may commit in {}: omp adds its new commits, branches and tags, and no \
+							 hooks 							 or settings",
 							shown(&git.to_string_lossy(), usize::MAX)
 						);
 					}
@@ -762,13 +834,13 @@ pub fn cache_directories(held: &PhaseCapabilities, caches: &Path) -> Vec<(ToolCa
 
 /// The grant of one phase as its sandbox takes it.
 ///
-/// A phase that may commit needs the `hold` on its repository; without one the
-/// repository stays closed. The tool caches of the project lie in `caches`, see
+/// `private` is the git directory of a phase that may commit. The project's own
+/// stays closed. The tool caches of the project lie in `caches`, see
 /// [`cache_directories`].
 #[must_use]
 pub fn sandbox_grant(
 	held: &PhaseCapabilities,
-	hold: Option<&GitHold>,
+	private: Option<&Path>,
 	caches: &Path,
 ) -> SandboxGrant {
 	let caches = cache_directories(held, caches);
@@ -782,14 +854,19 @@ pub fn sandbox_grant(
 					.iter()
 					.map(move |name| (Str::new_static(name), path.clone()))
 			})
+			.chain(private.map(|path| (Str::new_static("GIT_DIR"), Str::from(path.to_string_lossy()))))
 			.collect(),
-		git:     hold.map(|hold| hold.access().clone()),
 		write:   held
 			.write
 			.iter()
 			.cloned()
 			.chain(caches.iter().map(|(_, path)| path.clone()))
+			.chain(private.map(Path::to_path_buf))
 			.collect(),
+		read_deny: private.into_iter().flat_map(|path| {
+			let parent = path.parent().expect("private phase directory");
+			[parent.join("left"), parent.join("checked")]
+		}).collect(),
 		network: held
 			.network
 			.iter()
