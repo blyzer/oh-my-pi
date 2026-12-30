@@ -325,6 +325,7 @@ fn anything_else_is_refused_as_a_whole() {
 		let fixture = Fixture::new();
 		git(&fixture.root, &["branch", "other"]);
 		git(&fixture.root, &["tag", "old"]);
+		git(&fixture.root, &["commit", "-q", "--allow-empty", "-m", "later"]);
 		let before = fixture.bytes();
 		let private = fixture.private();
 		fixture.write("file", "two\n");
