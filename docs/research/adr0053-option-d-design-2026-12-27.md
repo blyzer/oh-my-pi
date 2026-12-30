@@ -15,6 +15,8 @@ Revision 5 (2026-12-27). Section 5.1a now holds the evidence on I-8, with I-3 an
 
 Revision 8 (2026-12-29). The owner answered the retention questions of ADR 0053, and this file disagreed with his answers. On his instruction it is brought into line with ADR 0053 at commit `e8fcd76171`. Section 2c quotes his words, section 17 lists each disagreement, and section 16 lists what still needs a decision. This revision chooses nothing that his words leave open. It is not an approval, and no reviewer has read it.
 
+Revision 9 (2026-12-29). The owner answered RF-10: approvals stay disabled until this corrected design "has passed independent review". Section 2d quotes him, says where this file conflicts with his words, and what that changes. The independent review has not been made. This design is neither reviewed in its present form nor approved.
+
 ## Exposure in today's code
 
 This is independent of overrides. It existed until S1 (`2d2b412828`), which closed it for writes; the text below describes the code before that.
@@ -34,7 +36,7 @@ This is independent of overrides. It existed until S1 (`2d2b412828`), which clos
 
 ## 2. What ADR 0053 asks of this design
 
-- RF-10 option D, as the council wrote it: "Producers run under an identity or sandbox that cannot write `<data>`. File permissions then protect the store, and the principal is the OS user" (RF-10 options table, `0053:1207`).
+- RF-10 option D, as the council wrote it: "Producers run under an identity or sandbox that cannot write `<data>`. File permissions then protect the store, and the principal is the OS user" (RF-10 options table, `0053:1207`). The owner's note of 2026-12-29 rules out the last clause (section 2d).
 - The owner, second form of 2026-12-27: every disposition-changing override requires option D, and "Option D is resolved only when its design is approved, implemented, enforced and tested" (`0053:2186`). OV-9's first bullet turns that into four conditions: (1) the owner has approved the design; (2) it is built; (3) the host makes the design's check on every path that can append a `RunHalt` with `awaiting_override` or an override settle; (4) the tests that the design names pass (OV-9, first bullet, `0053:1461`).
 - Write isolation is a condition of its own and covers `<data>/adw/runs`, the per-run bundle store and `<data>/adw/override-approvals.toml`, so that the one tree `<data>/adw` names what option D protects (OV-9, write-isolation bullet, `0053:1466`).
 - "The agent cannot authorize its own override" is OV-2's rule: the approver is never a principal that an executor of the run can act as; until each dispatch records the identity the executor ran under, an executor counts as able to act as every principal, so no approver passes (OV-2, `0053:1331`; `0053:2210`). The test is `approver_the_run_can_act_as_is_refused` (`0053:1544`).
@@ -117,6 +119,27 @@ The full record is in ADR 0053, in the sections whose titles start with "Owner a
 | Journals of a newer `omp` | "Unsupported newer journals must remain untouched and ineligible for overrides in the older runtime. Do not perform destructive repair or cleanup based on an unsupported schema." | 10.4, 10.5, 10.6 |
 | Raw export | "Require explicit, revocable, trusted-user authorization for non-interactive raw evidence export." "Record export events without duplicating their payloads, and explicitly disclose externally managed retention." | 10.6 |
 | Shorten and purge | "Never extend existing deadlines, and invalidate overrides when their required evidence is shortened or removed." | 10.5, 10.6, 10.7 |
+
+## 2d. Owner answer of 2026-12-29 on RF-10
+
+He chose to keep approvals unhonored and to decide after the corrected design. His note, verbatim:
+
+> Keep RF-10 approval disabled until the corrected Option D design has passed independent review. Evaluate Option C as a subsequent strengthening mechanism using user-presence-backed signatures bound to the exact approval scope, evidence identity and expiration. OS-account identity alone must not establish human approval.
+
+**Where option D conflicts with it.** Option D, as the council wrote it, has the OS user as its principal. That cannot stand. Isolation keeps a producer from writing the store; it does not show that a person approved. With isolation alone there is nobody who can approve, so nothing can be honored. A signature that needs the presence of the user is therefore required, and not an improvement for later, before any approval counts.
+
+**Where this file already agrees.** Since revision 2 its principal is the holder of an enrolled key and not the OS user (section 9, 10.1). An unsigned row and an answer at a terminal are never approvals. The three things that he wants bound are in the signed bytes (10.3): the scope through `approval_digest`, the evidence through `evidence_digest`, the expiry through `expires_at`.
+
+**Where this file conflicts or falls short:**
+
+| Point | Conflict | Change |
+|---|---|---|
+| The place of the signatures | This file makes them a part of option D (R3, slices S4 and S5), after his words of the third form: "Require hardware-backed, operator-verified, challenge-bound approval signatures". The new note calls them option C and "subsequent". | Not settled by his words: question 8 of section 16. Either way nothing is honored without them. |
+| Presence | C-2 checked only that the operator was verified. | The host checks presence as well as verification (C-2). A verification that the authenticator remembers from before does not count. |
+| The first key | An administrator places the anchor (section 7). An administrator is an OS account too. If that act alone makes a key count as the operator's, an OS account establishes the person behind every later approval. | That is not allowed. What must come beside it is question 9. Until it is answered no first key can be enrolled. |
+| Claim approvals | RF-10 also holds back `[[adw_claim_approval]]` (ADR 0053 D5-G3). This file covers override rows only. | Claim approvals stay unhonored: question 10. |
+
+**Readings, which the owner may correct.** "Independent review" is read as a review by readers who wrote no part of this file, with one of another model provider, as ADR 0053 OV-9 asks for its own text. A passed review is not his approval; he decides after it. The switch of R4, the authorization of a raw export and the repair, shorten and purge commands rest on the OS account and a terminal. They are read as acts of a trusted user and not as the human approval that this note means, because none of them turns a rejected attempt into an accepted one; for the export he asked for "trusted-user authorization" on the same day.
 
 ## 3. Threat model
 
@@ -449,14 +472,14 @@ An approval is a signature that meets every line below. A backend is admitted on
 | # | Requirement (the owner's words in note 2) | What the host checks |
 |---|---|---|
 | C-1 | Hardware-backed: the private key was generated in hardware and cannot be exported. | The registry entry's kind, fixed at enrolment. A software key cannot be enrolled. |
-| C-2 | Operator-verified: the hardware verified the operator for this signature. | A flag inside the signed bytes where the backend has one; otherwise the key's access control, fixed at enrolment. |
+| C-2 | Operator present and verified: the hardware saw an act of the operator and verified him, both for this signature. (Presence: the owner, 2026-12-29, "user-presence-backed signatures".) | Two flags inside the signed bytes where the backend has them, presence and verification, and both must be set; otherwise the key's access control, fixed at enrolment, which must ask for each signature anew. |
 | C-3 | Challenge-bound: the signed bytes contain the host's challenge. | The host recomputes the challenge from the journal (10.3). |
 | C-4 | Trusted transaction confirmation (reading 2). The owner: "The approval key must not be usable without the confirmation screen." | The registry entry's confirmation class, fixed at enrolment (6.3). |
 | C-5 | Enrolment and revocation. | Section 7. |
 | C-6 | Expiry. The owner: "At most 24 hours". | `granted_at` is in the row and `issued_at` in the challenge, so both are signed. The 24 hours start at the earlier of the two; the approval is expired at start plus 24 hours, that instant included. Checked when the approve verb stores the row and at the readings K2 and K3 of ADR 0053 OV-1. |
 | C-7 | Replay protection. | The challenge names one attempt of one run; a row is spent once its override settle exists (OV-2, `0053:1335`); the authenticator's signature counter is recorded where it has one. |
 | C-8 | Binding to the exact attempt, evidence and policy. | The challenge covers `approval_digest`, `evidence_digest` and the policy digest (10.3). |
-| C-9 | No insecure fallback. | No backend, an unknown kind, or a failed check means nothing is honored. No software key, no password alone, no terminal answer alone. |
+| C-9 | No insecure fallback. | No backend, an unknown kind, or a failed check means nothing is honored. No software key, no password alone, no terminal answer alone, no OS account alone. |
 
 The contract has three roles, which may run on different machines: the host issues the challenge, a signing component obtains the signature, and the host verifies it. Verification needs only a public key. The authenticator kinds are a closed enum, as executors are (`crates/driver/src/delegated_host.rs:23`).
 
@@ -509,6 +532,7 @@ The verifier, the registry, the gate and the negative tests must run where no ha
 | T-3 | Each read verifies integrity and freshness, and fails closed. |
 | T-4 | Enrolment is an operator act at least as strong as an approval. A revocation needs that act and an administrator act. The owner: "Revoking a key is complete only after an administrator confirms it". |
 | T-5 | An entry holds: key id, public key, authenticator kind, access-control facts, how the authenticator verifies the operator (a typed PIN is valid only with the class `separate-device`), confirmation class, enrolment time, expiry, revocation mark. |
+| T-6 | The first key needs more than an administrator act, because an administrator is an OS account (section 2d). What comes beside it is question 9 of section 16; until it is answered no first key can be enrolled. |
 
 **Implementations evaluated.**
 
@@ -557,12 +581,12 @@ An excluded path makes its run ineligible for an override. The exclusion changes
 
 - **R1, isolation by contract.** Every execution path of the run met the override isolation profile on a proven combination (5.1). The first proven backend is Linux with Bubblewrap, on ARM64 and on AMD64. The second is a Linux guest on macOS through Virtualization.framework, after ADR 0070's V0 gate. Native macOS isolation is admitted when a backend proves the profile. Everything else fails closed. This applies only to runs that may be overridden (the owner, fourth form); ordinary runs keep their placement. The profile includes I-8, with the system-call filter on in every network mode (the owner, fourth form).
 - **R2, the protected tree.** `<data>/adw` and the registry anchor are in the owner-protected set. S1 did this for `<data>/adw` (`2d2b412828`); the anchor does not exist yet.
-- **R3, a signed approval by contract.** The row carries a signature that meets C-1 to C-9 from a key in the protected trust registry. First backends: FIDO2 with user verification, then Apple Secure Enclave with Touch ID through a signed helper. Signing happens on a separate device, or on the governed host only through an exclusive signed helper: a security key plugged into the agent's own machine is not enough, and a typed PIN counts only on a separate device (the owner, fourth form). An approval is valid for less than 24 hours from the earlier of `granted_at` and the signing request (the owner, fourth form and 2026-12-29). A TPM key is not an authenticator. An unsigned row is never honored.
+- **R3, a signed approval by contract.** The row carries a signature that meets C-1 to C-9 from a key in the protected trust registry. First backends: FIDO2 with user verification, then Apple Secure Enclave with Touch ID through a signed helper. Signing happens on a separate device, or on the governed host only through an exclusive signed helper: a security key plugged into the agent's own machine is not enough, and a typed PIN counts only on a separate device (the owner, fourth form). An approval is valid for less than 24 hours from the earlier of `granted_at` and the signing request (the owner, fourth form and 2026-12-29). A TPM key is not an authenticator. An unsigned row is never honored. An OS account, with or without a terminal, is never the proof of a person (the owner, 2026-12-29; section 2d).
 - **R4, the switch.** One operator-only switch, default off, which the owner accepted.
 
 This design is not approved. The owner, fourth form: "Not yet: isolation is unproven and no scanner has been run". I-8 stays OPEN. The probes of 2026-12-29 met its behaviour under Bubblewrap on AMD64 and, with two gaps, on ARM64, also through `omp adw run`; the route does not yet request or record the capability, and Seatbelt does not meet it (5.1a). No scanner has been run. The council answers of Q21 to Q25 inside R1 and R3 are provisional.
 
-The principal is the holder of an enrolled key, not the OS user. That keeps OV-2: executors act as the OS user, and none can act as the key holder.
+The principal is the holder of an enrolled key, not the OS user. That keeps OV-2: executors act as the OS user, and none can act as the key holder. It also departs from the council's option D, whose principal was the OS user and which the owner's note of 2026-12-29 rules out (section 2d).
 
 Reuse, as the owner instructed: the capability contract and its plan (M17), the protected set and its three enforcement points (M2 to M5), the execution backend contract and the MicroVM records (M19), Ed25519 verification and the device-key pattern (M16, M18), the closed-enum and digest-pin conventions (M13). New: the signing side of each authenticator backend and the registry.
 
@@ -693,7 +717,7 @@ Proposed adapter shape, for the ADR's author to take or leave:
 
 | Condition (OV-9, first bullet) | What meets it | State |
 |---|---|---|
-| (1) Approved | A dated owner approval of this design, or of another, recorded in ADR 0053. | Not given. This file cannot give it. |
+| (1) Approved | First an independent review of the corrected design that passes (the owner, 2026-12-29). Then a dated owner approval of this design, or of another, recorded in ADR 0053. | The review has not been made. The approval is not given, and neither the review nor this file can give it. |
 | (2) Implemented | Slices S1 to S7, on top of Slice C and the D5 and D6 work of ADR 0053. | S0, S1 and S3a are pushed; the rest is not started and has no go-ahead. |
 | (3) Enforced | The 10.5 check, failing closed, on every path that can append a `RunHalt` with `awaiting_override` or an override settle. | Not started. |
 | (4) Tested | The tests below, live, on each combination that is to be proven. A runner that is not available is recorded as not run, never as passed. | Not started. |
@@ -722,6 +746,8 @@ Isolation contract:
 Authorization contract and registry:
 
 - `assertion_without_user_verification_gives_no_override` (presence alone)
+- `os_account_alone_gives_no_override` (one case each for a row written by the operator's own account, an answer at his terminal, a file that he owns, and an administrator act with no signature)
+- `assertion_without_user_presence_gives_no_override`, `remembered_verification_gives_no_override`
 - `software_key_cannot_be_enrolled`, `key_without_a_confirmation_class_cannot_be_enrolled`, `unknown_authenticator_kind_gives_no_override`
 - `approval_for_another_evidence_digest_gives_no_override`, `approval_under_another_policy_digest_gives_no_override`
 - `approval_expires_24_hours_after_its_earlier_start` (ADR; it replaces `approval_valid_for_more_than_24_hours_is_refused` of this file), `approval_issued_in_the_future_is_refused` (one case each for `granted_at` and `issued_at`)
@@ -805,6 +831,7 @@ Checks: `just lintx`, `just clippy`, `just remote-test-pkg <pkg>`. The live test
 13. Not analysed: Windows; the relation of M8 to M2; the wire details of each authenticator backend; the guest image; remote attestation.
 14. **The retention files are not signed.** A process of the user outside the boundary can forge a retention record, remove a quarantine file or put back an older copy of the journal and the record together. Nothing in the files shows that (D6-G13 item 9). Only the write isolation protects them, and only from the paths of the run. The signed approval still binds one attempt, its evidence and its two times.
 15. **The justification leaves the host** when it is signed on a separate device. `omp` cannot delete it there (question 2 of section 16).
+16. **The first key rests on an administrator.** Whoever holds administrator rights at the first enrolment can name the key. Whatever question 9 adds, the host cannot prove which person held it that day.
 
 ## 16. Questions
 
@@ -836,7 +863,7 @@ Accepted by the owner in the third form, and no longer questions: the default-of
 
 **For the owner only, unanswered.**
 
-1. **The approval of this design, the RF-10 answer and the acceptance of a secret scanner.** The owner's answer of the fourth form: "Not yet: isolation is unproven and no scanner has been run". Recommendation: unchanged, none of the three now. What would change it: the live tests passed on each combination that is to be proven, with the capability requested and recorded on the route (5.1a); a scanner run on real evidence (section 11); and the seven decisions below. S3a is built since then.
+1. **The approval of this design, the RF-10 answer and the acceptance of a secret scanner.** The owner's answer of the fourth form: "Not yet: isolation is unproven and no scanner has been run". Recommendation: unchanged, none of the three now. What would change it: the live tests passed on each combination that is to be proven, with the capability requested and recorded on the route (5.1a); a scanner run on real evidence (section 11); and the ten decisions below. S3a is built since then. On RF-10 he answered again on 2026-12-29 (section 2d): it stays disabled until this corrected design has passed an independent review, and he decides after that. The review comes next.
 
 **Open since the answers of 2026-12-29 (revision 8).** The owner's words do not settle these. Nothing is chosen here. While one is open, the part of the design that needs it is incomplete, and overrides stay off in any case.
 
@@ -872,9 +899,25 @@ Accepted by the owner in the third form, and no longer questions: the default-of
    - B: it becomes void, and the run is no longer reported as accepted.
    - Recommendation: A for a normal revocation. A key that was misused is another case: the override itself has to be judged then, and no command for that exists.
 
+8. **Do the signatures belong to option D, or do they come after it as option C?** The third form requires them; the note of 2026-12-29 calls them "a subsequent strengthening mechanism" to evaluate. In every case no approval is honored without them.
+   - A: they stay in this design. One independent review reads isolation and signatures together. The build order is isolation first, signatures after it, and approvals stay disabled until both stand.
+   - B: this design is cut down to isolation and reviewed alone. The signatures become a design of option C that is evaluated and reviewed afterwards. A passed first review then still lets nothing be honored, because isolation names only an OS account.
+   - Recommendation: A. Only the whole path shows that no approval rests on an OS account, and "subsequent" is kept as the order of building. B is closer to the letter of the note.
+9. **What ties the first key to a person, beside the administrator act?**
+   - A: the new key signs its own enrolment record (the key, its class and the host), with presence and verification, and the operator compares the fingerprint on the signing device with the one that the administrator step shows.
+   - B: as A, and the authenticator also proves its make with a certificate of its manufacturer. That shows hardware and not a person, and which backends can do it was not checked.
+   - Recommendation: A. It proves that somebody with the key in hand was there. That this was the right person stays a trust in the administrator (section 15, item 16).
+10. **What becomes of claim approvals (`[[adw_claim_approval]]`, ADR 0053 D5-G3)?** Such a row is given before a run, for one text of a workflow. It names no evidence and has no expiry, so it cannot be bound as his note asks.
+   - A (in force): none is honored. A phase that relies on one settles `unverified`.
+   - B: a row gets a signature with presence, bound to the workflow text and an expiry. It still names no evidence, so the owner has to except it from his rule.
+   - C: a claim is approved case by case, after the attempt, when its evidence exists, with the contract of section 6.
+   - Recommendation: A now, and C if claim approvals are needed once the override path works.
+
 One more question touches 10.7 and is asked in ADR 0053, not here: whether a finished acceptance falls when its evidence is shortened or purged on purpose.
 
 ## 17. Revisions
+
+**Revision 8 to 9: the owner's answer on RF-10 (2026-12-29).** Section 2d is new. The council's principal for option D, the OS user, is named as ruled out. C-2 asks for presence beside verification, C-9 names the OS account, T-6 stops a first key that rests on an administrator alone, and questions 8 to 10 are added. Section 12 puts the independent review before the approval. Three tests are added.
 
 **Revision 7 to 8: the owner's answers of 2026-12-29.** Compared with ADR 0053 at commit `e8fcd76171`.
 

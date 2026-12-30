@@ -171,10 +171,13 @@ The rules below are the drafter's wording of that decision, and are built (`c776
    the model's calls and for a cell's calls: the caller's rules (roster, and for a nested call the
    explicit `deny`), then the hooks, then the rules again if a hook changed the call. The payload
    records the origin (`model` or `eval`).
-2. **Which hooks.** For a nested call, the approved `PreToolUse` hooks that block when they fail.
-   Advisory (`onFailure: "continue"`) and `async` hooks, every other event, and extension
-   `tool_call` hooks do not run. A mandatory hook that is missing or changed refuses the calls it
-   guards, as for a direct call.
+2. **Which hooks.** For a nested call, every hook that is fail-closed: the approved `PreToolUse`
+   hooks that block when they fail, and the extension `tool_call` subscriptions whose failure
+   policy is `DENY`. `tool_call` is fail-closed and a subscription cannot lower that, so this is
+   every extension `tool_call` hook outside the `OBSERVE` phase. Hooks that fail open
+   (`onFailure: "continue"`, `DEFER`), `async` hooks, observers and every other event do not run.
+   A mandatory `PreToolUse` hook that is missing or changed refuses the calls it guards, as for a
+   direct call.
 3. **Which calls.** `tool.<name>()`, `read()` of an internal URL, and `output()`. `agent()` and
    `workpool()` (create and push) are judged as calls to `task`. Not judged, because they call no
    tool: `completion()`, `budget`, `concurrency`, `evalgate`, the read-only `dyn` catalog and
@@ -182,7 +185,7 @@ The rules below are the drafter's wording of that decision, and are built (`c776
    either: a hook on `eval` judges that code.
 4. **Fail closed.** No session, a revoked binding (also when it ends while the hooks run), a failed
    or timed-out hook, or a requested approval refuses the call. The cell gets an exception that
-   names the plugin and `PreToolUse`.
+   names the plugin and `PreToolUse`, or the extension and its hook.
 5. **No loops.** A hook command is not a tool call, so no hook judges it. A hook that starts `omp`
    passes on `OMP_PLUGIN_HOOK_DEPTH`; at depth 3 hooks fail without running, under their own
    failure policy.
