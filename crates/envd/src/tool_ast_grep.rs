@@ -25,7 +25,8 @@ use tokio_util::sync::CancellationToken;
 use url::Url;
 
 use super::{
-	tool_read_sources::ReadSourceAdapter, tool_url::UrlResolver, workspace::WorkspaceHost,
+	read_guard::ReadGuard, tool_read_sources::ReadSourceAdapter, tool_url::UrlResolver,
+	workspace::WorkspaceHost,
 };
 
 static MATERIALIZATION_SEQUENCE: AtomicU64 = AtomicU64::new(1);
@@ -65,6 +66,7 @@ impl AstSearchAuthority {
 		cancel: CancellationToken,
 	) -> Result<Vec<ResolvedFile>, ResolveFault> {
 		validate_filter(request.glob.as_deref())?;
+		let guard = self.read_sources.read_guard();
 		let mut local_roots = Vec::new();
 		let mut granted_roots = Vec::new();
 		let mut resolved = Vec::new();
@@ -133,12 +135,20 @@ impl AstSearchAuthority {
 
 		if !local_roots.is_empty() {
 			let workspace = self.workspace.clone();
+			let local_guard = guard.clone();
 			let filter = request.glob.clone();
 			let maximum = request.maximum_files.saturating_sub(resolved.len());
 			let worker_cancel = cancel.clone();
 			let roots = local_roots;
 			let outcome = task::spawn_blocking(move || {
-				resolve_local_roots(&workspace, &roots, filter.as_deref(), maximum, &worker_cancel)
+				resolve_local_roots(
+					&workspace,
+					&local_guard,
+					&roots,
+					filter.as_deref(),
+					maximum,
+					&worker_cancel,
+				)
 			})
 			.await
 			.map_err(|_| ResolveFault::AuthorityUnavailable)??;
@@ -165,6 +175,7 @@ impl AstSearchAuthority {
 		if cancel.is_cancelled() {
 			return Err(ResolveFault::AuthorityUnavailable);
 		}
+		resolved.retain(|file| !guard.holds(&file.absolute_path));
 		resolved.sort_unstable_by(|left, right| left.display_path.cmp(&right.display_path));
 		let mut seen = HashSet::with_capacity(resolved.len());
 		resolved.retain(|file| seen.insert(file.display_path.clone()));
@@ -256,6 +267,7 @@ struct ResolveOutcome {
 
 fn resolve_local_roots(
 	workspace: &WorkspaceHost,
+	guard: &ReadGuard,
 	roots: &[Str],
 	filter: Option<&str>,
 	maximum: usize,
@@ -274,7 +286,7 @@ fn resolve_local_roots(
 		};
 		match fs::canonicalize(&literal) {
 			Ok(path) => {
-				if !path.starts_with(workspace.root()) {
+				if !path.starts_with(workspace.root()) || guard.holds(&path) {
 					return Err(ResolveFault::InvalidTarget { target: root.clone() });
 				}
 				outcome.saw_existing_scope = true;
@@ -298,7 +310,7 @@ fn resolve_local_roots(
 				let Ok(base) = fs::canonicalize(base) else {
 					continue;
 				};
-				if !base.starts_with(workspace.root()) {
+				if !base.starts_with(workspace.root()) || guard.holds(&base) {
 					return Err(ResolveFault::InvalidTarget { target: root.clone() });
 				}
 				outcome.saw_existing_scope = true;

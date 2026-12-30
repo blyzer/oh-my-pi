@@ -924,6 +924,7 @@ fn resolve_document_for_prepare(
 		(root_path.join(relative), None)
 	};
 	omp_walker::refuse_process_path(&candidate).map_err(fault_text)?;
+	host.read_guard().admit(&candidate).map_err(fault_text)?;
 	if candidate == root_path || !candidate.starts_with(&root_path) {
 		return Err("document path escapes or names the workspace root".into());
 	}

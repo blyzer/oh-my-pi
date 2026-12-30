@@ -101,6 +101,7 @@ mod process_file_tests;
 pub mod process_identity;
 pub mod process_log;
 pub mod process_store;
+mod read_guard;
 pub mod recovery;
 /// Memory reflections relayed to the connection that issued a daemon `reflect`.
 mod reflection_relay;

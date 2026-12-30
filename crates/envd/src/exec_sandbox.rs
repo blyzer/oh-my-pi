@@ -32,7 +32,7 @@ use crate::{
 	exec_network_diag::is_network_url,
 	exec_settings::{
 		EnvironmentInheritance, ExecSandboxMode, NetworkConfinement, ReadMode, SandboxGrant,
-		SandboxSettings, UnscopedWrites, is_credential_store_path,
+		SandboxSettings, UnscopedWrites, is_read_protected_path,
 	},
 	path_deny::{lies_within, on_disk},
 	sandbox_proxy::{BrokerDenial, BrokerRefusal, EgressGrants, ScopedProxy, domain_matches},
@@ -2432,11 +2432,12 @@ fn policy_parts_with_approved_scope(
 	// both their literal and resolved spellings, whether or not they exist yet.
 	// A command that could read the key could open every stored credential, so
 	// this is not a user setting: it follows the owner-protected set, wherever
-	// the data directory lies, and applies whenever the sandbox is on.
+	// the data directory lies, and applies whenever the sandbox is on. The
+	// directory of the ADW runs, with the evidence stores, is denied likewise.
 	for path in settings
 		.protected_write_paths
 		.iter()
-		.filter(|path| is_credential_store_path(path))
+		.filter(|path| is_read_protected_path(path))
 	{
 		if !path.is_absolute() {
 			return Err(SandboxError::InvalidDenyPath { path: path.clone() });
@@ -2789,7 +2790,7 @@ pub(crate) fn named_locations(
 			settings
 				.protected_write_paths
 				.iter()
-				.filter(|path| is_credential_store_path(path))
+				.filter(|path| is_read_protected_path(path))
 				.cloned(),
 		)
 		.collect();
@@ -2851,7 +2852,7 @@ fn amendment_reaches_owner_protected(
 	let mut protected = settings
 		.protected_write_paths
 		.iter()
-		.filter(|location| access == ApprovedPathAccess::Write || is_credential_store_path(location))
+		.filter(|location| access == ApprovedPathAccess::Write || is_read_protected_path(location))
 		.peekable();
 	if protected.peek().is_none() {
 		return false;
@@ -5598,6 +5599,57 @@ mod tests {
 				SandboxSettings { protected_write_paths: protected, ..workspace_settings() };
 			ExecSandbox::compile(&settings, &root, true, SandboxConsumer::Probe)
 				.expect("native policy with the credential store protected");
+		}
+	}
+
+	/// ADR 0053 D6-G13 item 11: no sandboxed command reads an evidence store.
+	/// The rest of `<data>/adw` stays readable, as before.
+	#[test]
+	fn agent_cannot_read_the_evidence_store() {
+		let workspace = tempfile::tempdir().expect("workspace");
+		let root = fs::canonicalize(workspace.path()).expect("canonical workspace");
+		let data = root.join("data");
+		let store = data.join("adw/runs/01RUN.blobs/blobs/ab/cd");
+		fs::create_dir_all(&store).expect("store");
+		fs::create_dir_all(data.join("adw/delegated")).expect("neighbour directory");
+		fs::write(store.join("abcd"), "sealed").expect("blob");
+		fs::write(data.join("adw/delegated/turn.oms"), "journal").expect("neighbour");
+		let settings = SandboxSettings {
+			protected_write_paths: crate::exec_settings::protected_write_paths(
+				&data,
+				&root.join("home"),
+			),
+			..SandboxSettings::default()
+		};
+		let policy = policy_parts(&settings, &root, WriteMode::Scoped, None, None)
+			.expect("policy")
+			.file_policy;
+		for closed in [
+			store.join("abcd"),
+			data.join("adw/runs"),
+			// Neither exists yet: the deny goes by the spelling.
+			data.join("adw/runs/01LATER.blobs"),
+			data.join("adw/runs/01LATER.retention"),
+		] {
+			let denied = policy
+				.check_read(&closed)
+				.expect_err("a run's evidence was readable");
+			assert_eq!(denied.access, PathAccess::Read, "{}", closed.display());
+			assert!(policy.check_write(&closed).is_err(), "writable: {}", closed.display());
+		}
+		assert!(
+			policy
+				.check_read(&data.join("adw/delegated/turn.oms"))
+				.is_ok(),
+			"the control: a file beside the runs stays readable"
+		);
+		if native_backend() {
+			let settings = SandboxSettings {
+				protected_write_paths: settings.protected_write_paths,
+				..workspace_settings()
+			};
+			ExecSandbox::compile(&settings, &root, true, SandboxConsumer::Probe)
+				.expect("native policy with the evidence stores closed");
 		}
 	}
 

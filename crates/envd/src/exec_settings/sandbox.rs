@@ -16,6 +16,7 @@ use crate::{
 	admission::{Provenance, SandboxState},
 	git_access::GitAccess,
 	path_deny::{lies_within, on_disk},
+	tool_url::runs_dir,
 };
 
 /// Exec sandbox posture selected by the user.
@@ -400,12 +401,13 @@ pub struct SandboxSettings {
 	/// Absolute paths the session owner protects from sandboxed writes,
 	/// wherever a sandbox spec is built and enforced, whether they exist yet or
 	/// not: the operator grants store, the user extension root and the
-	/// credential store files. The credential store files are also denied to
-	/// sandboxed reads (`is_credential_store_path`). Not a user
-	/// convar. Skipped when empty so the policy digest of settings without
-	/// protected paths is unchanged. Serialized lossily, so a path that is not
-	/// valid UTF-8 still digests: only the daemon policy digest serializes
-	/// settings, and enforcement reads the exact paths.
+	/// credential store files. The credential store files and the directory of
+	/// the ADW runs are also denied to sandboxed reads
+	/// (`is_read_protected_path`). Not a user convar. Skipped when empty so the
+	/// policy digest of settings without protected paths is unchanged.
+	/// Serialized lossily, so a path that is not valid UTF-8 still digests:
+	/// only the daemon policy digest serializes settings, and enforcement reads
+	/// the exact paths.
 	#[serde(skip_serializing_if = "Vec::is_empty", serialize_with = "serialize_paths_lossy")]
 	pub protected_write_paths: Vec<PathBuf>,
 	/// Whether the user set any `sv_sandbox_*` convar, rather than leaving the
@@ -658,6 +660,22 @@ pub fn is_credential_store_path(path: &Path) -> bool {
 		.is_some_and(|name| CREDENTIAL_STORE_FILES.contains(&name))
 }
 
+/// Whether the sandbox refuses to let a command read `path` as well as write
+/// it: the credential store files, and the directory of the ADW runs.
+///
+/// That directory holds the evidence stores (ADR 0053 D6-G13 item 11). Their
+/// texts are unchecked, so they can hold a secret, and only the host opens
+/// them. It is `<data>/adw/runs`, the spelling of [`runs_dir`], and as for the
+/// credential files only locations that the owner chose are asked about.
+pub fn is_read_protected_path(path: &Path) -> bool {
+	is_credential_store_path(path) || is_runs_dir(path)
+}
+
+/// Whether `path` is spelled as the directory of the ADW runs.
+pub fn is_runs_dir(path: &Path) -> bool {
+	path.ends_with("adw/runs")
+}
+
 /// Directory under the data directory that holds the ratchet's host store
 /// (ADR 0061). A sandboxed write there could forge an approval, so it is
 /// protected.
@@ -671,13 +689,15 @@ pub const OWNER_RUN_DIR: &str = "run";
 /// envd.
 ///
 /// Every location here is denied to sandboxed writes. The credential store
-/// files are also denied to sandboxed reads (see [`is_credential_store_path`]).
+/// files and the directory of the ADW runs are also denied to sandboxed reads
+/// (see [`is_read_protected_path`]).
 pub fn protected_write_paths(data_dir: &Path, home: &Path) -> Vec<PathBuf> {
 	let mut candidates = vec![data_dir.join("ext")];
 	candidates.extend([
 		data_dir.join(EVALGATE_STORE_DIR),
 		data_dir.join(OWNER_RUN_DIR),
 		data_dir.join("adw"),
+		runs_dir(data_dir),
 	]);
 	candidates.extend(credential_store_paths(data_dir));
 	// The config root holds `config.cfg`, the agent assets and the cfg scripts
@@ -751,6 +771,7 @@ fn protected_paths_for_host(data_dir: Option<&Path>, home: Option<&Path>) -> Vec
 					data_dir.join(EVALGATE_STORE_DIR),
 					data_dir.join(OWNER_RUN_DIR),
 					data_dir.join("adw"),
+					runs_dir(data_dir),
 				])
 				.chain(credential_store_paths(data_dir))
 				.map(protected_spelling)
@@ -1386,6 +1407,7 @@ mod tests {
 			real.join("data-real").join(EVALGATE_STORE_DIR),
 			real.join("data-real").join(OWNER_RUN_DIR),
 			real.join("data-real/adw"),
+			real.join("data-real/adw/runs"),
 			canonical_extension_root,
 			config_root,
 			profile_dir,
@@ -1539,6 +1561,7 @@ mod tests {
 			data_dir.join(EVALGATE_STORE_DIR),
 			data_dir.join(OWNER_RUN_DIR),
 			data_dir.join("adw"),
+			data_dir.join("adw/runs"),
 		]);
 		expected.sort_unstable();
 		assert_eq!(protected_write_paths(&data_dir, &home), expected);
@@ -1563,6 +1586,7 @@ mod tests {
 			real.join("data-real").join(EVALGATE_STORE_DIR),
 			real.join("data-real").join(OWNER_RUN_DIR),
 			real.join("data-real/adw"),
+			real.join("data-real/adw/runs"),
 		];
 		expected.extend(credential_store_paths(&real.join("data-real")));
 		expected.sort_unstable();
@@ -1593,6 +1617,18 @@ mod tests {
 			"/",
 		] {
 			assert!(!is_credential_store_path(Path::new(other)), "{other} is not a credential file");
+		}
+	}
+
+	/// The directory of the ADW runs is read-protected as well, by its whole
+	/// spelling: neither its parent nor another `runs` is.
+	#[test]
+	fn the_adw_runs_are_read_protected_and_their_neighbours_are_not() {
+		assert!(is_read_protected_path(&runs_dir(Path::new("/srv/omp"))));
+		assert!(is_read_protected_path(Path::new("/srv/omp/credentials.key")));
+		for other in ["/srv/omp/adw", "/srv/omp/adw/delegated", "/srv/omp/runs", "/srv/omp/xadw/runs"]
+		{
+			assert!(!is_read_protected_path(Path::new(other)), "{other} is not read-protected");
 		}
 	}
 

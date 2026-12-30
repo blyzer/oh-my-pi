@@ -13,8 +13,12 @@
 
 pub mod capabilities;
 pub mod definition;
+pub mod evidence;
+#[cfg(test)]
+mod evidence_tests;
 pub mod failpoint;
 pub mod independence;
+pub mod key_provider;
 pub mod production;
 pub mod reconcile;
 mod recover;

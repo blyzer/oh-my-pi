@@ -13,7 +13,7 @@ pub use sandbox::{
 	refuse_protected_write,
 };
 pub(crate) use sandbox::{
-	EnvironmentInheritance, ReadMode, SandboxSettings, UnscopedWrites, is_credential_store_path,
-	protected_spelling, valid_domain_name,
+	EnvironmentInheritance, ReadMode, SandboxSettings, UnscopedWrites, is_read_protected_path,
+	is_runs_dir, protected_spelling, valid_domain_name,
 };
 pub(crate) use shell::{DirenvMode, ShellSettings};

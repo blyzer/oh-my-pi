@@ -386,7 +386,7 @@ impl BlobStore {
 		Self::open_inner(root.into(), false)
 	}
 
-	/// Opens a store with owner-only directories.
+	/// Opens a store with owner-only directories and blob files.
 	///
 	/// # Errors
 	///
@@ -971,7 +971,14 @@ impl BlobStore {
 			let sequence = TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed);
 			let name = format!("{}-{sequence:016x}.blob", process::id());
 			let path = directory.join(name);
-			match OpenOptions::new().write(true).create_new(true).open(&path) {
+			let mut options = OpenOptions::new();
+			options.write(true).create_new(true);
+			#[cfg(unix)]
+			if self.private {
+				use std::os::unix::fs::OpenOptionsExt as _;
+				options.mode(0o600);
+			}
+			match options.open(&path) {
 				Ok(file) => return Ok((file, TemporaryPath::new(path))),
 				Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {},
 				Err(error) => return Err(error.into()),

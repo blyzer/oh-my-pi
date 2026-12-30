@@ -22,6 +22,12 @@ presentation adapter.
   keyed session patches, and validates integrity, live ancestry and exact
   applicability on read. Result truth and producer provenance remain trusted
   host admissions. Check execution and a joined commit gate are not connected yet.
+- `adw::evidence` is the store for the unchecked texts of one ADW run (ADR 0053
+  D6-G13): sealed with AES-256-GCM, private to the user, and bound to the
+  retention record. When a protection is missing it stores nothing and names the
+  cause. `adw::key_provider` finds the key in the macOS Keychain, the Linux
+  Secret Service or the Windows Credential Manager, and never in a file. No
+  phase writes to the store yet, and nothing here enables an override.
 - `headless::kernel` constructs the production kernel, `.oms` session,
   inference route, environment authority, and session-owned `task`/`hub`
   tools reused by chat, print, RPC, and ACP.
