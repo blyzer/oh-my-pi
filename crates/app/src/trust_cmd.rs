@@ -7,6 +7,7 @@ use std::{
 
 use miette::{IntoDiagnostic as _, Result};
 use omp_agent::delegated::ExecutorId;
+use omp_core::Str;
 use omp_driver::{
 	adw::definition, delegated_host::ExecutorRegistry, workspace_trust::evaluate_workspace,
 };
@@ -19,7 +20,12 @@ use omp_ext::{
 	},
 };
 
-use crate::{cli::TrustArgs, process_ctx_with};
+use crate::{
+	adw_cmd::open_host,
+	cli::TrustArgs,
+	evidence_cmd::{WARNING, destination, outside_data_dir, text_kind},
+	process_ctx_with,
+};
 
 /// Records, revokes, denies, or inspects workspace trust.
 ///
@@ -44,8 +50,30 @@ fn run_with(
 			.path
 			.canonicalize()
 			.unwrap_or_else(|_| args.path.clone());
+		if let Some(workflow) = &args.evidence_export {
+			let rows = GrantsFile::revoke_evidence_exports(&path, &workspace, Some(workflow.as_str()))
+				.into_diagnostic()?;
+			writeln!(
+				out,
+				"Revoked {rows} export authorization(s) of workflow `{workflow}` in {}. The next \
+				 export is refused. What was exported before cannot be called back.",
+				workspace.display()
+			)
+			.into_diagnostic()?;
+			return Ok(());
+		}
 		let agents = GrantsFile::revoke_external_agents(&path, &workspace, args.external.as_deref())
 			.into_diagnostic()?;
+		let capabilities = if args.external.is_none() {
+			GrantsFile::revoke_capabilities(&path, &workspace, None).into_diagnostic()?
+		} else {
+			0
+		};
+		let exports = if args.external.is_none() {
+			GrantsFile::revoke_evidence_exports(&path, &workspace, None).into_diagnostic()?
+		} else {
+			0
+		};
 		if let Some(workflow) = &args.external {
 			writeln!(
 				out,
@@ -75,7 +103,7 @@ fn run_with(
 			out,
 			"Revoked {}: {} trust rows removed.",
 			args.path.display(),
-			subtree + exact + agents
+			subtree + exact + agents + capabilities + exports
 		)
 		.into_diagnostic()?;
 		return Ok(());
@@ -89,6 +117,9 @@ fn run_with(
 			));
 		}
 		return authorize_external(&path, &workspace, workflow, out);
+	}
+	if let Some(workflow) = &args.evidence_export {
+		return authorize_export(args, data, &workspace, workflow, out);
 	}
 	if args.show {
 		let decision = evaluate_workspace(data, &workspace);
@@ -107,6 +138,8 @@ fn run_with(
 		}
 		.into_diagnostic()?;
 		show_external(&path, &workspace, out)?;
+		show_capabilities(&path, &workspace, out)?;
+		show_exports(&path, &workspace, out)?;
 		return Ok(());
 	}
 	if args.subtree {
@@ -236,6 +269,128 @@ fn authorize_external(
 	Ok(())
 }
 
+/// Asks the user whether runs of `workflow` may export raw evidence where there
+/// is no terminal, and records the answer.
+fn authorize_export(
+	args: &TrustArgs,
+	data: &Path,
+	workspace: &Path,
+	workflow: &str,
+	out: &mut impl Write,
+) -> Result<()> {
+	let path = grants_path(data);
+	if !store_is_outside(data, workspace) {
+		return Err(miette::miette!(
+			"{} lies inside the project, so nothing in it can authorize an export",
+			path.display()
+		));
+	}
+	if args.kinds.is_empty() {
+		return Err(miette::miette!(
+			"name each kind of text that may leave with --kind: feedback, detail, reference or \
+			 criterion_id"
+		));
+	}
+	if let Some(unknown) = args.kinds.iter().find(|kind| text_kind(kind).is_none()) {
+		return Err(miette::miette!("`{}` is no kind of text", unknown.escape_debug()));
+	}
+	let output = (args.to != Path::new("-")).then_some(args.to.as_path());
+	let to = destination(output).into_diagnostic()?;
+	if let Some(file) = output {
+		outside_data_dir(file, &omp_envd::tool_url::runs_dir(data))?;
+	}
+	let definition = definition::load(workspace, workflow).into_diagnostic()?;
+	let model = args
+		.model
+		.clone()
+		.unwrap_or_else(|| Str::new_static("default"));
+	let host = open_host(workspace, data.to_path_buf(), model, args.model.is_some())?;
+	let host = match args.exec_policy {
+		Some(policy) => host.with_exec_policy(policy),
+		None => host,
+	};
+	let binding = host.export_binding(&definition).into_diagnostic()?;
+	writeln!(
+		out,
+		"Workflow `{}` in {}\n  text {}\n  model {}{}\n  execution policy {}\n  kinds {}\n  \
+		 destination {to}",
+		workflow.escape_debug(),
+		workspace.display(),
+		binding.text.workflow_digest,
+		binding.model.escape_debug(),
+		if binding.model_explicit {
+			" (named)"
+		} else {
+			""
+		},
+		binding.exec_policy,
+		args.kinds.join(", "),
+	)
+	.into_diagnostic()?;
+	for program in binding
+		.dependencies
+		.iter()
+		.flat_map(|known| &known.programs)
+	{
+		writeln!(
+			out,
+			"  external agent `{}`: {} ({})",
+			program.executor.escape_debug(),
+			program.program.display(),
+			program.program_digest
+		)
+		.into_diagnostic()?;
+	}
+	writeln!(
+		out,
+		"Runs with these values may then give raw feedback and output away without asking you, when \
+		 they are started with --export-evidence. A program that a check starts is not covered: it \
+		 can change without a new question.\n{WARNING}"
+	)
+	.into_diagnostic()?;
+	if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
+		return Err(miette::miette!("this needs your own answer: run the command in a terminal"));
+	}
+	write!(out, "Type yes to allow it: ").into_diagnostic()?;
+	out.flush().into_diagnostic()?;
+	let mut answer = String::new();
+	io::stdin().read_line(&mut answer).into_diagnostic()?;
+	if answer.trim() != "yes" {
+		return Err(miette::miette!("nothing was authorized"));
+	}
+	GrantsFile::persist_evidence_export(&path, binding, args.kinds.clone(), to, TrustChannel::Cli)
+		.into_diagnostic()?;
+	writeln!(out, "Allowed. `omp trust --revoke --evidence-export {workflow}` takes it back.")
+		.into_diagnostic()
+}
+
+/// Lists the exports of raw evidence that the user allowed in `workspace`.
+fn show_exports(path: &Path, workspace: &Path, out: &mut impl Write) -> Result<()> {
+	let grants = GrantsFile::read(path).into_diagnostic()?;
+	for row in &grants.evidence_exports {
+		if row.text.workspace != workspace {
+			continue;
+		}
+		let current = definition::load(workspace, &row.text.workflow)
+			.is_ok_and(|definition| definition.text_in(workspace) == row.text);
+		writeln!(
+			out,
+			"Workflow `{}` may export raw evidence without a terminal{}: {} to {}, granted {}",
+			row.text.workflow.escape_debug(),
+			if current {
+				""
+			} else {
+				" (no longer: its text has changed since)"
+			},
+			row.kinds.join(", "),
+			row.destination,
+			row.granted_at
+		)
+		.into_diagnostic()?;
+	}
+	Ok(())
+}
+
 /// Lists the external agents that the user authorized in `workspace`.
 fn show_external(path: &Path, workspace: &Path, out: &mut impl Write) -> Result<()> {
 	let grants = GrantsFile::read(path).into_diagnostic()?;
@@ -260,6 +415,47 @@ fn show_external(path: &Path, workspace: &Path, out: &mut impl Write) -> Result<
 			row.granted_at
 		)
 		.into_diagnostic()?;
+	}
+	Ok(())
+}
+
+/// Lists what the user granted the phases of workflows in `workspace`.
+fn show_capabilities(path: &Path, workspace: &Path, out: &mut impl Write) -> Result<()> {
+	let grants = GrantsFile::read(path).into_diagnostic()?;
+	for row in &grants.workflow_grants {
+		if row.text.workspace != workspace {
+			continue;
+		}
+		let current = definition::load(workspace, &row.text.workflow)
+			.is_ok_and(|definition| definition.text_in(workspace) == row.text);
+		writeln!(
+			out,
+			"Workflow `{}` has a grant{}, given {}:",
+			row.text.workflow.escape_debug(),
+			if current {
+				""
+			} else {
+				" that no longer counts (its text has changed since)"
+			},
+			row.granted_at
+		)
+		.into_diagnostic()?;
+		for held in &row.phases {
+			let phase = held.phase.escape_debug();
+			for path in &held.write {
+				writeln!(out, "  phase `{phase}` may write in {}", path.display()).into_diagnostic()?;
+			}
+			for endpoint in &held.network {
+				writeln!(out, "  phase `{phase}` may connect to {endpoint}").into_diagnostic()?;
+			}
+			for tool in &held.cache {
+				writeln!(out, "  phase `{phase}` may keep a cache for {tool}").into_diagnostic()?;
+			}
+			if let Some(path) = &held.git {
+				writeln!(out, "  phase `{phase}` may commit in {}", path.display())
+					.into_diagnostic()?;
+			}
+		}
 	}
 	Ok(())
 }
@@ -305,12 +501,17 @@ mod tests {
 
 		fn args(&self) -> TrustArgs {
 			TrustArgs {
-				path:     self.project.clone(),
-				subtree:  false,
-				revoke:   false,
-				deny:     false,
-				show:     false,
-				external: None,
+				path:            self.project.clone(),
+				subtree:         false,
+				revoke:          false,
+				deny:            false,
+				show:            false,
+				external:        None,
+				evidence_export: None,
+				kinds:           Vec::new(),
+				to:              PathBuf::from("-"),
+				model:           None,
+				exec_policy:     None,
 			}
 		}
 
@@ -335,6 +536,41 @@ mod tests {
 		assert!(report.contains("digest_changed"));
 		assert!(report.contains("Digest match: no\nGranted: sha256:"));
 		assert_eq!(before, fs::read(grants_path(&w.data)).unwrap());
+	}
+
+	/// Only the person at a terminal can allow a raw export, and only outside
+	/// the reach of the project.
+	#[test]
+	fn an_export_is_allowed_only_at_a_terminal_and_outside_the_project() {
+		let w = Workspace::new();
+		let workflows = w
+			.project
+			.join(omp_ext::workspace_trust::inventory::WORKFLOWS_DIR);
+		fs::create_dir_all(&workflows).unwrap();
+		fs::write(
+			workflows.join("ship.toml"),
+			"[[phase]]\nname = \"build\"\nkind = \"agent\"\nprompt = \"b\"\n",
+		)
+		.unwrap();
+		let ask = |data: &Path, kinds: &[&'static str]| {
+			let mut args = w.args();
+			args.evidence_export = Some(Str::new_static("ship"));
+			args.kinds = kinds.iter().copied().map(Str::new_static).collect();
+			let mut out = Vec::new();
+			let error = run_with(&args, data, &w.home, &mut out).expect_err("nobody answered");
+			assert!(!grants_path(data).exists(), "nothing is recorded");
+			(error.to_string(), String::from_utf8(out).unwrap())
+		};
+		let (error, shown) = ask(&w.data, &["feedback"]);
+		assert!(error.contains("run the command in a terminal"), "{error}");
+		for part in ["kinds feedback", "destination output", "is not covered", WARNING] {
+			assert!(shown.contains(part), "{part} in {shown}");
+		}
+		assert!(ask(&w.data, &[]).0.contains("--kind"));
+		assert!(ask(&w.data, &["everything"]).0.contains("no kind of text"));
+		let inside = w.project.join("data");
+		fs::create_dir(&inside).unwrap();
+		assert!(ask(&inside, &["feedback"]).0.contains("inside the project"));
 	}
 
 	#[test]

@@ -112,6 +112,10 @@ omp-tui.workspace = true
 tokio.workspace = true
 tower.workspace = true
 
+# The Secret Service holds the key of the ADW evidence stores (ADR 0053 D6-G13 item 11).
+[target.'cfg(target_os = "linux")'.dependencies]
+zbus.workspace = true
+
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 ctor.workspace = true
 omp-sandbox.workspace = true

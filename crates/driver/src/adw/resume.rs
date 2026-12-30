@@ -83,6 +83,9 @@ pub enum ResumeOutcome<E: StdError + 'static> {
 /// Why a resume was refused or failed. Every variant except `Run` is returned
 /// before the run log is opened for writing.
 pub enum ResumeError<E: StdError + 'static> {
+	/// A newer omp wrote the retention record or a file beside it.
+	#[error("the run was written by a newer omp; use that omp")]
+	NewerOmp,
 	#[error(transparent)]
 	/// The run id is empty, escapes the runs directory, or holds other
 	/// characters.
@@ -155,6 +158,12 @@ where
 	let Some(RunRecord::Start(start)) = records.first() else {
 		return Err(ResumeError::NoStartRecord { path: journal });
 	};
+	if let Some(runs) = journal.parent()
+		&& let Ok(run) = start.run.parse::<omp_core::Ulid>()
+		&& written_by_newer(runs, run)
+	{
+		return Err(ResumeError::NewerOmp);
+	}
 	if let Some(RunRecord::Done(done)) = records.last() {
 		return Ok(ResumeOutcome::Finished {
 			workflow: start.workflow.clone(),
@@ -179,7 +188,8 @@ where
 		}
 	}
 
-	let (log, locked) = RunLog::open(&journal, &start.workflow_digest)
+	let (log, locked) = open_log(&journal, &start.workflow_digest)
+		.await
 		.map_err(|source| ResumeError::Journal { path: journal.clone(), source })?;
 	let exit = resume_from_log(&definition, start.max_attempts, &host, cancel, log, &locked).await?;
 	let cancelled = if matches!(exit.status, RunStatus::Cancelled) {
@@ -190,6 +200,35 @@ where
 		None
 	};
 	Ok(ResumeOutcome::Resumed { workflow: start.workflow.clone(), journal, exit, cancelled })
+}
+
+/// Opens and locks the journal. A cleanup pass of any omp that starts holds the
+/// lock while it reads the journal, so a held lock gets a moment.
+pub(super) async fn open_log(
+	journal: &Path,
+	digest: &str,
+) -> Result<(RunLog, Vec<RunRecord>), RunLogError> {
+	let began = std::time::Instant::now();
+	loop {
+		match RunLog::open(journal, digest) {
+			Err(error) if error.is_locked() && began.elapsed() < omp_journal::LOCK_PATIENCE => {
+				tokio::time::sleep(omp_journal::LOCK_POLL).await;
+			},
+			opened => return opened,
+		}
+	}
+}
+
+fn written_by_newer(runs: &std::path::Path, run: omp_core::Ulid) -> bool {
+	use omp_journal::{
+		cleanup::{LineError, standing},
+		retention::{RetentionError, RetentionRecord},
+	};
+	match RetentionRecord::read(runs, run) {
+		Err(RetentionError::Version { .. }) => true,
+		Ok(record) => matches!(standing(runs, &record), Err(LineError::Newer)),
+		Err(_) => false,
+	}
 }
 
 /// Where a cancelled resume stopped, read from what that resume journaled.
@@ -245,7 +284,7 @@ fn classify_cancel(appended: &[RunRecord]) -> CancelledAt {
 	CancelledAt::Interrupted {
 		phase:            dispatch.phase.clone(),
 		attempt:          dispatch.attempt,
-		may_have_effects: !had_no_effect(dispatch),
+		may_have_effects: !had_no_effect(dispatch, true),
 	}
 }
 
@@ -296,6 +335,7 @@ mod tests {
 			effects:             Vec::new(),
 			confinement:         None,
 			unconfined_programs: Vec::new(),
+			confinement_basis:   Some(omp_journal::runlog::ConfinementBasis::EffectiveCapabilities),
 		})
 	}
 

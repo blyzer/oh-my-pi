@@ -29,11 +29,13 @@
 //! # Ok::<(), omp_adw::WorkflowError>(())
 //! ```
 
+mod needs;
 mod profile;
 mod replay;
 mod run;
 mod workflow;
 
+pub use needs::{Endpoint, EndpointError, Needs, ToolCache};
 pub use profile::{ApprovalScope, NetworkScope, Posture, PostureError, Requirement, WriteScope};
 pub use replay::{ReplayError, ReplayEvent, Replayed, replay};
 pub use run::{

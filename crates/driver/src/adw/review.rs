@@ -175,6 +175,7 @@ mod tests {
 			workspace_root:      Str::new_static("/work/app"),
 			workspace_head:      None,
 			created:             Str::new_static("2026-12-26T00:00:00Z"),
+			capabilities:        Vec::new(),
 		}
 	}
 
@@ -188,11 +189,20 @@ mod tests {
 			effects: Vec::new(),
 			confinement: None,
 			unconfined_programs: Vec::new(),
+			confinement_basis: Some(omp_journal::runlog::ConfinementBasis::EffectiveCapabilities),
 		})
 	}
 
 	fn halt() -> RunRecord {
-		RunRecord::Halt(RunHalt { reason: Str::new_static("cancelled"), refusal: None })
+		RunRecord::Halt(RunHalt {
+			reason:  Str::new_static("cancelled"),
+			refusal: None,
+			cause:   None,
+			facts:   None,
+			texts:   Vec::new(),
+			phase:   None,
+			attempt: None,
+		})
 	}
 
 	fn review(event: ReviewEvent) -> RunRecord {

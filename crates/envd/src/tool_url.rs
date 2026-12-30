@@ -18,7 +18,9 @@ pub(super) mod vault;
 // driver.
 use std::{fmt::Display, path::PathBuf, sync::Arc};
 
-pub use adw::{InvalidRunId, RUN_EXTENSION, recorded_run_ids, runs_dir, validate_run_id};
+pub use adw::{
+	InvalidRunId, RUN_EXTENSION, evidence_view, recorded_run_ids, runs_dir, validate_run_id,
+};
 use omp_cache::forge_cache::ForgeCache;
 use omp_contract::{SessionAuthority, SessionEndpoint};
 use omp_core::{CowBytes, Str, sf};

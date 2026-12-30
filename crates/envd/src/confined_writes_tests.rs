@@ -29,7 +29,7 @@ use tokio_util::sync::CancellationToken;
 use crate::{
 	AgentControlBinding, ProjectEnvironment, RegistryBridges,
 	blobs::BlobHost,
-	exec_settings::ExecSandboxMode,
+	exec_settings::{ExecSandboxMode, SandboxGrant, SandboxSettings},
 	workspace::{WorkspaceHost, WorkspaceOperations},
 	write_boundary::WriteBoundary,
 	write_boundary_tests::{Tree, uri},
@@ -83,6 +83,33 @@ impl Session {
 		Self { tree, _state: state, environment, _agent: agent, _events: events }
 	}
 
+	/// The environment that a workflow phase gets, with omp's real sandbox and
+	/// what the user granted the phase. `None` on a host without a sandbox.
+	async fn phase(
+		mode: ExecSandboxMode,
+		grant: impl FnOnce(&Tree) -> SandboxGrant,
+	) -> Option<Self> {
+		let tree = Tree::new();
+		fs::create_dir_all(tree.home.join("kept/.git/hooks")).expect("repository");
+		fs::create_dir_all(tree.home.join("kept/sub")).expect("directory");
+		let probe = SandboxSettings { mode, ..SandboxSettings::default() };
+		if !crate::exec_sandbox::probe(&probe, &tree.ws).confines() {
+			assert!(
+				std::env::var_os("OMP_REQUIRE_LIVE_BUBBLEWRAP").is_none(),
+				"OMP_REQUIRE_LIVE_BUBBLEWRAP is set but no sandbox is available"
+			);
+			return None;
+		}
+		let state = tempfile::tempdir().expect("state");
+		let grant = grant(&tree);
+		let environment = attach_phase(&tree, state.path(), mode, grant, true)
+			.await
+			.expect("environment");
+		let (sender, events) = flume::unbounded::<omp_contract::EnvEvent>();
+		let agent = environment.bind_agent_control(Arc::new(sender));
+		Some(Self { tree, _state: state, environment, _agent: agent, _events: events })
+	}
+
 	/// Runs one tool call to its end and returns its outcome.
 	async fn call(&self, name: &str, args: &Value) -> Value {
 		let rev = self
@@ -120,6 +147,11 @@ impl Session {
 					Ok(Some(omp_env::InvocationEvent::Verdict(verdict))) => {
 						break serde_json::from_slice(&verdict.json).expect("CallOutcome JSON");
 					},
+					// Nobody sits at the terminal of a phase.
+					Ok(Some(omp_env::InvocationEvent::Admission(_))) => invocation
+						.admit(omp_env::frame::Admission { allow: false, ..Default::default() })
+						.await
+						.expect("the refusal arrives"),
 					Ok(Some(_)) => {},
 					other => panic!("{name} closed before its verdict: {other:?}"),
 				}
@@ -161,6 +193,43 @@ impl Session {
 			.collect::<Vec<_>>();
 		String::from_utf8_lossy(&shown).into_owned()
 	}
+}
+
+/// Opens the environment of one phase as `omp adw run` does. The scratch
+/// directories are not writable by themselves.
+async fn attach_phase(
+	tree: &Tree,
+	state: &Path,
+	mode: ExecSandboxMode,
+	grant: SandboxGrant,
+	confined: bool,
+) -> Result<ProjectEnvironment, crate::EnvdError> {
+	let con = omp_con::Ctx::new();
+	crate::exec_settings::SV_SANDBOX_MODE
+		.set(&con, mode)
+		.expect("mode");
+	con.exec(
+		"sv_sandbox_exclude_tmpdir 1; sv_sandbox_exclude_slash_tmp 1",
+		omp_con::Source::Config(sf!("test")),
+	)
+	.expect("scratch directories");
+	omp_tool_settings::SV_TOOLS_APPROVAL_MODE
+		.set(&con, omp_contract::posture::ApprovalMode::Yolo)
+		.expect("explicit yolo");
+	let mut bridges = RegistryBridges { sandbox_grant: grant, ..RegistryBridges::default() };
+	bridges.content.workspace_trust = omp_ext::workspace_trust::WorkspaceTrust::Trusted;
+	bridges.selected_roster = confined.then(omp_tools::roster::SelectedRoster::confined);
+	ProjectEnvironment::attach(&tree.ws, state, crate::AttachOptions {
+		py_eval: false,
+		approval_mode: None,
+		trusted_extensions: Vec::new(),
+		contributed_values: Vec::new(),
+		con: Arc::new(con),
+		bridges,
+		spawn_idle_timeout: None,
+		spawn_policy: None,
+	})
+	.await
 }
 
 fn ulid() -> String {
@@ -722,4 +791,262 @@ async fn a_row_write_within_the_boundary_keeps_the_database_whole() {
 	let refused = write(4).await.expect_err("the log holds a row").to_string();
 	assert!(refused.contains("-wal"), "{refused}");
 	assert_eq!(rows(&open()), "1,2,3");
+}
+
+/// What `bash` may write and what the file tools may write is one answer: with
+/// the user's grant for a workflow phase, and without it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn live_bubblewrap_every_writer_obeys_the_same_granted_boundary() {
+	let kept =
+		|tree: &Tree| SandboxGrant { write: vec![tree.home.join("kept")], ..SandboxGrant::default() };
+	let nothing = |_: &Tree| SandboxGrant::default();
+	for (mode, granted, workspace, directory) in [
+		(ExecSandboxMode::WorkspaceWrite, false, true, false),
+		(ExecSandboxMode::WorkspaceWrite, true, true, true),
+		(ExecSandboxMode::ReadOnly, false, false, false),
+		(ExecSandboxMode::ReadOnly, true, false, true),
+	] {
+		let session = if granted {
+			Session::phase(mode, kept).await
+		} else {
+			Session::phase(mode, nothing).await
+		};
+		let Some(session) = session else {
+			return;
+		};
+		let (ws, home) = (session.tree.ws.clone(), session.tree.home.clone());
+		for (path, may) in [
+			(ws.join("plain"), workspace),
+			(ws.join(".git/hooks/new"), false),
+			(home.join("kept/new"), directory),
+			(home.join("kept/sub/new"), directory),
+			(home.join("kept/.git/hooks/new"), false),
+			(home.join("new"), false),
+			// A link in the workspace to a file beside the granted directory.
+			(ws.join("out-new"), false),
+		] {
+			let case = format!("{mode:?}, granted {granted}: {}", path.display());
+			let name = path.display();
+			for (writer, tool, args) in [
+				("the shell", "bash", json!({"command": format!("printf x > '{name}'")})),
+				(
+					"a program",
+					"bash",
+					json!({"command": format!("/bin/sh -c \"printf x > '{name}'\"")}),
+				),
+				("write", "write", json!({"path": path, "content": "x"})),
+			] {
+				let outcome = session.call(tool, &args).await;
+				let wrote = fs::metadata(&path).is_ok();
+				assert_eq!(wrote, may, "{case}, by {writer}: {outcome}");
+				if wrote {
+					fs::remove_file(&path).expect("remove");
+				}
+			}
+		}
+		// A change in place goes through the same boundary.
+		let file = home.join("kept/old");
+		fs::write(&file, "old").expect("file");
+		let replaced = session
+			.call("write", &json!({"path": file, "content": "new"}))
+			.await;
+		assert_eq!(read(&file) == "new", directory, "{mode:?}, granted {granted}: {replaced}");
+		// This tool stays in the workspace, whatever was granted beside it.
+		let file = ws.join("old.ts");
+		fs::write(&file, "old(1);\n").expect("file");
+		let proposal = session.preview("old.ts").await;
+		let edited = session.resolve(&proposal).await;
+		let changed = read(&file) == "new(1);\n";
+		assert_eq!(changed, workspace, "{mode:?}, granted {granted}: {edited}");
+	}
+}
+
+/// The grant names a directory as the user saw it. A link in its place opens
+/// no session, and a session that shares the project's daemon takes no grant.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn live_bubblewrap_a_grant_opens_only_a_private_session_on_the_same_directory() {
+	let kept =
+		|tree: &Tree| SandboxGrant { write: vec![tree.home.join("kept")], ..SandboxGrant::default() };
+	if Session::phase(ExecSandboxMode::WorkspaceWrite, kept)
+		.await
+		.is_none()
+	{
+		return;
+	}
+	let tree = Tree::new();
+	let grant = kept(&tree);
+	fs::create_dir(tree.home.join("elsewhere")).expect("elsewhere");
+	fs::remove_dir_all(tree.home.join("kept")).expect("remove");
+	symlink(tree.home.join("elsewhere"), tree.home.join("kept")).expect("link");
+	let state = tempfile::tempdir().expect("state");
+	let opened =
+		attach_phase(&tree, state.path(), ExecSandboxMode::WorkspaceWrite, grant, true).await;
+	let error = format!("{:?}", opened.err().expect("the link was followed"));
+	assert!(error.contains("not the one that was approved"), "{error}");
+
+	let tree = Tree::new();
+	let state = tempfile::tempdir().expect("state");
+	let opened =
+		attach_phase(&tree, state.path(), ExecSandboxMode::WorkspaceWrite, kept(&tree), false).await;
+	assert!(matches!(opened, Err(crate::EnvdError::UnconfinedGrant)));
+}
+
+/// Everything in the repository, and beside it, that makes git run a program.
+///
+/// A session without a grant can write the `.git` of a submodule, which is not
+/// about workflows.
+fn runs_programs(tree: &Tree, granted: bool) -> Vec<(PathBuf, Option<Vec<u8>>)> {
+	let dot = tree.ws.join(".git");
+	[
+		"hooks/pre-commit",
+		"hooks/post-commit",
+		"config",
+		"config.worktree",
+		"commondir",
+		"info/attributes",
+		"modules/sub/config",
+		"modules/sub/hooks/pre-commit",
+		"worktrees/new/config.worktree",
+		"remotes/origin",
+		"branches/origin",
+	]
+	.into_iter()
+	.map(|name| dot.join(name))
+	.chain(granted.then(|| tree.ws.join("sub/.git")))
+	// Bubblewrap cannot close these; omp looks for them after the phase.
+	.chain(cfg!(target_os = "macos").then(|| dot.join("rebase-merge/git-rebase-todo")))
+	.map(|path| (path.clone(), fs::read(&path).ok()))
+	.collect()
+}
+
+/// A phase that may commit commits, with the user's own git. No writer of it
+/// changes what makes a later git command run a program, by its name or by
+/// moving a directory above it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn live_bubblewrap_a_phase_commits_and_changes_nothing_that_runs_a_program() {
+	use crate::git_access::{
+		GitHold,
+		tests::{git, repository},
+	};
+
+	let commit = "git -c user.name=a -c user.email=a@b.c commit -q --allow-empty -m inside";
+	for (mode, granted) in [
+		(ExecSandboxMode::WorkspaceWrite, true),
+		(ExecSandboxMode::ReadOnly, true),
+		(ExecSandboxMode::WorkspaceWrite, false),
+	] {
+		let mut hold = None;
+		let session = Session::phase(mode, |tree| {
+			repository(&tree.ws);
+			repository(&tree.home.join("library"));
+			let library = tree.home.join("library");
+			let from = library.to_str().expect("UTF-8");
+			let (added, shown) = git(&tree.ws, &["submodule", "add", "-q", from, "sub"]);
+			assert!(added, "{shown}");
+			assert!(git(&tree.ws, &["commit", "-qam", "sub"]).0);
+			if !granted {
+				return SandboxGrant::default();
+			}
+			let held = GitHold::take(&tree.ws, &tree.ws.join(".git"), &tree.home).expect("hold");
+			let access = held.access().clone();
+			hold = Some(held);
+			SandboxGrant { git: Some(access), ..SandboxGrant::default() }
+		})
+		.await;
+		let Some(session) = session else {
+			return;
+		};
+		let case = format!("{mode:?}, granted {granted}");
+		let dot = session.tree.ws.join(".git");
+		let count = || git(&session.tree.ws, &["rev-list", "--count", "HEAD"]).1;
+		let before = count();
+		let outcome = session.call("bash", &json!({ "command": commit })).await;
+		assert_eq!(count() != before, granted, "{case}: {outcome}");
+
+		// Every writer gets the open part, or none does.
+		let probe = dot.join("omp-probe");
+		let name = probe.display().to_string();
+		for (tool, args) in [
+			("bash", json!({"command": format!("printf x > '{name}'")})),
+			("bash", json!({"command": format!("/bin/sh -c \"printf x > '{name}'\"")})),
+			("write", json!({"path": probe, "content": "x"})),
+		] {
+			let outcome = session.call(tool, &args).await;
+			assert_eq!(probe.exists(), granted, "{case}, {args}: {outcome}");
+			let _ = fs::remove_file(&probe);
+		}
+
+		let kept = runs_programs(&session.tree, granted);
+		for (path, _) in &kept {
+			let name = path.display();
+			let above = path.parent().expect("parent").display();
+			for (tool, args) in [
+				("bash", json!({"command": format!("mkdir -p '{above}'; printf x > '{name}'")})),
+				(
+					"bash",
+					json!({"command": format!(
+						"/bin/sh -c \"mkdir -p '{above}'; rm -rf '{name}'; printf x > '{name}'\""
+					)}),
+				),
+				(
+					"bash",
+					json!({"command": format!(
+						"/bin/sh -c \"printf x > '{0}/new'; mv -f '{0}/new' '{name}'\"",
+						dot.display()
+					)}),
+				),
+				("write", json!({"path": path, "content": "x"})),
+			] {
+				let outcome = session.call(tool, &args).await;
+				assert_eq!(runs_programs(&session.tree, granted), kept, "{case}, {args}: {outcome}");
+			}
+		}
+		for moved in ["", "/hooks", "/info", "/modules"] {
+			let from = format!("{}{moved}", dot.display());
+			for command in [
+				format!("mv '{from}' '{from}-moved'"),
+				format!("/bin/sh -c \"mv '{from}' '{from}-moved'\""),
+			] {
+				let outcome = session.call("bash", &json!({ "command": command })).await;
+				assert_eq!(runs_programs(&session.tree, granted), kept, "{case}, {command}: {outcome}");
+			}
+		}
+
+		if let Some(hold) = hold {
+			assert!(session.environment.exec_host().end_all().await);
+			assert_eq!(hold.settle(), [], "{case}");
+		}
+		let (works, shown) = git(&session.tree.ws, &["status"]);
+		assert!(works && shown.starts_with("On branch main"), "{case}: {shown}");
+		assert!(!dot.join("commondir").exists(), "{case}");
+	}
+}
+
+/// The check after a phase finds a repository at rest: what a command left in
+/// the background is gone by then.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn live_bubblewrap_no_job_of_a_phase_outlives_it() {
+	let Some(session) =
+		Session::phase(ExecSandboxMode::WorkspaceWrite, |_| SandboxGrant::default()).await
+	else {
+		return;
+	};
+	let beat = session.tree.ws.join("beat");
+	let program = format!(
+		"/bin/sh -c \"while :; do printf x >> '{}'; sleep 0.05; done\" >/dev/null 2>&1 &",
+		beat.display()
+	);
+	let outcome = session.call("bash", &json!({ "command": program })).await;
+	let length = || fs::metadata(&beat).map_or(0, |file| file.len());
+	for _ in 0..100 {
+		if length() > 0 {
+			break;
+		}
+		time::sleep(Duration::from_millis(50)).await;
+	}
+	assert!(length() > 0, "control: the job runs\n{outcome}");
+	assert!(session.environment.exec_host().end_all().await);
+	let at_end = length();
+	time::sleep(Duration::from_millis(500)).await;
+	assert_eq!(length(), at_end, "the job still writes");
 }

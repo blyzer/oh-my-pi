@@ -465,6 +465,13 @@ impl Session {
 		self.journal.path()
 	}
 
+	/// Writes nothing more to the journal file or to the blob store. The session
+	/// itself goes on: new blobs stay in the memory of this process.
+	pub fn withhold_everything(&mut self) {
+		self.journal.withhold_everything();
+		self.blobs.keep_in_memory();
+	}
+
 	/// Returns the content-addressed store this session's blob references
 	/// resolve against.
 	#[must_use]

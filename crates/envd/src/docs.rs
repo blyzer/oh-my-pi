@@ -959,6 +959,11 @@ impl DocumentHost {
 		self.inner.protected_writes.read().clone()
 	}
 
+	/// What the file tools of this host may not read.
+	pub(crate) fn read_guard(&self) -> crate::read_guard::ReadGuard {
+		crate::read_guard::ReadGuard::new(&self.protected_writes())
+	}
+
 	/// Adds the session's protected paths to this host's set. The set only
 	/// grows.
 	pub(crate) fn extend_protected_writes(&self, paths: &[PathBuf]) {

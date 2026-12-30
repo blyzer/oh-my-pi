@@ -116,6 +116,10 @@ pub enum EnvdError {
 		/// The extension.
 		extension: Str,
 	},
+	/// A session that is not confined was given a grant beyond the sandbox
+	/// settings.
+	#[error("only a confined session can be granted more than the sandbox settings allow")]
+	UnconfinedGrant,
 	/// The project daemon on the environment socket enforces a different
 	/// sandbox and approval policy than the client resolved, so the client
 	/// must not run its tools there.

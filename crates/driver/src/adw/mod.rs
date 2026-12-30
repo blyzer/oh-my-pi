@@ -11,9 +11,15 @@
 //! here as observed evidence and go *into* the domain, rather than the domain
 //! reaching out for them.
 
+pub mod capabilities;
 pub mod definition;
+pub mod evidence;
+#[cfg(test)]
+mod evidence_tests;
 pub mod failpoint;
 pub mod independence;
+pub mod key_provider;
+pub mod legacy;
 pub mod production;
 pub mod reconcile;
 mod recover;
@@ -22,6 +28,9 @@ mod recover_tests;
 pub mod remote;
 pub mod resume;
 pub mod review;
+pub mod texts;
+#[cfg(test)]
+mod texts_tests;
 mod verdict;
 
 use std::{error::Error as StdError, future::Future, path::Path};
@@ -29,16 +38,21 @@ use std::{error::Error as StdError, future::Future, path::Path};
 pub use definition::{DefinitionError, PhaseSpec, WorkflowDefinition};
 pub use failpoint::{Failpoint, Failpoints};
 use omp_adw::{
-	NetworkScope, OnReject, Outcome, Phase, PhaseName, Posture, PostureError, ReplayError,
-	ReplayEvent, Run, RunError, SelectedInput, Step, WriteScope,
+	NetworkScope, OnReject, Outcome, Phase, PhaseKind, PhaseName, Posture, PostureError,
+	ReplayError, ReplayEvent, Run, RunError, SelectedInput, Step, WriteScope,
 };
 use omp_core::{Str, sf};
-use omp_journal::runlog::{
-	CapabilityRefusal, Confinement, CriterionRecord, EffectKey, IndependenceRecord, InputVersion,
-	PhaseDispatch, PhaseSettle, RunDone, RunHalt, RunLog, RunLogError, RunRecord, SettleStatus,
+use omp_journal::{
+	failure::{ExitFact, FailureFacts, GateFact, GateFactResult, Guidance, StopCause},
+	runlog::{
+		CapabilityRefusal, Confinement, CriterionRecord, EffectKey, IndependenceRecord, InputVersion,
+		PhaseDispatch, RunDone, RunHalt, RunLog, RunLogError, RunRecord, SettleStatus,
+	},
 };
 pub use recover::{Recovery, resume_with};
 use tokio_util::sync::CancellationToken;
+
+use self::texts::{Draft, EvidenceConfig, FreshGate, Held, Job};
 
 /// What a dispatched phase reported.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -73,15 +87,22 @@ pub struct PhaseResult {
 	/// What a refused command lacked. Absent when nothing was refused. A refusal
 	/// is no verdict on the work: the run stops with this attempt still open.
 	pub refusal:      Option<CapabilityRefusal>,
+	/// What the host knows about a rejection besides the text. When
+	/// [`FailureFacts::correction`] gives one, `feedback` is that sentence and
+	/// no free text.
+	pub facts:        Option<Box<FailureFacts>>,
 }
 
 /// A command or an external agent that its host refuses to start.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RefusedCommand {
 	/// What is missing, for the journal.
-	pub refusal: CapabilityRefusal,
+	pub refusal:  CapabilityRefusal,
 	/// The same for a reader, with what to do about it.
-	pub text:    Str,
+	pub text:     Str,
+	/// What a reader of the journal is told to do. `None` takes the guidance of
+	/// the refusal itself.
+	pub guidance: Option<Guidance>,
 }
 
 /// The disposition of one settled phase attempt.
@@ -160,6 +181,8 @@ pub struct RunExit<E: StdError + 'static> {
 	pub records: Vec<PhaseRecord>,
 	/// Why the run stopped, when it did not accept or fail.
 	pub reason:  Option<Str>,
+	/// What the person has to know about feedback that a resume could not read.
+	pub notices: Vec<Str>,
 }
 
 /// Production seams for posture resolution and phase dispatch.
@@ -206,10 +229,31 @@ pub trait AdwHost: Sync {
 		std::future::ready(Ok(Confinement::UnverifiedExternal))
 	}
 
-	/// The programs that a native agent phase without an isolation requirement
-	/// can start outside omp's sandbox.
-	fn unconfined_programs(&self) -> impl Future<Output = Result<Vec<Str>, Self::Error>> + Send {
+	/// Whether a phase that ran as `state` met a `requires` that bounds it. The
+	/// record of the phase stays what it is, and only
+	/// [`Confinement::OmpConfined`] counts where full confinement is needed.
+	fn holds_requirement(&self, _phase: &Phase, state: Confinement) -> bool {
+		state.isolates()
+	}
+
+	/// What a native agent phase can use to act outside omp's sandbox.
+	fn unconfined_programs<'a>(
+		&'a self,
+		_phase: &'a Phase,
+	) -> impl Future<Output = Result<Vec<Str>, Self::Error>> + Send + 'a {
 		std::future::ready(Ok(Vec::new()))
+	}
+
+	/// What this host offers to keep the texts of a run. The default keeps none.
+	fn evidence(&self) -> EvidenceConfig {
+		EvidenceConfig::default()
+	}
+
+	/// Has the next dispatch run every one of `gates` after its work and before
+	/// its result, so that no earlier observation counts. A host that cannot
+	/// answers `false`, and the attempt is not accepted.
+	fn run_gates_again(&self, gates: Vec<FreshGate>) -> bool {
+		gates.is_empty()
 	}
 
 	/// Why this host would not start `phase`. Asked for every phase of
@@ -333,7 +377,7 @@ pub async fn run_with<H: AdwHost>(
 	let run = Run::new(definition.workflow().clone())
 		.with_max_attempts(max_attempts)
 		.with_posture(posture);
-	drive(definition, max_attempts, host, cancel, log, run, failpoints).await
+	drive(definition, max_attempts, host, cancel, log, run, failpoints, Vec::new()).await
 }
 
 /// Resumes a run from its journal (ADR 0051 D5, D6).
@@ -453,12 +497,17 @@ fn effect_keys(
 /// Whether the attempt cannot have changed anything. Its posture proves that
 /// only where omp enforced it: a journal without the confinement, or a claim by
 /// an external sandbox, proves nothing.
-fn had_no_effect(dispatch: &PhaseDispatch) -> bool {
+fn had_no_effect(dispatch: &PhaseDispatch, model_phase: bool) -> bool {
 	dispatch.effects.is_empty()
-		&& dispatch.isolated()
+		&& dispatch.isolated_in(model_phase)
 		&& parse_posture(&dispatch.posture).is_some_and(|posture| {
 			posture.write == WriteScope::ReadOnly && posture.network == NetworkScope::Disabled
 		})
+}
+
+/// Whether a model runs `phase`.
+const fn is_model_phase(phase: &Phase) -> bool {
+	matches!(phase.kind, PhaseKind::Agent | PhaseKind::Review)
 }
 
 fn recorded_uncertain(records: &[RunRecord], phase: &PhaseName, attempt: u32) -> bool {
@@ -468,6 +517,7 @@ fn recorded_uncertain(records: &[RunRecord], phase: &PhaseName, attempt: u32) ->
 	})
 }
 
+#[allow(clippy::too_many_arguments, reason = "the one loop of a run")]
 async fn drive<H: AdwHost>(
 	definition: &WorkflowDefinition,
 	max_attempts: u32,
@@ -476,13 +526,16 @@ async fn drive<H: AdwHost>(
 	mut log: Option<&mut RunLog>,
 	mut run: Run,
 	failpoints: Option<&dyn Failpoints>,
+	// The phases whose rejection lost its text. Until each is accepted, the
+	// mandatory gates run again after every attempt.
+	mut owed: Vec<Str>,
 ) -> Result<RunExit<H::Error>, Error<H::Error>> {
+	let evidence = host.evidence();
 	let mut records = Vec::new();
 	// The domain reports *that* a run halted; only the phase's declared
 	// rejection route says why. Captured where both are in scope so the
 	// operator is told the actual cause, not a plausible one.
 	let mut halt_reason = None;
-
 	let start = run.snapshot();
 	if !start.halted && !cancel.is_cancelled() {
 		for (phase, state) in run.workflow().phases().iter().zip(&start.phases) {
@@ -496,7 +549,9 @@ async fn drive<H: AdwHost>(
 				Ok(None) => {},
 				Ok(Some(refused)) => return cannot_run(&mut log, records, phase, refused),
 				Err(source) => {
-					return host_failed(&mut log, records, phase, state.attempts + 1, None, source);
+					let attempt = state.attempts + 1;
+					return host_failed(&mut log, &evidence, records, phase, attempt, None, source)
+						.await;
 				},
 			}
 			let external = spec.external_agent().map(Str::as_str);
@@ -512,24 +567,20 @@ async fn drive<H: AdwHost>(
 						.confinement(phase, spec)
 						.await
 						.map_err(Error::Posture)?;
-					if !confinement.isolates() {
-						return cannot_run(
-							&mut log,
-							records,
-							phase,
-							crate::refusal::isolation(confinement, external),
-						);
+					if !host.holds_requirement(phase, confinement) {
+						let refused = crate::refusal::isolation(confinement, external);
+						return cannot_run(&mut log, records, phase, refused);
 					}
 				}
 			}
 		}
 	}
-
 	loop {
+		if let Some(held) = log.as_deref().and_then(|log| Held::new(log, &evidence)) {
+			held.release();
+		}
 		if cancel.is_cancelled() {
-			append(&mut log, || {
-				RunRecord::Halt(RunHalt { reason: Str::new_static("cancelled"), refusal: None })
-			})?;
+			append(&mut log, || RunRecord::Halt(RunHalt::new(StopCause::Cancelled)))?;
 			return Ok(cancelled(records));
 		}
 		let mut posture_error = None;
@@ -559,7 +610,7 @@ async fn drive<H: AdwHost>(
 					let reason =
 						Str::from(format!("phase `{}` carries no execution detail", phase.name.as_str()));
 					append(&mut log, || {
-						RunRecord::Halt(RunHalt { reason: reason.clone(), refusal: None })
+						RunRecord::Halt(halt(StopCause::NoExecutionDetail, phase.name.as_str(), None))
 					})?;
 					return Ok(halted(records, Some(reason)));
 				};
@@ -569,23 +620,50 @@ async fn drive<H: AdwHost>(
 					dispatched_posture = Some(host.phase_posture(&phase, spec).map_err(Error::Posture)?);
 				}
 				if let Err(source) = host.admit(&phase, spec) {
-					return host_failed(&mut log, records, &phase, attempt, None, source);
+					return host_failed(&mut log, &evidence, records, &phase, attempt, None, source)
+						.await;
 				}
-				let confinement = host
+				let mut confinement = host
 					.confinement(&phase, spec)
 					.await
 					.map_err(Error::Posture)?;
-				if needs_isolation(phase.requires) && !confinement.isolates() {
+				let mut unconfined_programs = beside(host, &phase, confinement).await?;
+				if needs_isolation(phase.requires) && !host.holds_requirement(&phase, confinement) {
 					let agent = spec.external_agent().map(Str::as_str);
 					let refused = crate::refusal::isolation(confinement, agent);
 					return cannot_run(&mut log, records, &phase, refused);
 				}
-				let unconfined_programs = if confinement == Confinement::PartlyConfined {
-					host.unconfined_programs().await.map_err(Error::Posture)?
-				} else {
+				let gates = if owed.is_empty() {
 					Vec::new()
+				} else {
+					fresh_gates(definition, &run, log.as_deref())
 				};
+				for gate in &gates {
+					let state = host
+						.confinement(&gate.phase, &gate.spec)
+						.await
+						.map_err(Error::Posture)?;
+					if !state.isolates() {
+						// The gate runs in this attempt, so the record of the attempt
+						// has to say it.
+						if confinement.isolates() {
+							confinement = Confinement::PartlyConfined;
+						}
+						unconfined_programs.push(sf!("verification {}", gate.phase.name.as_str()));
+					}
+				}
+				let gate_ids: Vec<Str> = gates
+					.iter()
+					.map(|gate| Str::new(gate.phase.name.as_str()))
+					.collect();
+				let gates_run = host.run_gates_again(gates);
 				failpoint::crash::<H::Error>(failpoints, Failpoint::BeforeDispatchAppend)?;
+				if !confinement.isolates()
+					&& let Some(held) = log.as_deref().and_then(|log| Held::new(log, &evidence))
+					&& !held.remove()
+				{
+					return cannot_run(&mut log, records, &phase, crate::refusal::stored_evidence());
+				}
 				let effects = effect_keys(log.as_deref(), definition, &phase.name, attempt);
 				append(&mut log, || {
 					RunRecord::Dispatch(PhaseDispatch {
@@ -607,35 +685,49 @@ async fn drive<H: AdwHost>(
 						effects,
 						confinement: Some(confinement),
 						unconfined_programs: unconfined_programs.clone(),
+						confinement_basis: Some(
+							omp_journal::runlog::ConfinementBasis::EffectiveCapabilities,
+						),
 					})
 				})?;
 				failpoint::crash::<H::Error>(failpoints, Failpoint::AfterDispatchAppend)?;
-				let result = match host
-					.dispatch(&phase, spec, attempt, correction.as_ref(), &inputs, cancel)
-					.await
-				{
+				let work = host.dispatch(&phase, spec, attempt, correction.as_ref(), &inputs, cancel);
+				let outcome = match log.as_deref().and_then(|log| Held::new(log, &evidence)) {
+					Some(held) => held.during(work).await,
+					None => work.await,
+				};
+				// What the phase could use can have changed while it ran. Its record
+				// stays, and what it left behind is not stored.
+				let mut evidence = evidence.clone();
+				if confinement.isolates() && log.is_some() {
+					let after = host.confinement(&phase, spec).await;
+					evidence.exposed = !after.is_ok_and(Confinement::isolates);
+					if evidence.exposed
+						&& let Some(held) = log.as_deref().and_then(|log| Held::new(log, &evidence))
+					{
+						// A failure is logged. It stops the next unconfined phase.
+						let _ = held.remove();
+					}
+				}
+				let stopped =
+					|| RunRecord::Halt(halt(StopCause::Cancelled, phase.name.as_str(), Some(attempt)));
+				let mut result = match outcome {
 					Ok(result) => result,
 					Err(_) if cancel.is_cancelled() => {
-						append(&mut log, || {
-							RunRecord::Halt(RunHalt {
-								reason:  Str::new_static("cancelled"),
-								refusal: None,
-							})
-						})?;
+						append(&mut log, stopped)?;
 						return Ok(cancelled(records));
 					},
 					Err(source) => {
 						let ran = Some((confinement, unconfined_programs));
-						return host_failed(&mut log, records, &phase, attempt, ran, source);
+						return host_failed(&mut log, &evidence, records, &phase, attempt, ran, source)
+							.await;
 					},
 				};
 				// A phase stopped by cancellation did not fail on its merits:
 				// feeding it back as a rejection would schedule (and report) a
 				// retry the run will never dispatch.
 				if cancel.is_cancelled() {
-					append(&mut log, || {
-						RunRecord::Halt(RunHalt { reason: Str::new_static("cancelled"), refusal: None })
-					})?;
+					append(&mut log, stopped)?;
 					return Ok(cancelled(records));
 				}
 				if let Some(refusal) = result.refusal {
@@ -644,29 +736,36 @@ async fn drive<H: AdwHost>(
 						phase.name.as_str(),
 						result.feedback.trim_end()
 					);
-					return blocked(&mut log, records, reason, refusal);
+					let drafts = if result.feedback.is_empty() {
+						Vec::new()
+					} else {
+						vec![Draft::detail(result.feedback.as_str())]
+					};
+					let texts = keep(log.as_deref(), &evidence, &phase, attempt, drafts).await;
+					let record = RunHalt {
+						refusal: Some(refusal),
+						facts: result.facts,
+						texts,
+						..halt(StopCause::CommandRefused, phase.name.as_str(), Some(attempt))
+					};
+					return blocked(&mut log, records, reason, record);
 				}
-				failpoint::crash::<H::Error>(failpoints, Failpoint::BeforeSettleAppend)?;
-				append(&mut log, || {
-					RunRecord::Settle(PhaseSettle {
-						phase: Str::new(phase.name.as_str()),
-						attempt,
-						status: if result.accepted {
-							SettleStatus::Accepted
-						} else {
-							SettleStatus::Rejected
-						},
-						feedback: result.feedback.clone(),
-						verdict: result.verdict.clone(),
-						independent: result.independent,
-						independence: result.independence,
-						reason: result.reason.clone(),
-						criteria: result.criteria.clone(),
-						confidence: result.confidence,
-						probability: result.probability,
-					})
-				})?;
+				if result.accepted && !gate_ids.is_empty() && !gates_run {
+					result = not_verified_again(&gate_ids);
+				}
+				if let Some(log) = log.as_deref_mut() {
+					let (mut settle, drafts) = texts::settle(phase.name.as_str(), attempt, &result);
+					let kept = keep(Some(log), &evidence, &phase, attempt, drafts).await;
+					texts::refer(&mut settle, kept);
+					failpoint::crash::<H::Error>(failpoints, Failpoint::BeforeSettleAppend)?;
+					log.append(&RunRecord::Settle(settle))?;
+				} else {
+					failpoint::crash::<H::Error>(failpoints, Failpoint::BeforeSettleAppend)?;
+				}
 				failpoint::crash::<H::Error>(failpoints, Failpoint::AfterSettleAppend)?;
+				if result.accepted {
+					owed.retain(|rejected| rejected != phase.name.as_str());
+				}
 				let feedback = result.feedback.clone();
 				let outcome = if result.accepted {
 					run.accept(&phase.name)?
@@ -706,10 +805,9 @@ async fn drive<H: AdwHost>(
 			// Dispatch is serial, so nothing is ever in flight here; a wait
 			// with an empty ready set means the graph cannot progress.
 			Step::Wait => {
-				let reason = Str::new_static("no phase can proceed");
-				append(&mut log, || {
-					RunRecord::Halt(RunHalt { reason: reason.clone(), refusal: None })
-				})?;
+				let record = RunHalt::new(StopCause::NoPhaseCanProceed);
+				let reason = record.reason.clone();
+				append(&mut log, || RunRecord::Halt(record))?;
 				return Ok(halted(records, Some(reason)));
 			},
 			// Blocked on posture is resumable: the host's posture may change.
@@ -718,7 +816,13 @@ async fn drive<H: AdwHost>(
 			},
 			Step::Done { accepted: true } => {
 				append(&mut log, || RunRecord::Done(RunDone { accepted: true }))?;
-				return Ok(RunExit { code: 0, status: RunStatus::Accepted, records, reason: None });
+				return Ok(RunExit {
+					code: 0,
+					status: RunStatus::Accepted,
+					records,
+					reason: None,
+					notices: Vec::new(),
+				});
 			},
 			// The engine halted the run on a rejection route: that is final,
 			// and replay reproduces it, so the journal ends here.
@@ -727,6 +831,111 @@ async fn drive<H: AdwHost>(
 				return Ok(halted(records, halt_reason));
 			},
 		}
+	}
+}
+
+/// What runs beside a phase that is only partly confined.
+async fn beside<H: AdwHost>(
+	host: &H,
+	phase: &Phase,
+	confinement: Confinement,
+) -> Result<Vec<Str>, Error<H::Error>> {
+	if confinement != Confinement::PartlyConfined {
+		return Ok(Vec::new());
+	}
+	host
+		.unconfined_programs(phase)
+		.await
+		.map_err(Error::Posture)
+}
+
+/// Stores the texts of one attempt. There is nothing to store without a
+/// journal.
+fn keep(
+	log: Option<&RunLog>,
+	evidence: &EvidenceConfig,
+	phase: &Phase,
+	attempt: u32,
+	drafts: Vec<Draft>,
+) -> impl Future<Output = Vec<omp_journal::evidence::TextRef>> + Send + use<> {
+	let job = log.map(|log| Job::new(log, evidence, phase.name.as_str(), attempt, drafts));
+	async move {
+		match job {
+			Some(job) => job.keep().await,
+			None => Vec::new(),
+		}
+	}
+}
+
+/// The verification phases whose pass is in force, with what they consumed.
+fn fresh_gates(definition: &WorkflowDefinition, run: &Run, log: Option<&RunLog>) -> Vec<FreshGate> {
+	let states = run.snapshot().phases;
+	run.workflow()
+		.phases()
+		.iter()
+		.zip(&states)
+		.filter(|(_, state)| state.status == omp_adw::PhaseStatus::Passed)
+		.filter_map(|(phase, _)| {
+			let spec = definition.spec(&phase.name)?;
+			if !matches!(spec, PhaseSpec::Verification(_)) {
+				return None;
+			}
+			let phase: &Phase = phase.as_ref();
+			let inputs = log
+				.into_iter()
+				.flat_map(RunLog::records)
+				.filter_map(|record| match record {
+					RunRecord::Dispatch(dispatch) if dispatch.phase == phase.name.as_str() => {
+						Some(&dispatch.inputs)
+					},
+					_ => None,
+				})
+				.last()
+				.into_iter()
+				.flatten()
+				.map(|input| SelectedInput {
+					phase:   PhaseName::new(input.phase.clone()),
+					version: input.version,
+				})
+				.collect();
+			Some(FreshGate { phase: phase.clone(), spec: spec.clone(), inputs })
+		})
+		.collect()
+}
+
+/// What is known about a command that ran.
+fn failed_command(program: &str, outcome: omp_exec::Outcome) -> FailureFacts {
+	FailureFacts {
+		program: Some(Str::new(program)),
+		exit: Some(match outcome {
+			omp_exec::Outcome::Exited { code } => ExitFact::Code(code),
+			omp_exec::Outcome::Signalled { signal } => ExitFact::Signal(signal),
+		}),
+		..FailureFacts::default()
+	}
+}
+
+/// The rejection of an attempt whose mandatory gates could not run again.
+fn not_verified_again(gates: &[Str]) -> PhaseResult {
+	let facts = FailureFacts {
+		gates: gates
+			.iter()
+			.map(|id| GateFact { id: id.clone(), result: GateFactResult::Inconclusive })
+			.collect(),
+		..FailureFacts::default()
+	};
+	PhaseResult {
+		accepted:     false,
+		feedback:     facts.correction().unwrap_or_default(),
+		verdict:      Some(Str::new_static("reject")),
+		independent:  None,
+		independence: None,
+		reason:       None,
+		criteria:     None,
+		confidence:   None,
+		probability:  None,
+		refusal:      None,
+		facts:        Some(Box::new(facts)),
 	}
 }
 
@@ -748,6 +957,11 @@ pub(crate) fn bounds_network(requires: omp_adw::Requirement) -> bool {
 		.is_some_and(|scope| scope != NetworkScope::Unrestricted)
 }
 
+/// A halt at `phase`. The attempt is absent when nothing was dispatched.
+fn halt(cause: StopCause, phase: &str, attempt: Option<u32>) -> RunHalt {
+	RunHalt { phase: Some(Str::new(phase)), attempt, ..RunHalt::new(cause) }
+}
+
 /// Ends a run at a phase that its host refuses to start.
 fn cannot_run<E: StdError + 'static>(
 	log: &mut Option<&mut RunLog>,
@@ -756,7 +970,15 @@ fn cannot_run<E: StdError + 'static>(
 	refused: RefusedCommand,
 ) -> Result<RunExit<E>, Error<E>> {
 	let reason = sf!("phase `{}` cannot run: {}", phase.name.as_str(), refused.text.trim_end());
-	blocked(log, records, reason, refused.refusal)
+	let guidance = refused
+		.guidance
+		.or_else(|| Some(Guidance::of(&refused.refusal)));
+	let record = RunHalt {
+		refusal: Some(refused.refusal),
+		facts: Some(Box::new(FailureFacts { guidance, ..FailureFacts::default() })),
+		..halt(StopCause::CannotRun, phase.name.as_str(), None)
+	};
+	blocked(log, records, reason, record)
 }
 
 /// Ends a run that lacks a capability. It can be resumed once the user provides
@@ -765,10 +987,16 @@ fn blocked<E: StdError + 'static>(
 	log: &mut Option<&mut RunLog>,
 	records: Vec<PhaseRecord>,
 	reason: Str,
-	refusal: CapabilityRefusal,
+	record: RunHalt,
 ) -> Result<RunExit<E>, Error<E>> {
-	append(log, || RunRecord::Halt(RunHalt { reason: reason.clone(), refusal: Some(refusal) }))?;
-	Ok(RunExit { code: 1, status: RunStatus::Blocked, records, reason: Some(reason) })
+	append(log, || RunRecord::Halt(record))?;
+	Ok(RunExit {
+		code: 1,
+		status: RunStatus::Blocked,
+		records,
+		reason: Some(reason),
+		notices: Vec::new(),
+	})
 }
 
 /// Ends a run at a phase whose requirement the host does not meet.
@@ -777,7 +1005,15 @@ fn unmet_requirement<E: StdError + 'static>(
 	records: Vec<PhaseRecord>,
 	unmet: &PostureError,
 ) -> Result<RunExit<E>, Error<E>> {
-	blocked(log, records, sf!("{unmet}"), posture_refusal(unmet))
+	let (PostureError::Unreported { phase }
+	| PostureError::Write { phase, .. }
+	| PostureError::Network { phase, .. }
+	| PostureError::Approval { phase, .. }) = unmet;
+	let record = RunHalt {
+		refusal: Some(posture_refusal(unmet)),
+		..halt(StopCause::RequirementNotMet, phase.as_str(), None)
+	};
+	blocked(log, records, sf!("{unmet}"), record)
 }
 
 /// The requirement the host does not meet, as the journal keeps it.
@@ -798,6 +1034,7 @@ fn posture_refusal(error: &PostureError) -> CapabilityRefusal {
 		capability: Str::new_static(capability),
 		target,
 		enforced_by: Str::new_static("host"),
+		key: None,
 	}
 }
 
@@ -813,21 +1050,26 @@ fn append(
 }
 
 /// Journals a phase its host could not run, and ends the run with it.
-fn host_failed<E: StdError + 'static>(
+async fn host_failed<E: StdError + 'static>(
 	log: &mut Option<&mut RunLog>,
+	evidence: &EvidenceConfig,
 	mut records: Vec<PhaseRecord>,
 	phase: &Phase,
 	attempt: u32,
 	ran: Option<(Confinement, Vec<Str>)>,
 	source: E,
 ) -> Result<RunExit<E>, Error<E>> {
+	let drafts = if ran.is_some() {
+		vec![Draft::detail(texts::error_text(&source))]
+	} else {
+		Vec::new()
+	};
+	let texts = keep(log.as_deref(), evidence, phase, attempt, drafts).await;
+	let dispatched = ran.is_some().then_some(attempt);
 	append(log, || {
 		RunRecord::Halt(RunHalt {
-			reason:  Str::from(format!(
-				"phase `{}` attempt {attempt} failed in its host",
-				phase.name.as_str()
-			)),
-			refusal: None,
+			texts,
+			..halt(StopCause::HostFailed, phase.name.as_str(), dispatched)
 		})
 	})?;
 	let (confinement, unconfined_programs) = ran.unzip();
@@ -854,15 +1096,19 @@ fn failed<E: StdError + 'static>(
 		status: RunStatus::Failed(PhaseFailure { phase: Str::new(phase), attempt, source }),
 		records,
 		reason: None,
+		notices: Vec::new(),
 	}
 }
 
-fn cancelled<E: StdError + 'static>(records: Vec<PhaseRecord>) -> RunExit<E> {
-	RunExit { code: 130, status: RunStatus::Cancelled, records, reason: None }
+const fn cancelled<E: StdError + 'static>(records: Vec<PhaseRecord>) -> RunExit<E> {
+	RunExit { code: 130, status: RunStatus::Cancelled, records, reason: None, notices: Vec::new() }
 }
 
-fn halted<E: StdError + 'static>(records: Vec<PhaseRecord>, reason: Option<Str>) -> RunExit<E> {
-	RunExit { code: 1, status: RunStatus::Halted, records, reason }
+const fn halted<E: StdError + 'static>(
+	records: Vec<PhaseRecord>,
+	reason: Option<Str>,
+) -> RunExit<E> {
+	RunExit { code: 1, status: RunStatus::Halted, records, reason, notices: Vec::new() }
 }
 fn describe(outcome: &Outcome) -> Str {
 	match outcome {
@@ -896,6 +1142,7 @@ mod tests {
 
 	use omp_adw::{ApprovalScope, NetworkScope, WriteScope, replay};
 	use omp_ext::workspace_trust::{WorkspaceTrust, inventory::WORKFLOWS_DIR};
+	use omp_journal::runlog::PhaseSettle;
 	use omp_review::{
 		DispositionDecided, ReviewBinding, ReviewDecision, ReviewEvent, ReviewSessionId, Revision,
 	};
@@ -944,6 +1191,7 @@ mod tests {
 				confidence:   None,
 				probability:  None,
 				refusal:      None,
+				facts:        None,
 			}))
 		}
 	}
@@ -1196,6 +1444,7 @@ mod tests {
 				confidence:   None,
 				probability:  None,
 				refusal:      None,
+				facts:        None,
 			}))
 		}
 	}
@@ -1398,6 +1647,7 @@ mod tests {
 				confidence:   None,
 				probability:  None,
 				refusal:      None,
+				facts:        None,
 			}))
 		}
 	}
@@ -1432,6 +1682,7 @@ mod tests {
 			workspace_root:      Str::new_static("/project"),
 			workspace_head:      None,
 			created:             Str::new_static("2026-11-12T00:00:00Z"),
+			capabilities:        Vec::new(),
 		}
 	}
 
@@ -1445,6 +1696,7 @@ mod tests {
 			effects:             Vec::new(),
 			confinement:         Some(Confinement::OmpConfined),
 			unconfined_programs: Vec::new(),
+			confinement_basis:   Some(omp_journal::runlog::ConfinementBasis::EffectiveCapabilities),
 		})
 	}
 
@@ -1456,7 +1708,11 @@ mod tests {
 		let RunRecord::Dispatch(confined) = dispatch("plan", CONFINED) else {
 			panic!("a dispatch");
 		};
-		assert!(had_no_effect(&confined));
+		assert!(had_no_effect(&confined, true));
+		// An older omp did not verify the state of a model phase.
+		let unmarked = PhaseDispatch { confinement_basis: None, ..confined.clone() };
+		assert!(!had_no_effect(&unmarked, true));
+		assert!(had_no_effect(&unmarked, false), "control: a command");
 		for confinement in [
 			None,
 			Some(Confinement::Unconfined),
@@ -1465,7 +1721,7 @@ mod tests {
 			Some(Confinement::UnverifiedExternal),
 		] {
 			let attempt = PhaseDispatch { confinement, ..confined.clone() };
-			assert!(!had_no_effect(&attempt), "{confinement:?}");
+			assert!(!had_no_effect(&attempt, true), "{confinement:?}");
 		}
 	}
 
@@ -1539,6 +1795,8 @@ mod tests {
 			criteria:     None,
 			confidence:   None,
 			probability:  None,
+			texts:        Vec::new(),
+			facts:        None,
 		})
 	}
 
@@ -1756,6 +2014,11 @@ depends_on = ["build"]
 		log.append(&RunRecord::Halt(RunHalt {
 			reason:  Str::new_static("stopped by the operator"),
 			refusal: None,
+			cause:   None,
+			facts:   None,
+			texts:   Vec::new(),
+			phase:   None,
+			attempt: None,
 		}))
 		.expect("halt");
 		drop(log);
@@ -1875,6 +2138,7 @@ depends_on = ["build"]
 				confidence:   None,
 				probability:  None,
 				refusal:      None,
+				facts:        None,
 			}))
 		}
 	}

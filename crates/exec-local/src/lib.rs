@@ -323,6 +323,18 @@ fn settle(
 	ExecutionEvent::Settled(event)
 }
 
+/// How the note begins that names what a program said it was refused.
+const REPORTED: &str = "sandbox: the program reported that it was refused `";
+
+/// The path in that note, when `output` has one. The program chose it and can
+/// print such a line itself, so it is a hint for a reader and nothing else.
+#[must_use]
+pub fn reported_refusal(output: &[u8]) -> Option<&str> {
+	let output = std::str::from_utf8(output).ok()?;
+	let (_, path) = output.rsplit_once(REPORTED)?;
+	Some(path.split_once('`')?.0)
+}
+
 /// What the environment said about a command that failed, one note a line.
 fn failure_notes(
 	status: &omp_proto::env::v1::ExecStatusMsg,
@@ -335,7 +347,8 @@ fn failure_notes(
 	}
 	let mut notes = String::new();
 	if let Some(reported) = reported {
-		notes.push_str("\nsandbox: the program reported that it was refused `");
+		notes.push('\n');
+		notes.push_str(REPORTED);
 		notes.push_str(reported);
 		notes.push_str(
 			"`; the sandbox recorded nothing, so this can be wrong. If it is right, another attempt \

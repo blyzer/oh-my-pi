@@ -87,6 +87,9 @@ const NOT_CONFINED: &[(&str, usize)] = &[
 	("envd/src/ext_git.rs", 7),
 	("envd/src/exthost/backends.rs", 6),
 	("envd/src/forge_worktree.rs", 4),
+	// In `.git`, which is closed to every session, before the first process of a
+	// workflow phase and after its last. The phase itself cannot call it.
+	("envd/src/git_access.rs", 7),
 	("envd/src/managed_skills.rs", 11),
 	("envd/src/mcp/config/config_store.rs", 8),
 	("envd/src/mcp/smithery.rs", 6),

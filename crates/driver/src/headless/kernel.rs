@@ -160,6 +160,12 @@ pub struct KernelOptions {
 	/// access and no extension egress
 	/// (`omp_tools::roster::SelectedRoster::offline`). Inference still works.
 	pub offline:            bool,
+	/// Write nothing of what happens in this session, or in a session of its
+	/// subagents, to a journal or a blob store.
+	pub withheld:           bool,
+	/// What the user granted this one session beyond the sandbox settings. It
+	/// needs [`Self::confined`].
+	pub sandbox_grant:      omp_envd::exec_settings::SandboxGrant,
 	/// Disable every project tool while retaining normal inference discovery.
 	pub no_tools:           bool,
 	/// Restrict the registry to these validated stable tool names.
@@ -2667,6 +2673,9 @@ pub async fn compose_kernel(
 		.sessions
 		.clone()
 		.unwrap_or_else(|| Arc::new(crate::sessions::SessionRegistry::new()));
+	if options.withheld {
+		live_sessions.withhold();
+	}
 	// The workspace's trust decision gates every project-sourced input this
 	// composition loads; a child composition inherits its parent's.
 	let workspace_trust = options.workspace_trust.decide(data_dir, &project_root);
@@ -2797,7 +2806,7 @@ pub async fn compose_kernel(
 	if options.offline {
 		roster = roster.offline();
 	}
-	let bridges = if tools_enabled {
+	let mut bridges = if tools_enabled {
 		omp_envd::RegistryBridges {
 			command_credentials: Some(Arc::new(crate::bridges::CommandCredentials)),
 			search: inference_bridge
@@ -2839,6 +2848,7 @@ pub async fn compose_kernel(
 			..omp_envd::RegistryBridges::default()
 		}
 	};
+	bridges.sandbox_grant.clone_from(&options.sandbox_grant);
 
 	// Control grants come only from the operator's grant records, which native
 	// admission has already applied to the native specs; the specs the caller
@@ -3565,6 +3575,9 @@ pub async fn compose_kernel(
 			Arc::clone(&ctx),
 		)));
 	}
+	if live_sessions.is_withheld() {
+		session.withhold_everything();
+	}
 	Ok((kernel, session, prompt))
 }
 
@@ -4258,9 +4271,12 @@ fn select_journal_path(
 	if !ephemeral {
 		return Ok(sessions_dir.join(format!("{}.oms", Ulid::generate())));
 	}
+	let mut builder = fs::DirBuilder::new();
+	#[cfg(unix)]
+	std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
 	loop {
 		let root = std::env::temp_dir().join(format!("omp-session-{}", Ulid::generate()));
-		match fs::create_dir(&root) {
+		match builder.create(&root) {
 			Ok(()) => return Ok(root.join("session.oms")),
 			Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {},
 			Err(error) => return Err(error.into()),

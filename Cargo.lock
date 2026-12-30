@@ -8418,6 +8418,7 @@ dependencies = [
  "url",
  "windows-sys 0.61.2",
  "xutf",
+ "zbus",
  "zeroize",
 ]
 

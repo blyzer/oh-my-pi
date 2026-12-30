@@ -10,9 +10,15 @@ use std::{
 };
 
 use omp_core::{CowBytes, Str, dirs::DataDirError};
-use omp_journal::runlog::{
-	PhaseDispatch, PhaseSettle, PhaseUncertain, RunLog, RunLogError, RunRecord, RunStart,
-	SettleStatus,
+use omp_journal::{
+	cleanup,
+	diagnostic::{self, EvidenceView, name},
+	failure::legacy_reason,
+	retention::RetentionRecord,
+	runlog::{
+		PhaseDispatch, PhaseSettle, PhaseUncertain, RunHalt, RunLog, RunLogError, RunRecord,
+		RunStart, SettleStatus,
+	},
 };
 use omp_tools::read::{
 	Fault,
@@ -203,6 +209,22 @@ impl AdwResolver {
 			}
 		);
 		let _ = writeln!(out, "- Workspace trusted: {}", yes_no(start.workspace_trusted));
+		for held in &start.capabilities {
+			let write = held.write.iter().map(|path| format!("write {path}"));
+			let network = held
+				.network
+				.iter()
+				.map(|endpoint| format!("network {endpoint}"));
+			let git = held.git.iter().map(|path| format!("commit in {path}"));
+			let cache = held.cache.iter().map(|tool| format!("cache {tool}"));
+			let granted = write
+				.chain(network)
+				.chain(git)
+				.chain(cache)
+				.collect::<Vec<_>>()
+				.join(", ");
+			let _ = writeln!(out, "- Granted to phase {}: {}", held.phase, one_line(&granted));
+		}
 		let _ = writeln!(
 			out,
 			"- Model: {}{}",
@@ -227,6 +249,13 @@ impl AdwResolver {
 				let _ = writeln!(out, "{}", attempt_line(attempt));
 			}
 		}
+		let failures = diagnostic::failures(&records, &evidence_view(self.runs_dir()?, id));
+		if !failures.is_empty() {
+			out.push_str("\n## Failures\n\n");
+			for line in failures {
+				let _ = writeln!(out, "{line}");
+			}
+		}
 		out.push_str("\n## Result\n\n");
 		let _ = writeln!(out, "{}", result_line(&records));
 		Ok(out)
@@ -237,6 +266,34 @@ impl AdwResolver {
 #[must_use]
 pub fn runs_dir(data_dir: &Path) -> PathBuf {
 	data_dir.join("adw").join("runs")
+}
+
+/// What a reader is told about the evidence of the run `id`.
+#[must_use]
+pub fn evidence_view(runs_dir: &Path, id: &str) -> EvidenceView {
+	let standing = id
+		.parse::<omp_core::Ulid>()
+		.ok()
+		.and_then(|run| RetentionRecord::read(runs_dir, run).ok())
+		.and_then(|record| cleanup::standing(runs_dir, &record).ok());
+	let now = jiff::Timestamp::now().as_millisecond();
+	let limit = standing.and_then(|standing| i64::try_from(standing.limit_ms).ok());
+	EvidenceView {
+		run:     Str::new(id),
+		limit:   limit
+			.and_then(|limit| jiff::Timestamp::from_millisecond(limit).ok())
+			.map(|limit| Str::from(limit.to_string())),
+		expired: limit.is_some_and(|limit| now >= limit),
+	}
+}
+
+/// The reason of a halt in words of omp.
+fn halt_reason(halt: &RunHalt) -> &str {
+	if legacy_reason(&halt.reason, halt.cause) {
+		"an older omp recorded the reason as text"
+	} else {
+		halt.reason.as_str()
+	}
 }
 
 /// A run id that was empty, escaped the runs directory, or held odd characters.
@@ -338,7 +395,7 @@ fn outcome(records: &[RunRecord]) -> String {
 	match records.last() {
 		Some(RunRecord::Done(done)) if done.accepted => "done".to_owned(),
 		Some(RunRecord::Done(_)) => "done (not accepted)".to_owned(),
-		Some(RunRecord::Halt(halt)) => format!("halted: {}", one_line(&halt.reason)),
+		Some(RunRecord::Halt(halt)) => format!("halted: {}", halt_reason(halt)),
 		Some(RunRecord::Uncertain(uncertain)) => {
 			format!("uncertain: phase {} attempt {}", uncertain.phase, uncertain.attempt)
 		},
@@ -350,10 +407,11 @@ fn result_line(records: &[RunRecord]) -> String {
 	match records.last() {
 		Some(RunRecord::Done(done)) if done.accepted => "Done: every phase was accepted.".to_owned(),
 		Some(RunRecord::Done(_)) => "Done: the run finished without being accepted.".to_owned(),
-		Some(RunRecord::Halt(halt)) => format!("Halted: {}", halt.reason),
+		Some(RunRecord::Halt(halt)) => format!("Halted: {}", halt_reason(halt)),
 		Some(RunRecord::Uncertain(uncertain)) => format!(
-			"Uncertain: phase {} attempt {} could not be decided ({}).",
-			uncertain.phase, uncertain.attempt, uncertain.reason
+			"Uncertain: phase {} attempt {} could not be decided.",
+			name(&uncertain.phase),
+			uncertain.attempt
 		),
 		_ => "In progress: no halt or done record yet.".to_owned(),
 	}
@@ -436,7 +494,7 @@ fn isolation(phases: &[PhaseView]) -> String {
 	if open.is_empty() {
 		"omp confined every phase".to_owned()
 	} else {
-		format!("not confined by omp: {}", open.join(", "))
+		format!("not shown to be confined by omp: {}", open.join(", "))
 	}
 }
 
@@ -451,6 +509,9 @@ fn attempt_line(attempt: &Attempt) -> String {
 			match dispatch.confinement {
 				Some(confinement) => {
 					let _ = write!(line, "; {confinement}");
+					if confinement.isolates() && !dispatch.isolated() {
+						line.push_str(" (recorded by an older omp, which did not verify model phases)");
+					}
 					if !dispatch.unconfined_programs.is_empty() {
 						let programs = dispatch.unconfined_programs.join(", ");
 						let _ = write!(line, " (not confined: {programs})");
@@ -477,11 +538,8 @@ fn attempt_line(attempt: &Attempt) -> String {
 			SettleStatus::Rejected => "rejected",
 			SettleStatus::Failed => "failed",
 		});
-		if !settle.feedback.is_empty() {
-			let _ = write!(line, ": {}", one_line(&settle.feedback));
-		}
-	} else if let Some(uncertain) = &attempt.uncertain {
-		let _ = write!(line, "uncertain: {}", one_line(&uncertain.reason));
+	} else if attempt.uncertain.is_some() {
+		line.push_str("uncertain");
 	} else {
 		line.push_str("not settled");
 	}
@@ -581,7 +639,7 @@ impl Resolve for AdwResolver {
 
 #[cfg(test)]
 mod tests {
-	use omp_journal::runlog::{Confinement, EffectKey, InputVersion, RunDone, RunHalt};
+	use omp_journal::runlog::{Confinement, EffectKey, InputVersion, RunDone};
 	use omp_review::{
 		DispositionDecided, ReviewBinding, ReviewDecision, ReviewEvent, ReviewSessionId, Revision,
 	};
@@ -603,6 +661,7 @@ mod tests {
 			workspace_root:      Str::new("/work/project"),
 			workspace_head:      None,
 			created:             Str::new(created),
+			capabilities:        Vec::new(),
 		}
 	}
 
@@ -616,6 +675,7 @@ mod tests {
 			effects: Vec::<EffectKey>::new(),
 			confinement: Some(Confinement::OmpConfined),
 			unconfined_programs: Vec::new(),
+			confinement_basis: Some(omp_journal::runlog::ConfinementBasis::EffectiveCapabilities),
 		})
 	}
 
@@ -632,6 +692,8 @@ mod tests {
 			criteria: None,
 			confidence: None,
 			probability: None,
+			texts: Vec::new(),
+			facts: None,
 		})
 	}
 
@@ -660,6 +722,23 @@ mod tests {
 			.map(|bytes| String::from_utf8(bytes.to_vec()).unwrap())
 	}
 
+	/// The CLI prints the lines of [`diagnostic::failures`], which knows of no
+	/// terminal, and this view shows the same ones.
+	#[tokio::test]
+	async fn failure_diagnostic_is_the_same_with_and_without_a_terminal() {
+		let temp = tempfile::tempdir().unwrap();
+		let run = "01DDDDDDDDDDDDDDDDDDDDDDDD";
+		let records = [dispatch("build", 1), settle("build", 1, SettleStatus::Rejected, "RAW")];
+		write_run(temp.path(), run, "ship", "2026-12-29T00:00:00Z", &records);
+		let stored = RunLog::read(temp.path().join(format!("{run}.oms"))).unwrap();
+		let lines = diagnostic::failures(&stored, &evidence_view(temp.path(), run));
+		assert!(lines.len() > 1, "{lines:?}");
+		let resolver = AdwResolver::new(temp.path().to_path_buf());
+		let shown = read(&resolver, run).await.unwrap();
+		assert!(shown.contains(&lines.join("\n")), "{lines:?} in {shown}");
+		assert!(!shown.contains("RAW"), "{shown}");
+	}
+
 	/// A run says which phases omp did not confine. A record from before the
 	/// state existed counts as one of them.
 	#[tokio::test]
@@ -672,6 +751,12 @@ mod tests {
 		};
 		let temp = tempfile::tempdir().unwrap();
 		let confined = under("build", Some(Confinement::OmpConfined));
+		let unmarked = match dispatch("older", 1) {
+			RunRecord::Dispatch(record) => {
+				RunRecord::Dispatch(PhaseDispatch { confinement_basis: None, ..record })
+			},
+			other => other,
+		};
 		for (run, records, isolation) in [
 			("01AAAAAAAAAAAAAAAAAAAAAAAA", vec![], "no phase has run"),
 			("01BBBBBBBBBBBBBBBBBBBBBBBB", vec![confined.clone()], "omp confined every phase"),
@@ -682,8 +767,9 @@ mod tests {
 					under("agent", Some(Confinement::UnverifiedExternal)),
 					under("open", Some(Confinement::Unconfined)),
 					under("old", None),
+					unmarked,
 				],
-				"not confined by omp: agent, open, old",
+				"not shown to be confined by omp: agent, open, old, older",
 			),
 		] {
 			write_run(temp.path(), run, "ship", "2026-01-01T00:00:00Z", &records);
@@ -692,9 +778,13 @@ mod tests {
 				.unwrap();
 			assert!(detail.contains(&format!("- Isolation: {isolation}\n")), "{detail}");
 			if records.len() > 1 {
-				for state in
-					["; omp-confined", "; unverified-external", "; unconfined", "; unverified ("]
-				{
+				for state in [
+					"; omp-confined ->",
+					"; omp-confined (recorded by an older omp",
+					"; unverified-external",
+					"; unconfined",
+					"; unverified (",
+				] {
 					assert_eq!(detail.matches(state).count(), 1, "{state}\n{detail}");
 				}
 			}
@@ -713,7 +803,15 @@ mod tests {
 			dispatch("build", 1),
 			settle("build", 1, SettleStatus::Rejected, "tests fail"),
 			dispatch("build", 2),
-			RunRecord::Halt(RunHalt { reason: Str::new("operator cancelled"), refusal: None }),
+			RunRecord::Halt(RunHalt {
+				reason:  Str::new("operator cancelled"),
+				refusal: None,
+				cause:   None,
+				facts:   None,
+				texts:   Vec::new(),
+				phase:   None,
+				attempt: None,
+			}),
 		]);
 		write_run(temp.path(), "01CCCCCCCCCCCCCCCCCCCCCCCC", "other", "2026-01-03T00:00:00Z", &[
 			dispatch("scan", 1),
@@ -724,7 +822,10 @@ mod tests {
 		let listing = read(&resolver, "runs").await.unwrap();
 		assert_eq!(listing, read(&resolver, "").await.unwrap());
 		assert!(listing.contains("outcome: done\n"), "{listing}");
-		assert!(listing.contains("outcome: halted: operator cancelled"), "{listing}");
+		assert!(
+			listing.contains("outcome: halted: an older omp recorded the reason as text"),
+			"{listing}"
+		);
 		assert!(listing.contains("outcome: in progress"), "{listing}");
 		assert!(listing.contains("Skipped 1 unreadable run log(s)"), "{listing}");
 		let newest = listing.find("01CCCC").unwrap();
@@ -737,10 +838,10 @@ mod tests {
 		assert!(detail.contains("- Project: /work/project"), "{detail}");
 		assert!(detail.contains("- Exec policy: sandboxed"), "{detail}");
 		assert!(detail.contains("### build"), "{detail}");
+		assert!(!detail.contains("tests fail") && !detail.contains("operator cancelled"), "{detail}");
 		assert!(
 			detail.contains(
-				"attempt 1: dispatched to native (posture workspace-write); omp-confined -> rejected: \
-				 tests fail"
+				"attempt 1: dispatched to native (posture workspace-write); omp-confined -> rejected"
 			),
 			"{detail}"
 		);
@@ -751,7 +852,7 @@ mod tests {
 			),
 			"{detail}"
 		);
-		assert!(detail.contains("Halted: operator cancelled"), "{detail}");
+		assert!(detail.contains("Halted: an older omp recorded the reason as text"), "{detail}");
 
 		let entries = resolver.list("runs", 10, 4096).await.unwrap();
 		assert_eq!(entries.entries.len(), 4);
@@ -835,7 +936,15 @@ mod tests {
 			dispatch("build", 1),
 			settle("build", 1, SettleStatus::Rejected, "tests fail"),
 			dispatch("build", 2),
-			RunRecord::Halt(RunHalt { reason: Str::new("operator cancelled"), refusal: None }),
+			RunRecord::Halt(RunHalt {
+				reason:  Str::new("operator cancelled"),
+				refusal: None,
+				cause:   None,
+				facts:   None,
+				texts:   Vec::new(),
+				phase:   None,
+				attempt: None,
+			}),
 		]);
 		let mut builder = omp_tools::read::resolver::ResolverTable::builder();
 		builder
@@ -848,7 +957,10 @@ mod tests {
 
 		let listing = registry_read(&table, "adw://runs").await.unwrap();
 		assert!(listing.contains(&format!("adw://{run}")), "{listing}");
-		assert!(listing.contains("outcome: halted: operator cancelled"), "{listing}");
+		assert!(
+			listing.contains("outcome: halted: an older omp recorded the reason as text"),
+			"{listing}"
+		);
 		assert_eq!(listing, registry_read(&table, "adw://").await.unwrap());
 
 		let detail = registry_read(&table, &format!("adw://{run}"))
@@ -856,11 +968,13 @@ mod tests {
 			.unwrap();
 		assert!(detail.contains("### build"), "{detail}");
 		assert!(
-			detail.contains("attempt 1: ") && detail.contains("rejected: tests fail"),
+			detail.contains("attempt 1: ")
+				&& detail.contains("-> rejected")
+				&& !detail.contains("tests fail"),
 			"{detail}"
 		);
 		assert!(detail.contains("attempt 2: ") && detail.contains("not settled"), "{detail}");
-		assert!(detail.contains("Halted: operator cancelled"), "{detail}");
+		assert!(detail.contains("Halted: an older omp recorded the reason as text"), "{detail}");
 
 		let refused = registry_read(&table, "adw://../x").await.unwrap_err();
 		assert!(matches!(refused, Fault::Invalid { .. }), "{refused:?}");

@@ -14,7 +14,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
 	admission::{Provenance, SandboxState},
+	git_access::GitAccess,
 	path_deny::{lies_within, on_disk},
+	tool_url::runs_dir,
 };
 
 /// Exec sandbox posture selected by the user.
@@ -399,12 +401,13 @@ pub struct SandboxSettings {
 	/// Absolute paths the session owner protects from sandboxed writes,
 	/// wherever a sandbox spec is built and enforced, whether they exist yet or
 	/// not: the operator grants store, the user extension root and the
-	/// credential store files. The credential store files are also denied to
-	/// sandboxed reads (`is_credential_store_path`). Not a user
-	/// convar. Skipped when empty so the policy digest of settings without
-	/// protected paths is unchanged. Serialized lossily, so a path that is not
-	/// valid UTF-8 still digests: only the daemon policy digest serializes
-	/// settings, and enforcement reads the exact paths.
+	/// credential store files. The credential store files and the directory of
+	/// the ADW runs are also denied to sandboxed reads
+	/// (`is_read_protected_path`). Not a user convar. Skipped when empty so the
+	/// policy digest of settings without protected paths is unchanged.
+	/// Serialized lossily, so a path that is not valid UTF-8 still digests:
+	/// only the daemon policy digest serializes settings, and enforcement reads
+	/// the exact paths.
 	#[serde(skip_serializing_if = "Vec::is_empty", serialize_with = "serialize_paths_lossy")]
 	pub protected_write_paths: Vec<PathBuf>,
 	/// Whether the user set any `sv_sandbox_*` convar, rather than leaving the
@@ -417,6 +420,44 @@ pub struct SandboxSettings {
 	/// without a sandbox.
 	#[serde(skip_serializing_if = "std::ops::Not::not")]
 	pub off_by_user:           bool,
+	/// What the user granted this session beyond these settings. Set by
+	/// [`Self::widen`] only, never by a convar. Skipped when empty, so the
+	/// policy digest of settings without a grant is unchanged, and never read
+	/// from serialized settings.
+	#[serde(skip_serializing_if = "SandboxGrant::is_empty", skip_deserializing)]
+	pub grant:                 SandboxGrant,
+	/// Whether the granted directories are the only ones that may be written:
+	/// the settings themselves allow no write.
+	#[serde(skip_serializing_if = "std::ops::Not::not", skip_deserializing)]
+	pub grant_writes_only:     bool,
+}
+
+/// What a user granted one session beyond the sandbox settings.
+///
+/// The composition passes it in process memory to one private environment. No
+/// convar, project file or wire message carries one.
+#[derive(Clone, Debug, Default, Eq, PartialEq, serde::Serialize)]
+pub struct SandboxGrant {
+	/// Canonical directories that the session may write in. Each must still be
+	/// the directory that its path names when the sandbox is built.
+	#[serde(serialize_with = "serialize_paths_lossy")]
+	pub write:   Vec<PathBuf>,
+	/// Exact hosts, in lower case, each with one TCP port.
+	pub network: Vec<(Str, u16)>,
+	/// What a commit writes in the project's repository. A
+	/// [`crate::git_access::GitHold`] must stand while the session lives.
+	pub git:     Option<GitAccess>,
+	/// Variables that lead a tool to its granted directory. They replace what
+	/// the user's environment or settings say.
+	pub env:     Vec<(Str, Str)>,
+}
+
+impl SandboxGrant {
+	/// Whether the grant opens nothing.
+	#[must_use]
+	pub const fn is_empty(&self) -> bool {
+		self.write.is_empty() && self.network.is_empty() && self.git.is_none()
+	}
 }
 
 impl Default for SandboxSettings {
@@ -450,6 +491,8 @@ impl Default for SandboxSettings {
 			protected_write_paths: Vec::new(),
 			explicit:              false,
 			off_by_user:           false,
+			grant:                 SandboxGrant::default(),
+			grant_writes_only:     false,
 		}
 	}
 }
@@ -506,6 +549,34 @@ pub fn network_confinement(ctx: &Ctx, sandbox: SandboxState) -> NetworkConfineme
 }
 
 impl SandboxSettings {
+	/// Opens what the user granted, and nothing else.
+	///
+	/// Settings that forbid every write keep doing so outside the granted
+	/// directories, and a disabled network opens for the granted endpoints
+	/// alone. A deny rule of the user and omp's own protected paths still win.
+	/// The sandbox becomes one that must be built: a host without one refuses
+	/// the session instead of running it unconfined.
+	pub(crate) fn widen(&mut self, grant: SandboxGrant) {
+		if grant.is_empty() {
+			return;
+		}
+		if (!grant.write.is_empty() || grant.git.is_some()) && self.mode == ExecSandboxMode::ReadOnly
+		{
+			self.mode = ExecSandboxMode::WorkspaceWrite;
+			self.unscoped_writes = UnscopedWrites::Deny;
+			self.grant_writes_only = true;
+		}
+		if !grant.network.is_empty() && self.network_confinement() == NetworkConfinement::Disabled {
+			self.network_mode = SandboxNetworkMode::Scoped;
+			self.network_provenance = Provenance::Explicit;
+			self.allow_domains.clear();
+			self.allow_localhost = false;
+		}
+		self.explicit = true;
+		self.env_set.extend(grant.env.iter().cloned());
+		self.grant = grant;
+	}
+
 	/// Resolves sandbox policy from the process control context.
 	#[must_use]
 	pub fn from_con(ctx: &Ctx) -> Self {
@@ -544,6 +615,8 @@ impl SandboxSettings {
 			explicit:              ctx
 				.vars()
 				.any(|var| var.name.starts_with("sv_sandbox_") && ctx.is_user_set(var.name)),
+			grant:                 SandboxGrant::default(),
+			grant_writes_only:     false,
 			off_by_user:           ctx
 				.user_value(SV_SANDBOX_MODE.name())
 				.and_then(|value| ExecSandboxMode::from_value(&value))
@@ -587,6 +660,22 @@ pub fn is_credential_store_path(path: &Path) -> bool {
 		.is_some_and(|name| CREDENTIAL_STORE_FILES.contains(&name))
 }
 
+/// Whether the sandbox refuses to let a command read `path` as well as write
+/// it: the credential store files, and the directory of the ADW runs.
+///
+/// That directory holds the evidence stores (ADR 0053 D6-G13 item 11). Their
+/// texts are unchecked, so they can hold a secret, and only the host opens
+/// them. It is `<data>/adw/runs`, the spelling of [`runs_dir`], and as for the
+/// credential files only locations that the owner chose are asked about.
+pub fn is_read_protected_path(path: &Path) -> bool {
+	is_credential_store_path(path) || is_runs_dir(path)
+}
+
+/// Whether `path` is spelled as the directory of the ADW runs.
+pub fn is_runs_dir(path: &Path) -> bool {
+	path.ends_with("adw/runs")
+}
+
 /// Directory under the data directory that holds the ratchet's host store
 /// (ADR 0061). A sandboxed write there could forge an approval, so it is
 /// protected.
@@ -600,13 +689,15 @@ pub const OWNER_RUN_DIR: &str = "run";
 /// envd.
 ///
 /// Every location here is denied to sandboxed writes. The credential store
-/// files are also denied to sandboxed reads (see [`is_credential_store_path`]).
+/// files and the directory of the ADW runs are also denied to sandboxed reads
+/// (see [`is_read_protected_path`]).
 pub fn protected_write_paths(data_dir: &Path, home: &Path) -> Vec<PathBuf> {
 	let mut candidates = vec![data_dir.join("ext")];
 	candidates.extend([
 		data_dir.join(EVALGATE_STORE_DIR),
 		data_dir.join(OWNER_RUN_DIR),
 		data_dir.join("adw"),
+		runs_dir(data_dir),
 	]);
 	candidates.extend(credential_store_paths(data_dir));
 	// The config root holds `config.cfg`, the agent assets and the cfg scripts
@@ -680,6 +771,7 @@ fn protected_paths_for_host(data_dir: Option<&Path>, home: Option<&Path>) -> Vec
 					data_dir.join(EVALGATE_STORE_DIR),
 					data_dir.join(OWNER_RUN_DIR),
 					data_dir.join("adw"),
+					runs_dir(data_dir),
 				])
 				.chain(credential_store_paths(data_dir))
 				.map(protected_spelling)
@@ -1315,6 +1407,7 @@ mod tests {
 			real.join("data-real").join(EVALGATE_STORE_DIR),
 			real.join("data-real").join(OWNER_RUN_DIR),
 			real.join("data-real/adw"),
+			real.join("data-real/adw/runs"),
 			canonical_extension_root,
 			config_root,
 			profile_dir,
@@ -1468,6 +1561,7 @@ mod tests {
 			data_dir.join(EVALGATE_STORE_DIR),
 			data_dir.join(OWNER_RUN_DIR),
 			data_dir.join("adw"),
+			data_dir.join("adw/runs"),
 		]);
 		expected.sort_unstable();
 		assert_eq!(protected_write_paths(&data_dir, &home), expected);
@@ -1492,6 +1586,7 @@ mod tests {
 			real.join("data-real").join(EVALGATE_STORE_DIR),
 			real.join("data-real").join(OWNER_RUN_DIR),
 			real.join("data-real/adw"),
+			real.join("data-real/adw/runs"),
 		];
 		expected.extend(credential_store_paths(&real.join("data-real")));
 		expected.sort_unstable();
@@ -1522,6 +1617,18 @@ mod tests {
 			"/",
 		] {
 			assert!(!is_credential_store_path(Path::new(other)), "{other} is not a credential file");
+		}
+	}
+
+	/// The directory of the ADW runs is read-protected as well, by its whole
+	/// spelling: neither its parent nor another `runs` is.
+	#[test]
+	fn the_adw_runs_are_read_protected_and_their_neighbours_are_not() {
+		assert!(is_read_protected_path(&runs_dir(Path::new("/srv/omp"))));
+		assert!(is_read_protected_path(Path::new("/srv/omp/credentials.key")));
+		for other in ["/srv/omp/adw", "/srv/omp/adw/delegated", "/srv/omp/runs", "/srv/omp/xadw/runs"]
+		{
+			assert!(!is_read_protected_path(Path::new(other)), "{other} is not read-protected");
 		}
 	}
 

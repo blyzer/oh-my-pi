@@ -43,6 +43,7 @@ use url::Url;
 
 use super::{
 	docs::{DocumentHost, DocumentLease},
+	read_guard::ReadGuard,
 	tool_document::{read_document_metadata, read_whole, resolve_read_document, snapshot_text},
 	workspace::WorkspaceHost,
 };
@@ -631,6 +632,11 @@ impl ReadSourceAdapter {
 		self
 	}
 
+	/// What this session's file tools may not read.
+	pub(crate) fn read_guard(&self) -> ReadGuard {
+		self.documents.read_guard()
+	}
+
 	async fn stat_path(&self, authored: &str) -> Result<SourceStat, Fault> {
 		let candidate = resolve_authored_path(self.workspace.root(), authored);
 		let authored_metadata = tokio::fs::symlink_metadata(&candidate)
@@ -642,6 +648,7 @@ impl ReadSourceAdapter {
 		if names_process(&canonical) {
 			return Err(Fault::source(ProcessFileRefused { path: candidate }));
 		}
+		self.read_guard().admit(&candidate).map_err(Fault::source)?;
 		let metadata = tokio::fs::metadata(&canonical)
 			.await
 			.map_err(|error| source_io("stat", authored, error))?;
@@ -911,6 +918,10 @@ impl ReadSources for ReadSourceAdapter {
 	}
 
 	async fn read_bytes(&self, path: Str) -> Result<Bytes, Fault> {
+		self
+			.read_guard()
+			.admit(Path::new(path.as_str()))
+			.map_err(Fault::source)?;
 		read_file(&path)
 			.await
 			.map(Bytes::from)
@@ -922,6 +933,7 @@ impl ReadSources for ReadSourceAdapter {
 			return Ok(Bytes::new());
 		}
 		let target = PathBuf::from(path.as_str());
+		self.read_guard().admit(&target).map_err(Fault::source)?;
 		let file = task::spawn_blocking(move || omp_walker::open_file(&target))
 			.await
 			.map_err(io::Error::from)
@@ -944,6 +956,10 @@ impl ReadSources for ReadSourceAdapter {
 		ready((|| {
 			let root = PathBuf::from(path.as_str());
 			omp_walker::refuse_process_path(&root).map_err(Fault::source)?;
+			let guard = self.read_guard();
+			guard.admit(&root).map_err(Fault::source)?;
+			let canonical = fs::canonicalize(&root).unwrap_or_else(|_| root.clone());
+			let guard = guard.below(&canonical);
 			let request = WalkRequest::new(root.clone())
 				.hidden(true)
 				.gitignore(false)
@@ -964,6 +980,7 @@ impl ReadSources for ReadSourceAdapter {
 			let entries = outcome
 				.entries
 				.into_iter()
+				.filter(|entry| !guard.holds(&canonical.join(&entry.path)))
 				.map(|entry| DirectoryEntry {
 					path:        Str::from(entry.path),
 					kind:        walker_kind(entry.file_type),

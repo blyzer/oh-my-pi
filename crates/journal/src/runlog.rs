@@ -16,7 +16,11 @@ use thiserror::Error;
 
 use crate::{
 	Entry, EntryDraft, EntryId, Journal, JournalError, Kind, KindError, Vocabulary,
-	idempotency::IdempotencyKey, kind::JOURNAL,
+	evidence::TextRef,
+	failure::{FailureFacts, StopCause},
+	idempotency::IdempotencyKey,
+	kind::JOURNAL,
+	retention::RetentionStart,
 };
 
 /// `adw.run.start@1`: the first record of a run journal.
@@ -104,6 +108,30 @@ pub struct RunStart {
 	pub workspace_head:      Option<Str>,
 	/// Creation time in the controller's canonical representation.
 	pub created:             Str,
+	/// What the user granted each phase beyond the sandbox settings, for this
+	/// text of the workflow. Empty when no phase needed anything, and on every
+	/// record written before this field existed.
+	#[serde(default, skip_serializing_if = "Vec::is_empty")]
+	pub capabilities:        Vec<GrantedPhase>,
+}
+
+/// What the user granted one phase for the whole run.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GrantedPhase {
+	/// The phase.
+	pub phase:   Str,
+	/// Canonical directories that it may write in.
+	#[serde(default, skip_serializing_if = "Vec::is_empty")]
+	pub write:   Vec<Str>,
+	/// Endpoints that it may connect to, as `host:port`.
+	#[serde(default, skip_serializing_if = "Vec::is_empty")]
+	pub network: Vec<Str>,
+	/// The canonical git directory that it may commit in.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub git:     Option<Str>,
+	/// Tools whose cache of this project it may write.
+	#[serde(default, skip_serializing_if = "Vec::is_empty")]
+	pub cache:   Vec<Str>,
 }
 
 /// An input version a dispatched attempt consumed.
@@ -190,6 +218,18 @@ impl Confinement {
 	}
 }
 
+/// What a recorded confinement was derived from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ConfinementBasis {
+	/// Everything by which the phase could act, its extension hosts and web
+	/// tools included.
+	EffectiveCapabilities,
+	/// A basis that this build does not know. It proves nothing.
+	#[serde(other)]
+	Unknown,
+}
+
 /// Payload of `adw.phase.dispatch@1`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PhaseDispatch {
@@ -214,13 +254,32 @@ pub struct PhaseDispatch {
 	/// [`Confinement::PartlyConfined`].
 	#[serde(default, skip_serializing_if = "Vec::is_empty")]
 	pub unconfined_programs: Vec<Str>,
+	/// What [`Self::confinement`] was derived from. Absent on the records of an
+	/// older omp, which looked only at the sandbox setting for a model phase and
+	/// not at what the phase could start or send beside it.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub confinement_basis:   Option<ConfinementBasis>,
 }
 
 impl PhaseDispatch {
-	/// Whether the record shows that omp's isolation guarantees held.
+	/// Whether the record shows that omp's isolation guarantees held, whatever
+	/// kind of phase it is.
 	#[must_use]
 	pub fn isolated(&self) -> bool {
+		self.isolated_in(true)
+	}
+
+	/// Whether the record shows that omp's isolation guarantees held for a phase
+	/// that a model ran, or for one that omp ran without a model.
+	///
+	/// An older omp verified the second kind: it asked the host that ran the
+	/// command. Its record of a model phase was never verified and counts for
+	/// nothing.
+	#[must_use]
+	pub fn isolated_in(&self, model_phase: bool) -> bool {
 		self.confinement.is_some_and(Confinement::isolates)
+			&& (!model_phase
+				|| self.confinement_basis == Some(ConfinementBasis::EffectiveCapabilities))
 	}
 }
 
@@ -381,6 +440,13 @@ pub struct PhaseSettle {
 	/// when the verdict gave none.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub probability:  Option<u16>,
+	/// The references to the texts of this record, which lie in the evidence
+	/// store (ADR 0053 D6-G13 item 11).
+	#[serde(default, skip_serializing_if = "Vec::is_empty")]
+	pub texts:        Vec<TextRef>,
+	/// What the host knows about a rejection besides the text.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub facts:        Option<Box<FailureFacts>>,
 }
 
 /// A command the sandbox or the host refused, as data.
@@ -388,7 +454,8 @@ pub struct PhaseSettle {
 pub struct CapabilityRefusal {
 	/// What was missing: `read`, `write`, `remove`, `network`, `sandbox`, a
 	/// posture scope (`write-scope`, `network-scope`, `approval-scope`),
-	/// `isolation`, `external-agent` (the user's authorization for one), or
+	/// `isolation`, `external-agent` (the user's authorization for one),
+	/// `workflow-grant` (the user's grant of what the phase needs), or
 	/// `unidentified`.
 	pub capability:  Str,
 	/// The path, the `host:port`, the required scope, why there is no sandbox,
@@ -398,6 +465,10 @@ pub struct CapabilityRefusal {
 	pub target:      Option<Str>,
 	/// What refused it: `sandbox`, `egress-broker` or `host`.
 	pub enforced_by: Str,
+	/// What the phase must declare in the workflow file to get it, as a line of
+	/// TOML. Absent when no declaration would help.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub key:         Option<Str>,
 }
 
 /// Payload of `adw.phase.uncertain@1`.
@@ -409,6 +480,16 @@ pub struct PhaseUncertain {
 	pub attempt: u32,
 	/// Why recovery could not decide the attempt.
 	pub reason:  Str,
+	/// The cause whose fixed sentence `reason` is. Absent on every record
+	/// written before this field existed.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub cause:   Option<StopCause>,
+	/// What the host knows about it besides the text.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub facts:   Option<Box<FailureFacts>>,
+	/// The references to the texts of this record.
+	#[serde(default, skip_serializing_if = "Vec::is_empty")]
+	pub texts:   Vec<TextRef>,
 }
 
 /// Payload of `adw.run.halt@1`.
@@ -420,7 +501,42 @@ pub struct RunHalt {
 	/// every record written before this field existed.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub refusal: Option<CapabilityRefusal>,
+	/// The cause whose fixed sentence `reason` is. Absent on every record
+	/// written before this field existed.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub cause:   Option<StopCause>,
+	/// What the host knows about it besides the text.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub facts:   Option<Box<FailureFacts>>,
+	/// The references to the texts of this record.
+	#[serde(default, skip_serializing_if = "Vec::is_empty")]
+	pub texts:   Vec<TextRef>,
+	/// The phase that the run stopped at.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub phase:   Option<Str>,
+	/// The attempt that the run stopped at. Absent when nothing was dispatched.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub attempt: Option<u32>,
 }
+
+impl RunHalt {
+	/// A halt with the fixed sentence of `cause` and nothing else.
+	#[must_use]
+	pub const fn new(cause: StopCause) -> Self {
+		Self {
+			reason:  Str::new_static(cause.sentence()),
+			refusal: None,
+			cause:   Some(cause),
+			facts:   None,
+			texts:   Vec::new(),
+			phase:   None,
+			attempt: None,
+		}
+	}
+}
+
+/// The facts of a record, when it has some.
+pub(crate) type FailureFactsRef<'a> = Option<&'a FailureFacts>;
 
 /// Payload of `adw.run.done@1`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -583,11 +699,23 @@ pub enum RunLogError {
 /// A run journal open for appending.
 #[derive(Debug)]
 pub struct RunLog {
-	journal:  Journal,
-	last:     EntryId,
-	finished: bool,
-	run:      Str,
-	records:  Vec<RunRecord>,
+	journal:    Journal,
+	last:       EntryId,
+	/// The entry of the `RunStart`.
+	start:      EntryId,
+	/// The entry of the first dispatch, and whether this process appended it.
+	dispatched: Option<(EntryId, bool)>,
+	finished:   bool,
+	run:        Str,
+	records:    Vec<RunRecord>,
+}
+
+impl RunLogError {
+	/// Whether another process, or another part of this one, holds the journal.
+	#[must_use]
+	pub const fn is_locked(&self) -> bool {
+		matches!(self, Self::Journal(error) if error.is_locked())
+	}
 }
 
 impl RunLog {
@@ -623,8 +751,16 @@ impl RunLog {
 			data:  Str::new(genesis),
 		})?;
 		let run = start.run.clone();
-		let mut log = Self { journal, last: genesis.id, finished: false, run, records: Vec::new() };
-		log.append(&RunRecord::Start(start))?;
+		let mut log = Self {
+			journal,
+			last: genesis.id,
+			start: genesis.id,
+			dispatched: None,
+			finished: false,
+			run,
+			records: Vec::new(),
+		};
+		log.start = log.append(&RunRecord::Start(start))?;
 		Ok(log)
 	}
 
@@ -652,7 +788,19 @@ impl RunLog {
 			.map(|entry| entry.id)
 			.ok_or(RunLogError::MissingStart)?;
 		let finished = records.last().is_some_and(RunRecord::is_terminal);
-		Ok((Self { journal, last, finished, run, records: records.clone() }, records))
+		let mut ids = entries
+			.iter()
+			.filter(|entry| entry.kind.name.as_str() != JOURNAL)
+			.map(|entry| entry.id)
+			.zip(&records);
+		let start = ids.next().map_or(last, |(id, _)| id);
+		let dispatched = ids
+			.find(|(_, record)| matches!(record, RunRecord::Dispatch(_)))
+			.map(|(id, _)| (id, false));
+		Ok((
+			Self { journal, last, start, dispatched, finished, run, records: records.clone() },
+			records,
+		))
 	}
 
 	/// Reads a run journal without locking it or truncating a torn tail.
@@ -665,11 +813,56 @@ impl RunLog {
 		decode_records(&Journal::scan_with(path, &vocabulary())?)
 	}
 
+	/// As [`Self::read`], with the time of the last entry in Unix milliseconds.
+	///
+	/// # Errors
+	///
+	/// As [`Self::read`].
+	pub fn read_with_time(path: impl AsRef<Path>) -> Result<(Vec<RunRecord>, u64), RunLogError> {
+		let entries = Journal::scan_with(path, &vocabulary())?;
+		let last_ms = entries
+			.last()
+			.map_or(0, |entry| entry.id.as_ulid().timestamp_ms());
+		Ok((decode_records(&entries)?, last_ms))
+	}
+
 	/// The records of this run: those it was created or opened with, then
 	/// each appended record once its journal write succeeded.
 	#[must_use]
 	pub fn records(&self) -> &[RunRecord] {
 		&self.records
+	}
+
+	/// The journal file.
+	#[must_use]
+	pub fn path(&self) -> &Path {
+		self.journal.path()
+	}
+
+	/// The time of the last entry in Unix milliseconds.
+	#[must_use]
+	pub const fn last_ms(&self) -> u64 {
+		self.last.as_ulid().timestamp_ms()
+	}
+
+	/// The entry of the `RunStart`.
+	#[must_use]
+	pub const fn start_entry(&self) -> EntryId {
+		self.start
+	}
+
+	/// Where the period of a new retention record starts, or `None` before the
+	/// first dispatch: nothing is stored then. Only the process that appended
+	/// that dispatch knows that nothing was stored before `now_ms`.
+	#[must_use]
+	pub fn retention_start(&self, now_ms: u64) -> Option<RetentionStart> {
+		self.dispatched.map(|(dispatch, here)| {
+			if here {
+				RetentionStart::FirstStorage { dispatch, now_ms }
+			} else {
+				RetentionStart::Dispatch(dispatch)
+			}
+		})
 	}
 
 	/// The run id recorded in the start record.
@@ -696,6 +889,9 @@ impl RunLog {
 			data,
 		})?;
 		self.last = entry.id;
+		if matches!(record, RunRecord::Dispatch(_)) {
+			self.dispatched.get_or_insert((entry.id, true));
+		}
 		self.finished = record.is_terminal();
 		self.records.push(record.clone());
 		Ok(entry.id)

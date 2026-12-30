@@ -46,7 +46,7 @@ pub use policy::{
 	VerificationScope,
 };
 pub use runner::{
-	NativeVerificationError, NativeVerificationReport, NativeVerificationSpec,
+	NativeVerificationError, NativeVerificationReport, NativeVerificationSpec, native_policy,
 	native_verification_posture, run_native_verification,
 };
 pub use snapshot::{

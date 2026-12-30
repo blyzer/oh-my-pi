@@ -53,6 +53,7 @@ pub mod exthost;
 pub mod fetch_host;
 #[cfg(any(feature = "cap-forge", feature = "cap-ci"))]
 mod forge_adapter;
+pub mod git_access;
 /// Isolated native verification process authority.
 pub mod unconfined;
 pub mod verification;
@@ -100,6 +101,7 @@ mod process_file_tests;
 pub mod process_identity;
 pub mod process_log;
 pub mod process_store;
+mod read_guard;
 pub mod recovery;
 /// Memory reflections relayed to the connection that issued a daemon `reflect`.
 mod reflection_relay;
@@ -994,6 +996,9 @@ impl ProjectEnvironment {
 				protected_write_paths,
 			)
 			.await;
+		}
+		if !options.bridges.sandbox_grant.is_empty() {
+			return Err(EnvdError::UnconfinedGrant);
 		}
 		publish_launcher_build(state_dir)?;
 		let trust = options.bridges.content.workspace_trust;

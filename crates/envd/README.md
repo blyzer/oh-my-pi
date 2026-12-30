@@ -34,6 +34,10 @@ client and framing boundary; it does not contain an alternate host.
   children; they are not a legacy Python tool-child route.
 - `policy`, `admission`, `http_egress`, `vault`, and `recovery` enforce access
   decisions and manage durable runtime state.
+- `read_guard` keeps the read, search, edit and `ast_grep` tools out of
+  `<data>/adw/runs`, which the command sandbox denies to commands. A named path
+  is refused, and a walk from above goes on without it. `adw://` reads a run
+  through the host.
 - `exec_sandbox` compiles the command sandbox (`sv_sandbox_mode`, on by
   default as `workspace-write`). `admission::effective_approval_mode` is the
   one rule that joins it to approval: the default `yolo` holds only while a

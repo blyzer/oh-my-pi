@@ -17,9 +17,12 @@ use std::error::Error as StdError;
 
 use omp_adw::{Outcome, Phase, PhaseName, Run, replay};
 use omp_core::{Str, sf};
-use omp_journal::runlog::{
-	CapabilityRefusal, EffectKey, PhaseDispatch, PhaseSettle, PhaseUncertain, RunHalt, RunLog,
-	RunRecord, SettleStatus,
+use omp_journal::{
+	diagnostic::name as name_of,
+	failure::StopCause,
+	runlog::{
+		CapabilityRefusal, EffectKey, PhaseDispatch, PhaseUncertain, RunHalt, RunLog, RunRecord,
+	},
 };
 use tokio_util::sync::CancellationToken;
 
@@ -27,11 +30,12 @@ use super::{
 	AdwHost, Error, PhaseRecord, PhaseResult, PhaseStatus, RunExit, RunStatus, WorkflowDefinition,
 	blocked, describe, drive,
 	failpoint::{self, Failpoint, Failpoints},
-	had_no_effect, halted, needs_isolation, open_dispatch,
+	had_no_effect, halt, halted, is_model_phase, needs_isolation, open_dispatch,
 	reconcile::{
 		EffectContext, EffectSettlement, ReconcilerRegistry, Reconciliation, settle_effects,
 	},
-	recorded_uncertain, records_to_replay_events,
+	recorded_uncertain,
+	texts::{self, Draft, EvidenceConfig, Job},
 };
 
 /// What resume may use to decide an attempt that was dispatched and never
@@ -53,7 +57,16 @@ enum Decision {
 	/// The host's gate settled the attempt from the evidence.
 	Settle(PhaseResult),
 	/// A human decides; the reason is recorded and the run halts.
-	NeedsHuman(Str),
+	NeedsHuman(Stop),
+}
+
+/// Why resume cannot decide an attempt.
+struct Stop {
+	cause:   StopCause,
+	/// For the operator of this process.
+	reason:  Str,
+	/// Whether `reason` says more than the journal records in fields.
+	details: bool,
 }
 
 /// What recovery settled, so the resumed run reports it with its own phases.
@@ -107,11 +120,18 @@ pub async fn resume_with<H: AdwHost>(
 				code:    1,
 				status:  RunStatus::Blocked,
 				records: Vec::new(),
+				notices: vec![unproven.reason.clone()],
 				reason:  Some(unproven.reason),
 			});
 		}
 		return Ok(if done.accepted {
-			RunExit { code: 0, status: RunStatus::Accepted, records: Vec::new(), reason: None }
+			RunExit {
+				code:    0,
+				status:  RunStatus::Accepted,
+				records: Vec::new(),
+				reason:  None,
+				notices: Vec::new(),
+			}
 		} else {
 			halted(Vec::new(), Some(Str::new_static("the recorded run already ended rejected")))
 		});
@@ -120,7 +140,10 @@ pub async fn resume_with<H: AdwHost>(
 	let mut run = Run::new(definition.workflow().clone())
 		.with_max_attempts(max_attempts)
 		.with_posture(posture);
-	let replayed = replay(&mut run, &records_to_replay_events(records))?;
+	let evidence = host.evidence();
+	texts::date_old_run(&log, &evidence, records);
+	let corrections = texts::replayed(&log, &evidence, records).await;
+	let replayed = replay(&mut run, &corrections.events)?;
 	let mut recovered = None;
 	if let Some((phase, attempt)) = replayed.in_flight {
 		let dispatch = open_dispatch(records, &phase, attempt);
@@ -132,25 +155,39 @@ pub async fn resume_with<H: AdwHost>(
 		match decision {
 			Decision::Redispatch => run.interrupt(&phase)?,
 			Decision::Settle(result) => {
-				recovered = Some(settle_attempt(
-					&mut log,
-					&mut run,
-					&phase,
-					attempt,
-					result,
-					dispatch,
-					recovery.failpoints,
-				)?);
+				recovered = Some(
+					settle_attempt(
+						&mut log,
+						&mut run,
+						&phase,
+						attempt,
+						result,
+						dispatch,
+						recovery.failpoints,
+						&evidence,
+					)
+					.await?,
+				);
 			},
-			Decision::NeedsHuman(reason) => {
+			Decision::NeedsHuman(Stop { cause, reason, details }) => {
 				if !recorded_uncertain(records, &phase, attempt) {
+					let drafts = if details {
+						vec![Draft::detail(reason.as_str())]
+					} else {
+						Vec::new()
+					};
+					let job = Job::new(&log, &evidence, phase.as_str(), attempt, drafts);
+					let texts = job.keep().await;
 					log.append(&RunRecord::Uncertain(PhaseUncertain {
 						phase: Str::new(phase.as_str()),
 						attempt,
-						reason: reason.clone(),
+						reason: Str::new_static(cause.sentence()),
+						cause: Some(cause),
+						facts: None,
+						texts,
 					}))?;
 				}
-				log.append(&RunRecord::Halt(RunHalt { reason: reason.clone(), refusal: None }))?;
+				log.append(&RunRecord::Halt(halt(cause, phase.as_str(), Some(attempt))))?;
 				return Ok(halted(Vec::new(), Some(reason)));
 			},
 		}
@@ -168,11 +205,35 @@ pub async fn resume_with<H: AdwHost>(
 			.into_iter()
 			.map(|recovered| recovered.record)
 			.collect();
-		return blocked(&mut Some(&mut log), recovered, unproven.reason, unproven.refusal);
+		let record = RunHalt {
+			refusal: Some(unproven.refusal),
+			..halt(StopCause::PassNotProven, &unproven.phase, None)
+		};
+		let mut exit = blocked(&mut Some(&mut log), recovered, unproven.reason.clone(), record)?;
+		exit.notices.push(unproven.reason);
+		return Ok(exit);
 	}
+	let owed: Vec<Str> = corrections
+		.lost
+		.iter()
+		.map(|lost| lost.phase.clone())
+		.collect();
+	// Only a notice that a phase still waits for says something to a person.
+	let waiting = run.snapshot().phases;
+	let notices = corrections
+		.lost
+		.iter()
+		.filter(|lost| {
+			waiting
+				.iter()
+				.any(|state| state.correction.as_ref() == Some(&lost.notice))
+		})
+		.map(|lost| texts::person_notice(&lost.notice, lost.cause))
+		.collect();
 	let mut exit =
-		drive(definition, max_attempts, host, cancel, Some(&mut log), run, recovery.failpoints)
+		drive(definition, max_attempts, host, cancel, Some(&mut log), run, recovery.failpoints, owed)
 			.await?;
+	exit.notices = notices;
 	if let Some(recovered) = recovered {
 		if recovered.halted && exit.reason.is_none() {
 			exit.reason = Some(Str::from(format!(
@@ -188,6 +249,7 @@ pub async fn resume_with<H: AdwHost>(
 
 /// Why a run cannot build on a phase that its journal calls passed.
 struct UnprovenPass {
+	phase:   Str,
 	reason:  Str,
 	refusal: CapabilityRefusal,
 }
@@ -210,22 +272,43 @@ fn unproven_pass<'a>(
 				RunRecord::Dispatch(dispatch) if dispatch.phase == name => Some(dispatch),
 				_ => None,
 			});
-			if attempt.is_some_and(PhaseDispatch::isolated) {
+			if attempt.is_some_and(|attempt| attempt.isolated_in(is_model_phase(phase))) {
 				return None;
 			}
-			let recorded = attempt
-				.and_then(|attempt| attempt.confinement)
-				.map_or_else(|| Str::new_static("no confinement"), |state| sf!("{state}"));
+			let recorded = match attempt {
+				Some(PhaseDispatch {
+					confinement: Some(state),
+					confinement_basis,
+					unconfined_programs,
+					..
+				}) => {
+					if state.isolates() && confinement_basis.is_none() {
+						sf!("{state}, which an older omp recorded without verifying it,")
+					} else if unconfined_programs.is_empty() {
+						sf!("{state}")
+					} else {
+						let beside: Vec<_> = unconfined_programs
+							.iter()
+							.map(|program| name_of(program))
+							.collect();
+						sf!("{state} (beside the sandbox: {})", beside.join(", "))
+					}
+				},
+				_ => Str::new_static("no confinement"),
+			};
 			Some(UnprovenPass {
+				phase:   Str::new(name),
 				reason:  sf!(
-					"phase `{name}` requires isolation, but the journal records {recorded} for the \
-					 attempt that passed, so omp does not count it. omp does not run the phase again \
-					 either, because that attempt may have changed something. Start a new run."
+					"phase `{}` requires isolation, but the journal records {recorded} for the attempt \
+					 that passed, so omp does not count it. omp does not run the phase again either, \
+					 because that attempt may have changed something. Start a new run.",
+					name_of(name)
 				),
 				refusal: CapabilityRefusal {
 					capability:  Str::new_static("isolation"),
 					target:      Some(recorded),
 					enforced_by: Str::new_static("host"),
+					key:         None,
 				},
 			})
 		})
@@ -266,16 +349,25 @@ async fn decide<H: AdwHost>(
 	dispatch: Option<&PhaseDispatch>,
 ) -> Decision {
 	let unknown = |detail: &str| {
-		Decision::NeedsHuman(Str::from(format!(
-			"phase `{}` attempt {attempt} was dispatched and never settled; its effects are \
-			 unknown{detail}",
-			phase.as_str()
-		)))
+		Decision::NeedsHuman(Stop {
+			cause:   StopCause::EffectsUnknown,
+			reason:  Str::from(format!(
+				"phase `{}` attempt {attempt} was dispatched and never settled; its effects are \
+				 unknown{detail}",
+				phase.as_str()
+			)),
+			details: !detail.is_empty(),
+		})
 	};
 	let Some(dispatch) = dispatch else {
 		return unknown("");
 	};
-	if had_no_effect(dispatch) {
+	let model_phase = definition
+		.workflow()
+		.phases()
+		.iter()
+		.any(|declared| declared.name == *phase && is_model_phase(declared));
+	if had_no_effect(dispatch, model_phase) {
 		return Decision::Redispatch;
 	}
 	if dispatch.effects.is_empty() {
@@ -326,34 +418,46 @@ async fn settle_from_evidence<H: AdwHost>(
 		.collect::<Vec<_>>()
 		.join(", ");
 	let Some(spec) = definition.spec(phase) else {
-		return Decision::NeedsHuman(Str::from(format!(
-			"phase `{}` attempt {attempt} carries no execution detail to settle from its evidence \
-			 ({listed})",
-			phase.as_str()
-		)));
+		return Decision::NeedsHuman(Stop {
+			cause:   StopCause::NoExecutionDetail,
+			reason:  Str::from(format!(
+				"phase `{}` attempt {attempt} carries no execution detail to settle from its evidence \
+				 ({listed})",
+				phase.as_str()
+			)),
+			details: true,
+		});
 	};
 	match host
 		.settle_recovered(phase.as_str(), spec, attempt, evidence)
 		.await
 	{
 		Ok(Some(result)) => Decision::Settle(result),
-		Ok(None) => Decision::NeedsHuman(Str::from(format!(
-			"phase `{}` attempt {attempt} was dispatched and never settled; its effects happened \
-			 (evidence: {listed}) but no gate settled them",
-			phase.as_str()
-		))),
+		Ok(None) => Decision::NeedsHuman(Stop {
+			cause:   StopCause::NotSettledFromEvidence,
+			reason:  Str::from(format!(
+				"phase `{}` attempt {attempt} was dispatched and never settled; its effects happened \
+				 (evidence: {listed}) but no gate settled them",
+				phase.as_str()
+			)),
+			details: true,
+		}),
 		// lintx-allow: error-format human-facing halt reason; rendered once at this boundary
-		Err(error) => Decision::NeedsHuman(Str::from(format!(
-			"phase `{}` attempt {attempt} was dispatched and never settled; its effects happened \
-			 (evidence: {listed}) but the host could not settle them: {error}",
-			phase.as_str()
-		))),
+		Err(error) => Decision::NeedsHuman(Stop {
+			cause:   StopCause::NotSettledFromEvidence,
+			reason:  Str::from(format!(
+				"phase `{}` attempt {attempt} was dispatched and never settled; its effects happened \
+				 (evidence: {listed}) but the host could not settle them: {error}",
+				phase.as_str()
+			)),
+			details: true,
+		}),
 	}
 }
 
 /// Journals the settle the host's gate decided, then applies it to the run
 /// exactly as the driver loop does for an attempt it ran itself.
-fn settle_attempt<E: StdError + 'static>(
+async fn settle_attempt<E: StdError + 'static>(
 	log: &mut RunLog,
 	run: &mut Run,
 	phase: &PhaseName,
@@ -361,24 +465,14 @@ fn settle_attempt<E: StdError + 'static>(
 	result: PhaseResult,
 	dispatch: Option<&PhaseDispatch>,
 	failpoints: Option<&dyn Failpoints>,
+	evidence: &EvidenceConfig,
 ) -> Result<Recovered, Error<E>> {
-	log.append(&RunRecord::Settle(PhaseSettle {
-		phase: Str::new(phase.as_str()),
-		attempt,
-		status: if result.accepted {
-			SettleStatus::Accepted
-		} else {
-			SettleStatus::Rejected
-		},
-		feedback: result.feedback.clone(),
-		verdict: result.verdict.clone(),
-		independent: result.independent,
-		independence: result.independence,
-		reason: result.reason.clone(),
-		criteria: result.criteria.clone(),
-		confidence: result.confidence,
-		probability: result.probability,
-	}))?;
+	let (mut settle, drafts) = texts::settle(phase.as_str(), attempt, &result);
+	let kept = Job::new(log, evidence, phase.as_str(), attempt, drafts)
+		.keep()
+		.await;
+	texts::refer(&mut settle, kept);
+	log.append(&RunRecord::Settle(settle))?;
 	failpoint::crash(failpoints, Failpoint::AfterSettleAppend)?;
 	let outcome = if result.accepted {
 		run.accept(phase)?

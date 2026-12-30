@@ -718,7 +718,7 @@ fn finish_prompt(
 }
 
 #[cfg(test)]
-async fn prompt_on<E: DelegatedExecutor, R: PermissionResolver>(
+pub(crate) async fn prompt_on<E: DelegatedExecutor, R: PermissionResolver>(
 	executor: &E,
 	workdir: &Path,
 	text: &Str,

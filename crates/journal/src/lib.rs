@@ -6,11 +6,18 @@
 
 pub mod blob;
 mod chain;
+pub mod cleanup;
 pub mod data;
+pub mod diagnostic;
 mod entry;
+pub mod evidence;
+pub mod failure;
 pub mod gc;
 pub mod idempotency;
 pub mod kind;
+mod linefile;
+pub mod retention;
+pub mod rewrite;
 pub mod runlog;
 pub mod sse;
 pub mod ulid;
@@ -19,6 +26,7 @@ use std::{
 	fs::{self, File, OpenOptions},
 	io::{self, BufRead, BufReader, Write as _},
 	path::{Path, PathBuf},
+	time::{Duration, Instant},
 };
 
 pub use chain::{abandoned, live_chain};
@@ -88,6 +96,55 @@ pub(crate) fn create_private_directory(path: &Path) -> io::Result<()> {
 	fs::create_dir_all(path)
 }
 
+/// Creates the directory `path` for its owner alone, or takes the rights of
+/// others from the one that is there. Its parent has to exist.
+///
+/// # Errors
+///
+/// Returns an I/O error if a symbolic link stands there, or if the directory
+/// cannot be created or secured.
+pub fn secure_directory(path: &Path) -> io::Result<()> {
+	create_private_directory(path)?;
+	#[cfg(unix)]
+	fchmod_dir_private_no_follow(path)?;
+	Ok(())
+}
+
+/// How long a resume or an act of a person tries to get the lock of a journal.
+/// A cleanup pass of another omp holds it while it reads that journal.
+pub const LOCK_PATIENCE: Duration = Duration::from_secs(2);
+/// The time between two tries.
+pub const LOCK_POLL: Duration = Duration::from_millis(20);
+
+/// Repeats `attempt` while its error is `locked`, for [`LOCK_PATIENCE`] at
+/// most. It blocks the thread.
+///
+/// # Errors
+///
+/// The last error of `attempt`.
+pub fn patiently<T, E>(
+	mut attempt: impl FnMut() -> Result<T, E>,
+	locked: impl Fn(&E) -> bool,
+) -> Result<T, E> {
+	let began = Instant::now();
+	loop {
+		match attempt() {
+			Err(error) if locked(&error) && began.elapsed() < LOCK_PATIENCE => {
+				std::thread::sleep(LOCK_POLL);
+			},
+			done => return done,
+		}
+	}
+}
+
+impl JournalError {
+	/// Whether another process, or another part of this one, holds the journal.
+	#[must_use]
+	pub const fn is_locked(&self) -> bool {
+		matches!(self, Self::Locked { .. } | Self::NamespaceLocked { .. })
+	}
+}
+
 /// The invocation principal a session is named by: the lowercase hex SHA-256
 /// of its journal path as spelled.
 ///
@@ -144,6 +201,8 @@ pub struct Journal {
 	entry_count:          usize,
 	recovered_tail_bytes: u64,
 	vocabulary:           Vocabulary,
+	/// Whether the file gets nothing more. The caller still gets each entry.
+	withheld:             bool,
 }
 
 impl Journal {
@@ -237,6 +296,7 @@ impl Journal {
 			entry_count: 0,
 			recovered_tail_bytes: 0,
 			vocabulary,
+			withheld: false,
 		})
 	}
 
@@ -333,6 +393,7 @@ impl Journal {
 				entry_count: entries.len(),
 				recovered_tail_bytes: torn_len,
 				vocabulary,
+				withheld: false,
 			},
 			entries,
 		))
@@ -430,11 +491,19 @@ impl Journal {
 		};
 		let mut encoded = Vec::with_capacity(entry.data.len() + 160);
 		sse::encode_with(&entry, &mut encoded, &self.vocabulary).map_err(map_sse_write_error)?;
-		self.file.write_all(&encoded)?;
-		self.file.sync_data()?;
+		if !self.withheld {
+			self.file.write_all(&encoded)?;
+			self.file.sync_data()?;
+		}
 		self.ids.insert(id);
 		self.entry_count += 1;
 		Ok(entry)
+	}
+
+	/// Writes nothing to the file from now on. It stays a valid journal of the
+	/// entries before.
+	pub fn withhold_everything(&mut self) {
+		self.withheld = true;
 	}
 
 	/// Returns the journal file path.
@@ -645,6 +714,35 @@ fn validate_genesis_version(entries: &[Entry]) -> Result<(), JournalError> {
 		return Err(JournalError::NewerGenesisVersion { found, supported: data::GENESIS_VERSION });
 	}
 	Ok(())
+}
+
+/// Whether the journal at `path` holds a frame of a newer build, also behind a
+/// damaged one. An older build cannot judge such a file, so it is not a
+/// damaged one either.
+pub(crate) fn holds_newer(path: &Path, vocabulary: &Vocabulary) -> io::Result<bool> {
+	let mut reader = BufReader::with_capacity(READ_BUFFER, File::open(path)?);
+	let mut block = Vec::new();
+	let mut first = true;
+	loop {
+		match read_block(&mut reader, &mut block)? {
+			Block::End | Block::Torn => return Ok(false),
+			// The line that reached the cap is still unread.
+			Block::TooLarge => {
+				reader.skip_until(b'\n')?;
+			},
+			Block::Complete if block == b"\n" || block == b"\r\n" => continue,
+			Block::Complete => match parse_frame_with(&block, vocabulary) {
+				Err(SseError::UnknownKind { .. }) => return Ok(true),
+				Ok(entry)
+					if first && validate_genesis_version(std::slice::from_ref(&entry)).is_err() =>
+				{
+					return Ok(true);
+				},
+				_ => {},
+			},
+		}
+		first = false;
+	}
 }
 
 /// Stable sidecar lock shared by journal writers and atomic replacement.

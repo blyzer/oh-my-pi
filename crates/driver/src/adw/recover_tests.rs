@@ -20,10 +20,11 @@ use omp_adw::{
 use omp_core::Str;
 use omp_ext::workspace_trust::inventory::WORKFLOWS_DIR;
 use omp_journal::{
+	failure::{FEEDBACK_NOT_KEPT, StopCause},
 	idempotency::IdempotencyKey,
 	runlog::{
-		CapabilityRefusal, Confinement, CriterionRecord, EffectKey, EvidenceRef, PhaseDispatch,
-		PhaseSettle, RunDone, RunHalt, RunLog, RunRecord, RunStart, SettleStatus,
+		CapabilityRefusal, Confinement, ConfinementBasis, CriterionRecord, EffectKey, EvidenceRef,
+		PhaseDispatch, PhaseSettle, RunDone, RunHalt, RunLog, RunRecord, RunStart, SettleStatus,
 	},
 };
 use parking_lot::Mutex;
@@ -72,7 +73,9 @@ fn refused() -> PhaseResult {
 			capability:  Str::new_static("network"),
 			target:      Some(Str::new_static("example.com:443")),
 			enforced_by: Str::new_static("egress-broker"),
+			key:         None,
 		}),
+		facts:        None,
 	}
 }
 
@@ -157,6 +160,7 @@ fn judged_rejection() -> PhaseResult {
 		confidence:   Some(800),
 		probability:  Some(250),
 		refusal:      None,
+		facts:        None,
 	}
 }
 
@@ -227,6 +231,7 @@ impl AdwHost for Shipper {
 			confidence:   None,
 			probability:  None,
 			refusal:      None,
+			facts:        None,
 		}))
 	}
 
@@ -252,6 +257,7 @@ impl AdwHost for Shipper {
 				confidence:   None,
 				probability:  None,
 				refusal:      None,
+				facts:        None,
 			}),
 			Gate::Rejects => Some(PhaseResult {
 				accepted:     false,
@@ -264,6 +270,7 @@ impl AdwHost for Shipper {
 				confidence:   None,
 				probability:  None,
 				refusal:      None,
+				facts:        None,
 			}),
 			Gate::Judges => Some(judged_rejection()),
 		}))
@@ -389,6 +396,7 @@ impl World {
 			workspace_root:      Str::new_static("/project"),
 			workspace_head:      None,
 			created:             Str::new_static("2026-12-16T00:00:00Z"),
+			capabilities:        Vec::new(),
 		}
 	}
 
@@ -487,6 +495,7 @@ fn open_attempt(world: &World, effects: &[&str]) {
 			.collect(),
 		confinement:         Some(Confinement::Unconfined),
 		unconfined_programs: Vec::new(),
+		confinement_basis:   Some(ConfinementBasis::EffectiveCapabilities),
 	}))
 	.expect("open dispatch");
 }
@@ -518,9 +527,13 @@ async fn a_refused_attempt_stops_the_run_and_costs_nothing() {
 	assert_eq!(settles(&records, "review"), []);
 	assert!(
 		matches!(records.last(), Some(RunRecord::Halt(halt))
-			if halt.refusal == refused().refusal && halt.reason.contains("`curl` was refused")),
+			if halt.refusal == refused().refusal
+				&& halt.reason == StopCause::CommandRefused.sentence()
+				&& halt.texts.len() == 1),
 		"{records:?}"
 	);
+	let reason = exit.reason.as_deref().unwrap_or_default();
+	assert!(reason.contains("`curl` was refused"), "{reason}");
 
 	// Resumed before anything changed, it stops at the same place again.
 	for (changed, status) in [(false, RunStatus::Blocked), (true, RunStatus::Accepted)] {
@@ -606,6 +619,7 @@ async fn a_pass_without_the_required_isolation_does_not_count_on_resume() {
 				effects: Vec::new(),
 				confinement,
 				unconfined_programs: Vec::new(),
+				confinement_basis: Some(ConfinementBasis::EffectiveCapabilities),
 			}))
 			.expect("dispatch");
 			log.append(&RunRecord::Settle(PhaseSettle {
@@ -620,6 +634,8 @@ async fn a_pass_without_the_required_isolation_does_not_count_on_resume() {
 				criteria:     None,
 				confidence:   None,
 				probability:  None,
+				texts:        Vec::new(),
+				facts:        None,
 			}))
 			.expect("settle");
 		}
@@ -646,6 +662,147 @@ async fn a_pass_without_the_required_isolation_does_not_count_on_resume() {
 	}
 }
 
+/// ADR 0053 D6-G13 item 11, and the owner's decision on resume of 2026-12-29:
+/// a journal of an older omp keeps its bytes, and what it says about a model
+/// phase counts for no more than it was worth.
+#[tokio::test]
+async fn old_confinement_records_are_never_promoted() {
+	const MARKED: Option<ConfinementBasis> = Some(ConfinementBasis::EffectiveCapabilities);
+	let agent = "kind = \"agent\"\nprompt = \"b\"";
+	let command = "kind = \"code\"\ncommand = [\"true\"]";
+	for (kind, confinement, basis, programs, counts) in [
+		(agent, Some(Confinement::OmpConfined), MARKED, vec![], true),
+		(agent, Some(Confinement::OmpConfined), None, vec![], false),
+		(agent, Some(Confinement::OmpConfined), Some(ConfinementBasis::Unknown), vec![], false),
+		(agent, Some(Confinement::PartlyConfined), None, vec![], false),
+		(agent, Some(Confinement::PartlyConfined), MARKED, vec!["extension host probe"], false),
+		(agent, None, None, vec![], false),
+		(command, Some(Confinement::OmpConfined), None, vec![], true),
+		(command, Some(Confinement::Unconfined), None, vec![], false),
+	] {
+		let mut world = World::new(&[]);
+		let root = world.project.path().to_path_buf();
+		fs::write(
+			root.join(WORKFLOWS_DIR).join("ship.toml"),
+			format!(
+				"[[phase]]\nname = \"first\"\n{kind}\nrequires = {{ write = \"read-only\" \
+				 }}\n\n[[phase]]\nname = \"review\"\nkind = \"agent\"\nprompt = \"r\"\ndepends_on = \
+				 [\"first\"]\n"
+			),
+		)
+		.expect("workflow file");
+		world.definition = definition::load(&root, "ship").expect("definition");
+		let mut log = world.create();
+		log.append(&RunRecord::Dispatch(PhaseDispatch {
+			phase: Str::new_static("first"),
+			attempt: 1,
+			inputs: Vec::new(),
+			executor: Str::new_static("native"),
+			posture: encode_posture(CONFINED),
+			effects: Vec::new(),
+			confinement,
+			unconfined_programs: programs.iter().copied().map(Str::new_static).collect(),
+			confinement_basis: basis,
+		}))
+		.expect("dispatch");
+		log.append(&RunRecord::Settle(PhaseSettle {
+			phase:        Str::new_static("first"),
+			attempt:      1,
+			status:       SettleStatus::Accepted,
+			feedback:     Str::default(),
+			verdict:      None,
+			independent:  None,
+			independence: None,
+			reason:       None,
+			criteria:     None,
+			confidence:   None,
+			probability:  None,
+			texts:        Vec::new(),
+			facts:        None,
+		}))
+		.expect("settle");
+		drop(log);
+		let before = fs::read(&world.journal).expect("journal");
+
+		let host = world.host(Gate::None);
+		let exit = world.resume(&host, None, None).await.expect("resume");
+		let case = format!("{kind}, {confinement:?}, {basis:?}: {exit:?}");
+		let after = fs::read(&world.journal).expect("journal");
+		assert!(after.starts_with(&before), "{case}: the old records keep their bytes");
+		let ran = host.seen.lock().len();
+		if counts {
+			assert_eq!((exit.status, ran), (RunStatus::Accepted, 1), "{case}");
+			continue;
+		}
+		assert_eq!((&exit.status, ran), (&RunStatus::Blocked, 0), "{case}");
+		let told = exit.notices.join("\n");
+		for part in ["phase `first` requires isolation", "Start a new run"]
+			.into_iter()
+			.chain(programs)
+		{
+			assert!(told.contains(part), "{part} in {told}");
+		}
+	}
+}
+
+/// A workflow without `requires` asks for no confinement, so its run goes on
+/// from any state of an earlier phase. Resume changes no state on the way.
+#[tokio::test]
+async fn an_ordinary_workflow_resumes_from_any_recorded_confinement() {
+	let marked = Some(ConfinementBasis::EffectiveCapabilities);
+	for (confinement, basis) in [
+		(Some(Confinement::PartlyConfined), marked),
+		(Some(Confinement::UnverifiedExternal), marked),
+		(Some(Confinement::Unconfined), marked),
+		(Some(Confinement::OmpConfined), None),
+		(None, None),
+	] {
+		let world = World::new(&[]);
+		let mut log = world.create();
+		log.append(&RunRecord::Dispatch(PhaseDispatch {
+			phase: Str::new_static("build"),
+			attempt: 1,
+			inputs: Vec::new(),
+			executor: Str::new_static("native"),
+			posture: encode_posture(CONFINED),
+			effects: Vec::new(),
+			confinement,
+			unconfined_programs: Vec::new(),
+			confinement_basis: basis,
+		}))
+		.expect("dispatch");
+		log.append(&RunRecord::Settle(PhaseSettle {
+			phase:        Str::new_static("build"),
+			attempt:      1,
+			status:       SettleStatus::Accepted,
+			feedback:     Str::default(),
+			verdict:      None,
+			independent:  None,
+			independence: None,
+			reason:       None,
+			criteria:     None,
+			confidence:   None,
+			probability:  None,
+			texts:        Vec::new(),
+			facts:        None,
+		}))
+		.expect("settle");
+		drop(log);
+		let before = fs::read(&world.journal).expect("journal");
+		let host = world.host(Gate::None);
+		let exit = world.resume(&host, None, None).await.expect("resume");
+		let case = format!("{confinement:?}, {basis:?}: {exit:?}");
+		assert_eq!(exit.status, RunStatus::Accepted, "{case}");
+		assert_eq!(host.seen.lock().len(), 1, "{case}: only the review runs");
+		assert!(
+			fs::read(&world.journal)
+				.expect("journal")
+				.starts_with(&before),
+			"{case}"
+		);
+	}
+}
+
 /// A refused attempt that declared an effect may have had it before the
 /// refusal, so it is reconciled like any other attempt that never settled.
 #[tokio::test]
@@ -656,6 +813,11 @@ async fn a_refused_attempt_with_an_effect_is_not_simply_run_again() {
 	log.append(&RunRecord::Halt(RunHalt {
 		reason:  Str::new_static("refused"),
 		refusal: refused().refusal,
+		cause:   None,
+		facts:   None,
+		texts:   Vec::new(),
+		phase:   None,
+		attempt: None,
 	}))
 	.expect("halt");
 	drop(log);
@@ -793,9 +955,10 @@ async fn an_effect_that_happened_is_settled_by_the_hosts_gate_not_by_the_effect(
 	assert_eq!(settles(&records, "build"), [SettleStatus::Rejected], "the gate decided");
 	assert!(
 		records.iter().any(|record| matches!(record,
-			RunRecord::Settle(settle) if settle.feedback.as_str() == "the pull request has no tests")),
-		"the gate's feedback is recorded verbatim"
+			RunRecord::Settle(settle) if settle.feedback == FEEDBACK_NOT_KEPT && settle.texts.len() == 1)),
+		"the journal holds a reference and not the text"
 	);
+	assert_eq!(exit.records[0].feedback, "the pull request has no tests", "the operator gets it");
 	assert_eq!(exit.status, RunStatus::Halted);
 	assert!(exit.reason.is_some(), "the operator is told why");
 	assert_eq!(world.forge.created.lock().len(), 1, "the effect is not repeated");
@@ -831,7 +994,11 @@ async fn a_recovered_settle_keeps_the_gates_reason_criteria_and_scores() {
 	assert_eq!(settle.feedback, gate.feedback);
 	assert_eq!(settle.verdict, gate.verdict);
 	assert_eq!(settle.reason, gate.reason);
-	assert_eq!(settle.criteria, gate.criteria);
+	let met = |criteria: &Option<Vec<CriterionRecord>>| -> Vec<bool> {
+		criteria.iter().flatten().map(|entry| entry.met).collect()
+	};
+	assert_eq!(met(&settle.criteria), met(&gate.criteria));
+	assert_eq!(settle.texts.len(), 2, "the id and the reference of the judge are texts");
 	assert_eq!(settle.confidence, gate.confidence);
 	assert_eq!(settle.probability, gate.probability);
 	// The fixture leaves none of the four absent, so a dropped field cannot
@@ -859,7 +1026,9 @@ async fn a_host_with_no_gate_leaves_an_effect_that_happened_to_a_human() {
 	let Some(RunRecord::Uncertain(uncertain)) = records.get(records.len() - 2) else {
 		panic!("the attempt is recorded uncertain: {records:?}");
 	};
-	assert!(uncertain.reason.as_str().contains("evidence: pr/"), "{}", uncertain.reason);
+	assert_eq!(uncertain.cause, Some(StopCause::NotSettledFromEvidence));
+	assert_eq!(uncertain.reason, StopCause::NotSettledFromEvidence.sentence());
+	assert!(exit.reason.expect("a reason").contains("evidence: pr/"));
 	assert!(matches!(records.last(), Some(RunRecord::Halt(_))));
 	assert_eq!(host.seen.lock().len(), 1, "build is not dispatched again");
 	assert_eq!(world.forge.created.lock().len(), 1);
