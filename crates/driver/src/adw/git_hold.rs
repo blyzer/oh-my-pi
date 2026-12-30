@@ -172,6 +172,7 @@ pub struct GitHold {
 	private: PrivateRepo,
 	granted: PathBuf,
 	top:     PathBuf,
+	imported: bool,
 	_lock:   fs::File,
 }
 
@@ -200,8 +201,13 @@ impl GitHold {
 			return Err(GitPlaceError::Moved { path: granted.to_path_buf() });
 		}
 		let all = state.join("git");
-		// What a killed omp left. Nobody imports that any more.
-		let _ = fs::remove_dir_all(&all);
+		// Keep interrupted phases: their stashes can hold the user's only copy.
+		if all.exists() {
+			for entry in fs::read_dir(&all).map_err(at(&all))? {
+				let entry = entry.map_err(at(&all))?;
+				preserve(&entry.path());
+			}
+		}
 		// A new name each time: a process that outlives its phase can write in the
 		// old directory, and must not write in the next one.
 		let top = all.join(Ulid::generate().to_string());
@@ -209,7 +215,7 @@ impl GitHold {
 		let top = fs::canonicalize(&top).map_err(at(&top))?;
 		let repository = GitRepo::require(root).map_err(PrivateError::from)?;
 		let private = PrivateRepo::create(repository, top.clone())?;
-		Ok(Self { private, granted: granted.to_path_buf(), top, _lock: lock })
+		Ok(Self { private, granted: granted.to_path_buf(), top, imported: false, _lock: lock })
 	}
 
 	/// The git directory of the phase, the only one that it may write.
@@ -230,16 +236,37 @@ impl GitHold {
 	///
 	/// [`PrivateError`] when the phase left more than omp imports. The branches
 	/// of the project are then as they were.
-	pub fn import(self) -> Result<(), PrivateError> {
-		self.private.import()
+	pub fn import(mut self) -> Result<(), PrivateError> {
+		self.private.import()?;
+		self.imported = true;
+		Ok(())
 	}
 }
 
 impl Drop for GitHold {
 	fn drop(&mut self) {
-		// The next phase removes what stays.
-		let _ = fs::remove_dir_all(&self.top);
+		if self.imported {
+			let _ = fs::remove_dir_all(&self.top);
+		} else {
+			preserve(&self.top);
+		}
 	}
+}
+
+/// Failed imports are evidence and may hold the only copy of a stash. Never
+/// remove them, even if moving them or writing the recovery note fails.
+fn preserve(top: &Path) {
+	let Some(state) = top.parent().and_then(Path::parent) else { return };
+	let saved = state.join("git-recovery");
+	let destination = saved.join(top.file_name().unwrap_or_default());
+	let kept = if fs::create_dir_all(&saved).and_then(|()| fs::rename(top, &destination)).is_ok() {
+		destination
+	} else {
+		top.to_path_buf()
+	};
+	let note = "This phase was not imported. Its stash, index and commits are preserved in phase/.\n\nBefore running Git here, review phase/config, all its includes, hooks and objects/info/alternates: the phase could change them. Do not apply this index over your current checkout. After reviewing those files, use Git with --git-dir=<saved>/phase and a SEPARATE empty --work-tree to inspect refs/stash (`git stash show -p`) and branches (`git log --all`). Export the desired patch with `git diff <base> <commit>` or `git stash show -p`, review it, then apply it to a separate clone. Never reset your current checkout to this index.\n";
+	let _ = fs::write(kept.join("RECOVER.txt"), note);
+	eprintln!("The phase was not imported. Its Git data is preserved at {}. Read RECOVER.txt there before recovering stashes or commits; its settings are untrusted.", kept.display());
 }
 
 #[cfg(all(test, unix))]
@@ -256,6 +283,49 @@ mod tests {
 			.output()
 			.expect("git");
 		assert!(done.status.success(), "git {arguments:?}: {done:?}");
+	}
+
+	#[test]
+	fn refused_cancelled_and_interrupted_stashes_survive_the_next_phase() {
+		for ending in ["refused", "cancelled", "killed"] {
+			let base = tempfile::tempdir().expect("base");
+			let root = base.path().join("project");
+			let state = base.path().join("state");
+			fs::create_dir_all(&root).expect("root");
+			fs::create_dir_all(&state).expect("state");
+			git(&root, &["init", "-q"]);
+			fs::write(root.join("file"), "before\n").expect("file");
+			git(&root, &["add", "file"]);
+			git(&root, &["commit", "-qm", "base"]);
+			fs::write(root.join("file"), "only copy of my work\n").expect("edits");
+			let granted = fs::canonicalize(root.join(".git")).expect("git dir");
+			let hold = GitHold::take(&root, &granted, &state).expect("hold");
+			let directory = hold.directory();
+			let done = std::process::Command::new("git")
+				.args(["-c", "user.name=a", "-c", "user.email=a@b", "stash", "push"])
+				.env("GIT_DIR", &directory).current_dir(&root).output().expect("stash");
+			assert!(done.status.success(), "{done:?}");
+			assert_eq!(fs::read_to_string(root.join("file")).expect("file"), "before\n", "control");
+			if ending == "refused" {
+				assert!(hold.import().is_err());
+			} else if ending == "killed" {
+				// A killed process runs no Drop. Release only the OS lock, like exit.
+				hold._lock.unlock().expect("unlock");
+				std::mem::forget(hold);
+			} else {
+				drop(hold);
+			}
+			let next = GitHold::take(&root, &granted, &state).expect("next");
+			let saved = fs::read_dir(state.join("git-recovery")).expect("recovery")
+				.next().expect("saved").expect("entry").path();
+			assert!(saved.join("RECOVER.txt").is_file());
+			let shown = std::process::Command::new("git")
+				.args(["stash", "show", "-p"]).env("GIT_DIR", saved.join("phase"))
+				.current_dir(&root).output().expect("show stash");
+			assert!(shown.status.success(), "{ending}: {shown:?}");
+			assert!(String::from_utf8_lossy(&shown.stdout).contains("only copy of my work"), "{ending}");
+			drop(next);
+		}
 	}
 
 	/// One phase at a time commits, only in the granted repository, and always
@@ -277,6 +347,7 @@ mod tests {
 		assert!(matches!(GitHold::take(&root, &granted, &state), Err(GitPlaceError::Busy)));
 		drop(first);
 		assert!(!directory.exists());
+		assert!(state.join("git-recovery").read_dir().expect("saved").next().is_some());
 		let next = GitHold::take(&root, &granted, &state).expect("hold");
 		assert_ne!(next.directory(), directory);
 		drop(next);
