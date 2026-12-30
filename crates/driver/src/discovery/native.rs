@@ -258,6 +258,13 @@ impl NativeAdmissionReport {
 		errors: Vec<NativeExtensionError>,
 	) {
 		for error in errors {
+			// `-e` named something that is not an extension of omp2.
+			if let NativeExtensionError::MissingManifest { .. }
+			| NativeExtensionError::InvalidExplicitRoot { .. } = &error
+			{
+				self.errors.push(error);
+				continue;
+			}
 			let id = error.claimed_id();
 			if !matches!(origin, RootOrigin::Explicit)
 				&& id.as_ref().is_some_and(|id| disabled.contains(id))
@@ -666,6 +673,10 @@ fn collect_automatic_contained(
 			},
 		};
 		if !canonical.starts_with(&trusted) {
+			// A linked folder without a manifest is no extension, as below.
+			if matches!(load_manifest(&canonical), Ok(None)) {
+				continue;
+			}
 			errors.push(NativeExtensionError::UntrustedAutomaticRoot {
 				path:      canonical,
 				container: trusted.clone(),
@@ -714,8 +725,12 @@ fn load_manifest(root: &Path) -> Result<Option<LoadedManifest>, NativeExtensionE
 	}
 	let text = process_files::read_to_string(&pyproject)
 		.map_err(|source| NativeExtensionError::ReadManifest { path: pyproject.clone(), source })?;
-	let document = toml::from_str::<toml::Value>(&text)
-		.map_err(|source| NativeExtensionError::PyProject { path: pyproject.clone(), source })?;
+	let document = match toml::from_str::<toml::Value>(&text) {
+		Ok(document) => document,
+		// The broken project file of something else: it has no `tool.omp` table.
+		Err(_) if !names_omp(&text) => return Ok(None),
+		Err(source) => return Err(NativeExtensionError::PyProject { path: pyproject, source }),
+	};
 	let Some(projected) = document
 		.get("tool")
 		.and_then(|tool| tool.get("omp"))
@@ -728,6 +743,13 @@ fn load_manifest(root: &Path) -> Result<Option<LoadedManifest>, NativeExtensionE
 		.map_err(|source| NativeExtensionError::PyProject { path: pyproject.clone(), source })?;
 	validate_manifest(&pyproject, &manifest)?;
 	Ok(Some(LoadedManifest { root: root.to_path_buf(), path: pyproject, text, manifest }))
+}
+
+/// Whether `omp` occurs as a word, as it must in a `tool.omp` table.
+fn names_omp(text: &str) -> bool {
+	text
+		.split(|character: char| !character.is_alphanumeric() && character != '_' && character != '-')
+		.any(|word| word == "omp")
 }
 
 fn read_projected_manifest(
@@ -3046,6 +3068,64 @@ failure = "fail-closed"
 		assert_eq!(refusals_of_user_manifest(invalid, &disabled), [None, None]);
 		let harmless = "id = \"acme.guard\"\nentry = \"absent\"\n";
 		assert_eq!(refusals_of_user_manifest(harmless, &[]), [None, None]);
+	}
+
+	/// Only what omp2 would load as an extension can guard. A folder without an
+	/// omp2 manifest refuses nothing: not when it is linked from elsewhere, not
+	/// when its project file is broken, not when `-e` names it.
+	#[cfg(unix)]
+	#[test]
+	fn what_is_not_an_omp2_extension_refuses_nothing() {
+		use omp_proto::toolhost::v1::HookEventId;
+
+		let refuses = |linked: bool, named: bool, file: &str, text: &str| {
+			let tree = tempfile::tempdir().expect("tree");
+			let home = tree.path().join("home");
+			let container = home.join(".o2/agent/extensions");
+			let folder = container.join("folder");
+			fs::create_dir_all(&container).expect("container");
+			let written = if linked {
+				tree.path().join("elsewhere")
+			} else {
+				folder.clone()
+			};
+			fs::create_dir_all(&written).expect("folder");
+			fs::write(written.join(file), text).expect("file");
+			if linked {
+				std::os::unix::fs::symlink(&written, &folder).expect("link");
+			}
+			let roots = [folder];
+			let report = admit_native_extensions_contained(&home, &home, NativeAdmissionOptions {
+				explicit_roots:    if named { &roots } else { &[] },
+				mode:              if named {
+					NativeLoadMode::ExplicitOnly
+				} else {
+					NativeLoadMode::Merge
+				},
+				include_workspace: true,
+				setting_overrides: &[],
+				disabled:          &[],
+			});
+			let gate = omp_agent::HookGate::channel().0;
+			for extension in &report.unadmitted {
+				extension.close(&gate);
+			}
+			gate.closed_guard(HookEventId::HookEventToolCall).is_some()
+		};
+		let mut wrong = Vec::new();
+		for (linked, named) in [(false, false), (true, false), (false, true)] {
+			for (file, text, extension) in [
+				("index.ts", "export default () => {};", false),
+				("pyproject.toml", "[project\nname = \"component\"", false),
+				("omp.toml", "id = [", true),
+				("pyproject.toml", "[tool.omp]\nid = [", true),
+			] {
+				if refuses(linked, named, file, text) != extension {
+					wrong.push((linked, named, file, text));
+				}
+			}
+		}
+		assert_eq!(wrong, [], "(linked, named with -e, file, text)");
 	}
 
 	/// `cl_disabled_extensions` is the control

@@ -189,7 +189,9 @@ be silently disabled."
    guard. A child that dies first can report nothing: then the manifest decides.
 4. Coverage is unknown when the manifest cannot be read, when it names an event
    that omp does not know, and for a module that may declare hooks at run time and
-   did not. Then every event of class `DENY` is refused.
+   did not. Then every event of class `DENY` is refused. Only an extension of omp2
+   can guard: a folder without `omp.toml` or `[tool.omp]`, such as a TypeScript
+   extension of omp 1 or a Claude plugin, refuses nothing.
 5. The refusal is made in the gate (`HookGate::close_guards`), so a call of the
    model, a call of a cell and an agent start get the same one. It names the
    extension, the hook, the cause and what the user can do. No message of an
