@@ -22,8 +22,6 @@ use std::{
 	path::{Path, PathBuf},
 };
 
-#[cfg(not(unix))]
-use cap_std::ambient_authority;
 use cap_std::fs::{Dir, Metadata};
 use omp_core::{Hash32, Str, Ulid};
 use serde::{Deserialize, Serialize};
@@ -1332,8 +1330,8 @@ fn open_runs(path: &Path) -> io::Result<Dir> {
 }
 
 #[cfg(not(unix))]
-fn open_runs(path: &Path) -> io::Result<Dir> {
-	Dir::open_ambient_dir(path, ambient_authority())
+fn open_runs(_: &Path) -> io::Result<Dir> {
+	Err(io::Error::new(io::ErrorKind::Unsupported, "safe evidence store traversal is unsupported on this platform"))
 }
 
 /// Opens one child relative to its parent handle, without following a link.
@@ -1348,8 +1346,8 @@ fn open_child(parent: &Dir, name: &Path) -> io::Result<Dir> {
 }
 
 #[cfg(not(unix))]
-fn open_child(parent: &Dir, name: &Path) -> io::Result<Dir> {
-	parent.open_dir(name)
+fn open_child(_: &Dir, _: &Path) -> io::Result<Dir> {
+	Err(io::Error::new(io::ErrorKind::Unsupported, "safe evidence store traversal is unsupported on this platform"))
 }
 
 #[cfg(unix)]
@@ -1358,10 +1356,9 @@ fn is_same(one: &Metadata, other: &Metadata) -> bool {
 	(one.dev(), one.ino()) == (other.dev(), other.ino())
 }
 
-/// Here the handle of the parent alone keeps the open inside the store.
 #[cfg(not(unix))]
 const fn is_same(_: &Metadata, _: &Metadata) -> bool {
-	true
+	false
 }
 
 /// Makes the removal of an entry of `directory` durable.
