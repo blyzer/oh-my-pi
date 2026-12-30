@@ -301,7 +301,9 @@ fn registry_evidence_error(error: SealedRegistryEvidenceError) -> ControlProtoco
 		| SealedRegistryEvidenceError::SourceModule
 		| SealedRegistryEvidenceError::Ui(_)
 		| SealedRegistryEvidenceError::Prompt(_) => "RegistryDrift",
-		SealedRegistryEvidenceError::Malformed => "RegistryMalformed",
+		SealedRegistryEvidenceError::Malformed | SealedRegistryEvidenceError::LoweredGuard { .. } => {
+			"RegistryMalformed"
+		},
 	};
 	ControlProtocolError::new(code, Str::from(error.to_string()))
 }
@@ -343,13 +345,13 @@ pub trait DeviceCatalogObserver: Send + Sync + 'static {
 #[async_trait::async_trait]
 pub trait DeviceInvocationAdmission: Send + Sync + 'static {
 	/// Admits the exact resolved leaf and arguments without inheriting authority
-	/// from the caller.
+	/// from the caller. Returns the arguments to run it with.
 	async fn admit(
 		&self,
 		caller: &ControlRequestContext,
 		target: &DynamicDeviceCatalogEntry,
-		arguments: &JsonMap<String, JsonValue>,
-	) -> Result<(), ControlProtocolError>;
+		arguments: JsonMap<String, JsonValue>,
+	) -> Result<JsonMap<String, JsonValue>, ControlProtocolError>;
 }
 
 #[derive(Clone)]
@@ -631,9 +633,9 @@ impl DeviceControlFactory {
 				"no unique mounted device owns the requested path",
 			));
 		};
-		self
+		let args = self
 			.admission
-			.admit(context, &leaf.value.entry, &args)
+			.admit(context, &leaf.value.entry, args)
 			.await?;
 		let mut callback_args = JsonMap::new();
 		callback_args.insert(String::from("path"), JsonValue::String(path.to_string()));

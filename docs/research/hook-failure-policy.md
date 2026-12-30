@@ -163,9 +163,36 @@ only pass the rules on.
   to the session and refuses `eval` before it starts ("not bound for this
   owner"), as before this change. Whoever makes `eval` work there must relay
   `authorize_call` to the session first.
-- `dyn <tool>` in a `bash` command, and `omp.devices.invoke` in an extension,
-  reach a tool without the hooks of that tool, from the model's calls and from a
-  cell alike. The `bash` call itself is judged.
+- Hooks of the session process, such as those of a Claude plugin, do not see a
+  `dyn` call in a session attached to a project daemon: the daemon runs the
+  command and asks only the extensions that it hosts.
+- A device is judged under the name of its root, so a hook on `forge/x` sees
+  `forge` and the arguments, not the leaf.
+
+### Other ways to a tool
+
+Owner decision of 2026-12-29: "Security hooks must fail closed and cannot be
+bypassed through recursion or alternative dispatch paths." The same hooks as for
+a cell's call (rule 2) now judge:
+
+1. `dyn` in a shell command: devices, MCP tools, and the end of a staged proposal.
+2. `omp.devices.invoke` in an extension, for its own devices too. A `tool_call`
+   hook cannot invoke a device while a guard judges tool calls, because the guard
+   would have to judge itself.
+3. The workers of a pool, as agent starts (`subagent_spawn`), with the item that
+   they start for.
+4. A retry of an interrupted tool batch, which also holds the calls that a hook
+   refused.
+
+All of them end in `LifecycleHooks::authorize_call` or the `subagent_spawn` gate, so
+without a guard they cost nothing. The host refuses a registry in which a hook of
+a fail-closed event lets its own failure pass.
+
+### One form of the `task` arguments
+
+The model may send one child flat or a batch. `authorize_call` turns both into the
+batch form before the rules and the hooks see them, and again after each change
+of a hook. That form runs. Arguments that mix the forms are refused.
 
 ### An extension that cannot answer
 

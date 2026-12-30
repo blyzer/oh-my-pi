@@ -924,25 +924,6 @@ pub(in crate::server) fn production_control_authorities(
 	);
 	let registry_owner = RegistryControlFactory::new(manifests.as_ref().clone());
 	let callbacks = CallbackDispatcherSlot::new();
-	let device_factory = DeviceControlFactory::new(
-		Arc::clone(&registry_owner),
-		callbacks.clone(),
-		Arc::new(ProductionDeviceCatalogObserver),
-		Arc::new(ProductionDeviceInvocationAdmission),
-	);
-	#[cfg(feature = "cap-forge")]
-	let forge_devices = {
-		let client = crate::forge_adapter::LiveForgeDeviceClient::default();
-		client.bind(device_factory.forge_invoker());
-		client
-	};
-	#[cfg(feature = "cap-ci")]
-	let ci_devices = {
-		let client = crate::forge_adapter::LiveCiDeviceClient::default();
-		client.bind(device_factory.ci_invoker());
-		client
-	};
-	let devices: Arc<dyn ControlAuthorityFactory> = device_factory;
 	let extension_settings = extensions
 		.iter()
 		.map(|extension| {
@@ -963,6 +944,25 @@ pub(in crate::server) fn production_control_authorities(
 		extension_settings,
 		extension_tool_call_timeout,
 	);
+	let device_factory = DeviceControlFactory::new(
+		Arc::clone(&registry_owner),
+		callbacks.clone(),
+		Arc::new(ProductionDeviceCatalogObserver),
+		Arc::new(ProductionDeviceInvocationAdmission { hooks: hooks.admission_gate() }),
+	);
+	#[cfg(feature = "cap-forge")]
+	let forge_devices = {
+		let client = crate::forge_adapter::LiveForgeDeviceClient::default();
+		client.bind(device_factory.forge_invoker());
+		client
+	};
+	#[cfg(feature = "cap-ci")]
+	let ci_devices = {
+		let client = crate::forge_adapter::LiveCiDeviceClient::default();
+		client.bind(device_factory.ci_invoker());
+		client
+	};
+	let devices: Arc<dyn ControlAuthorityFactory> = device_factory;
 	hooks.bind_mcp_drop_journal(Arc::clone(telemetry), session_id.clone());
 	let hooks_factory: Arc<dyn ControlAuthorityFactory> = hooks.clone();
 	let envd: Arc<dyn ControlAuthorityFactory> = Arc::new(ProductionEnvdControlFactory {

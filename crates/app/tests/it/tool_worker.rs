@@ -657,9 +657,9 @@ impl DeviceInvocationAdmission for AllowDevices {
 		&self,
 		_caller: &ControlRequestContext,
 		_target: &DynamicDeviceCatalogEntry,
-		_arguments: &serde_json::Map<String, Value>,
-	) -> Result<(), ControlProtocolError> {
-		Ok(())
+		arguments: serde_json::Map<String, Value>,
+	) -> Result<serde_json::Map<String, Value>, ControlProtocolError> {
+		Ok(arguments)
 	}
 }
 
