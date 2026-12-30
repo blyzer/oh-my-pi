@@ -359,8 +359,7 @@ impl Preflight<'_> {
 					Ok(path) => capabilities.write.push(path),
 					Err(error) => {
 						let declared = shown(declared, usize::MAX);
-						// lintx-allow: error-format the refusal is the text that the user and the
-						// journal get
+						// lintx-allow: error-format the refusal is shown as text
 						problems.push_str(&sf!("\n  needs.write `{declared}`: {error}"));
 					},
 				}
@@ -441,8 +440,7 @@ impl Preflight<'_> {
 		phases: &[PhaseCapabilities],
 	) -> Result<(), CapabilityError> {
 		self.places.check_store().map_err(|error| {
-			// lintx-allow: error-format the refusal is the text that the user and the
-			// journal get
+			// lintx-allow: error-format the refusal is shown as text
 			let reason = sf!("omp cannot keep your grant safe where it stores them ({error})");
 			refused(text, phases, &reason)
 		})
