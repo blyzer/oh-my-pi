@@ -5,6 +5,7 @@ use std::{
 	time::{Duration, Instant},
 };
 
+use omp_contract::Callers;
 use omp_core::{CowBytes, Str, sf};
 use omp_envd::{
 	exthost::{CallbackConcurrency, DispatchError, DispatchRequest, DispatchRouter, EventDeadline},
@@ -73,6 +74,7 @@ async fn queued_hook_callback_cancellation_is_exact() {
 		policy: CallbackConcurrency::Serialized,
 		deadline: EventDeadline { at: Instant::now() + Duration::from_secs(5) },
 		payload: CowBytes::from(Vec::new()),
+		callers: Callers::default().enter(),
 	};
 	let (ready, _running) = router
 		.dispatch(sf!("acme/hooks"), request(1))

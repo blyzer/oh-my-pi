@@ -132,6 +132,74 @@ impl McpControl {
 		}
 	}
 
+	/// Judges a direct CONTROL invoke. A host-issued receipt skips exactly one
+	/// call through the mounted device that was already judged.
+	pub(crate) async fn admit_invoke(
+		&self,
+		caller: &crate::exthost::control::ControlRequestContext,
+		hooks: &Arc<omp_contract::HookGate>,
+		arguments: &mut Value,
+	) -> Result<(), crate::exthost::control::ControlProtocolError> {
+		use crate::exthost::control::ControlProtocolError;
+		let invalid = || {
+			ControlProtocolError::new(
+				"InvalidArguments",
+				"MCP invoke needs server, tool, and object arguments",
+			)
+		};
+		let server = arguments
+			.get("server")
+			.and_then(Value::as_str)
+			.ok_or_else(invalid)?;
+		let tool = arguments
+			.get("tool")
+			.and_then(Value::as_str)
+			.ok_or_else(invalid)?;
+		if !self.manager.control_owns(&self.identity, server) {
+			return Err(ControlProtocolError::new(
+				"AccessDenied",
+				"this extension does not own that MCP server",
+			));
+		}
+		let params = arguments
+			.get("arguments")
+			.cloned()
+			.unwrap_or_else(|| json!({}));
+		if !params.is_object() {
+			return Err(invalid());
+		}
+		if caller
+			.invocation
+			.as_ref()
+			.is_some_and(|invocation| invocation.event.as_deref() == Some("tool_call"))
+			&& hooks.guarded(omp_proto::toolhost::v1::HookEventId::HookEventToolCall)
+		{
+			return Err(ControlProtocolError::new(
+				"AccessDenied",
+				"a non-observer tool_call hook cannot invoke an MCP tool; an observer cannot while a \
+				 guard is active",
+			));
+		}
+		let receipt = caller
+			.invocation
+			.as_ref()
+			.and_then(|invocation| invocation.admitted_device.as_ref());
+		if receipt.is_some_and(|receipt| {
+			self.manager.is_mounted_tool(receipt.path(), server, tool) && receipt.consume(&params)
+		}) {
+			return Ok(());
+		}
+		let session = caller
+			.invocation
+			.as_ref()
+			.map_or("", |invocation| invocation.session.as_str());
+		let params = crate::devices_host::authorize_mcp(hooks, session, server, tool, params)
+			.await
+			.map_err(|reason| ControlProtocolError::new("AccessDenied", reason))?;
+		arguments["arguments"] = params;
+		Ok(())
+	}
+
 	fn mount_result(&self, server: &str) -> Result<Value, McpControlError> {
 		if !self.manager.control_owns(&self.identity, server) {
 			return Err(McpControlError::Manager(ManagerError::OwnershipDenied));

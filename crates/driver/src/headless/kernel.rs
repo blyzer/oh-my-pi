@@ -2934,6 +2934,9 @@ pub async fn compose_kernel(
 	)
 	.await?;
 	let admission_gate = environment.admission_gate();
+	for extension in &native_extensions.unadmitted {
+		extension.close(&admission_gate);
+	}
 	let hub_environment = environment.client().clone();
 	let mut component_registry = ComponentRegistry::standard();
 	let mut director_registry = DirectorRegistry::standard();
@@ -3465,6 +3468,7 @@ pub async fn compose_kernel(
 				Arc::clone(kernel.tool_registry()),
 				eval.clone(),
 				workspace_trust.clone(),
+				omp_agent::LifecycleHooks::new(Arc::clone(&admission_gate)),
 			)
 			.with_shared_auth(published_auth.clone())
 			.with_shared_gateway(child_gateway.clone()),

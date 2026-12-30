@@ -163,14 +163,72 @@ only pass the rules on.
   to the session and refuses `eval` before it starts ("not bound for this
   owner"), as before this change. Whoever makes `eval` work there must relay
   `authorize_call` to the session first.
-- An extension that fails to start, or whose registry is refused, has no hooks:
-  omp logs a warning and its calls run unguarded, those of the model and those of
-  a cell. `docs/py/05-hooks.md` (§3.13) promises a refusal from the manifest
-  declaration instead; it is not built (`activate_control_hosts` and `spawn`,
-  `crates/envd/src/worker.rs`).
-- `dyn <tool>` in a `bash` command, and `omp.devices.invoke` in an extension,
-  reach a tool without the hooks of that tool, from the model's calls and from a
-  cell alike. The `bash` call itself is judged.
+- Hooks of the session process, such as those of a Claude plugin, do not see a
+  `dyn` call in a session attached to a project daemon: the daemon runs the
+  command and asks only the extensions that it hosts.
+- A device reaches a hook as `DeviceCall`, an MCP mount included, under the name
+  of its root: a hook on `forge/x` sees `forge` and the arguments, not the leaf.
+- The `bash` call that holds a `dyn` command is judged too, so one action can ask
+  two times. `docs/py/05-hooks.md` (§3.3) promises only the device.
+
+### Other ways to a tool
+
+Owner decision of 2026-12-29: "Security hooks must fail closed and cannot be
+bypassed through recursion or alternative dispatch paths." The same hooks as for
+a cell's call (rule 2) now judge:
+
+1. `dyn` in a shell command: devices, MCP tools, and the end of a staged proposal.
+2. `omp.devices.invoke` in an extension, for its own devices too. A `tool_call`
+   hook cannot invoke a device while a guard judges tool calls, because the guard
+   would have to judge itself.
+3. The workers of a pool, as agent starts (`subagent_spawn`), with the item that
+   they start for.
+4. A retry of an interrupted tool batch, which also holds the calls that a hook
+   refused.
+
+All of them end in `LifecycleHooks::authorize_call` or the `subagent_spawn` gate, so
+without a guard they cost nothing. The host refuses a registry in which a hook of
+a fail-closed event lets its own failure pass.
+
+### One form of the `task` arguments
+
+The model may send one child flat or a batch. `authorize_call` turns both into the
+batch form before the rules and the hooks see them, and again after each change
+of a hook. That form runs. Arguments that mix the forms are refused.
+
+### An extension that cannot answer
+
+Owner decision of 2026-12-29: "Fail closed for every operation covered by an
+unavailable mandatory guard. Preserve unrelated tool execution. If guard coverage
+cannot be determined reliably, deny all potentially affected operations. Only
+trusted user authorization may disable optional guards; mandatory policies cannot
+be silently disabled."
+
+`crates/envd/src/exthost/guards.rs` builds the refusals that
+`docs/py/05-hooks.md` (§3.13) promises:
+
+1. The manifest names the guards. A gate event whose catalog class is `DENY` is a
+   guard whatever the manifest says; another event is one when its row says
+   `fail-closed`. Observers and domain hooks are not guards.
+2. The guards are closed before a host starts. Only a host that is activated, with
+   its hooks installed, opens them. A failed start, a refused registry, a failed
+   activation, a lost host, a failed reload and a quarantine close them.
+3. The hooks that the code registers are added before the registry is accepted or
+   refused, and also when the code then fails to load, so a manifest cannot hide a
+   guard. A child that dies first can report nothing: then the manifest decides.
+4. Coverage is unknown when the manifest cannot be read, when it names an event
+   that omp does not know, and for a module that may declare hooks at run time and
+   did not. Then every event of class `DENY` is refused. Only an extension of omp2
+   can guard: a folder without `omp.toml` or `[tool.omp]`, such as a TypeScript
+   extension of omp 1 or a Claude plugin, refuses nothing.
+5. The refusal is made in the gate (`HookGate::close_guards`), so a call of the
+   model, a call of a cell and an agent start get the same one. It names the
+   extension, the hook, the cause and what the user can do. No message of an
+   extension opens a guard.
+6. The user disables an extension with `cl_disabled_extensions`. A project's
+   `config.cfg` cannot set it, a model cannot write it, and the exec sandbox
+   protects the file. With the sandbox off, a model's shell can edit that file as
+   it can edit every file of the user; the change counts from the next session.
 
 ## Sentences of ADR 0087 that change
 

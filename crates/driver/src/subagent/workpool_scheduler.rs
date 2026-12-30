@@ -276,6 +276,8 @@ pub struct WorkerSpawn {
 	pub agent:      Str,
 	/// Optional pool-wide context.
 	pub context:    Option<Str>,
+	/// The item that the worker starts for. The agent guard judges it.
+	pub task:       Str,
 	/// Exact authenticated eval-tool roster installed for this worker.
 	pub eval_tools: Option<Arc<EvalToolRoster>>,
 }
@@ -911,39 +913,25 @@ impl NestedCallAuthority {
 		args: Json,
 		rules: &omp_contract::eval_bridge::NestedRules<'_>,
 	) -> Result<(omp_tool::ToolIdentity, Json), omp_contract::eval_bridge::BridgeHostError> {
-		use omp_contract::{AuthorizedCall, CallOrigin, CallRefusal, CallRequest};
+		use omp_contract::{CallRefusal, eval_bridge::BridgeHostError};
 
 		let tool = identity.name.clone();
-		let refused = |reason| omp_contract::eval_bridge::BridgeHostError::HookRefused {
-			tool: tool.clone(),
-			reason,
-		};
-		let call_id = sf!("eval-{}", omp_core::Ulid::generate());
-		let call = CallRequest {
-			origin: CallOrigin::Eval,
-			session_id: self.session_id.as_str(),
-			turn_id: "turn",
-			call_id: call_id.as_str(),
-			identity,
-			args,
-			raw_args: None,
-		};
-		match self.hooks.authorize_call(&self.registry, call, rules).await {
-			Ok(AuthorizedCall { identity, args, approvals }) if approvals.is_empty() => {
-				Ok((identity, args))
-			},
-			// The last evidence of an approval names the hook that asked for it.
-			Ok(AuthorizedCall { approvals, .. }) => Err(refused(sf!(
-				"a hook asked for an approval, which a nested call cannot open: {}",
-				approvals.first().map_or("", |spec| spec
-					.evidence
-					.last()
-					.unwrap_or(&spec.title)
-					.as_str())
-			))),
-			Err(CallRefusal::Rules { denial, .. }) => Err(denial),
-			Err(CallRefusal::Hook(reason)) => Err(refused(reason)),
-		}
+		self
+			.hooks
+			.authorize_nested(
+				&self.registry,
+				self.session_id.as_str(),
+				omp_contract::TargetKind::Core,
+				identity,
+				args,
+				rules,
+			)
+			.await
+			.map_err(|refusal| match refusal {
+				CallRefusal::Rules { denial, .. } => denial,
+				CallRefusal::Hook(reason) => BridgeHostError::HookRefused { tool, reason },
+				CallRefusal::Arguments(reason) => BridgeHostError::message(reason),
+			})
 	}
 }
 
@@ -1381,9 +1369,8 @@ impl PoolActor {
 			}
 		}
 		if self.state.lock().workers.len() < limit {
-			match self.spawn_worker().await {
-				Ok(worker) => self.dispatch(worker, vec![item], false).await,
-				Err(_) => self.state.lock().items[item].state = ItemState::Failed,
+			if let Some(worker) = self.start_for(item).await {
+				self.dispatch(worker, vec![item], false).await;
 			}
 			return;
 		}
@@ -1428,7 +1415,26 @@ impl PoolActor {
 		}
 	}
 
-	async fn spawn_worker(&mut self) -> Result<usize, WorkpoolSchedulerError> {
+	/// Starts a worker for `item`. A failed start fails the item and says why.
+	async fn start_for(&mut self, item: usize) -> Option<usize> {
+		let task = self.state.lock().items[item].text.clone();
+		match self.spawn_worker(task).await {
+			Ok(worker) => Some(worker),
+			Err(error) => {
+				let failure = match std::error::Error::source(&error) {
+					Some(cause) => crate::fault_in(&error, cause),
+					None => crate::fault(&error),
+				};
+				tracing::warn!(pool = %self.name, error = %failure, "workpool worker did not start");
+				let mut state = self.state.lock();
+				state.items[item].state = ItemState::Failed;
+				state.items[item].output = Some(failure);
+				None
+			},
+		}
+	}
+
+	async fn spawn_worker(&mut self, task: Str) -> Result<usize, WorkpoolSchedulerError> {
 		let requested = {
 			let mut state = self.state.lock();
 			let id = sf!("{}-{}", self.name, state.next_worker);
@@ -1437,12 +1443,13 @@ impl PoolActor {
 		};
 		let spawn = self.launcher.spawn(
 			WorkerSpawn {
-				owner:      self.owner.clone(),
+				owner: self.owner.clone(),
 				eval_owner: self.eval_owner.clone(),
-				pool:       self.name.clone(),
-				id:         requested,
-				agent:      self.agent.clone(),
-				context:    self.context.clone(),
+				pool: self.name.clone(),
+				id: requested,
+				agent: self.agent.clone(),
+				context: self.context.clone(),
+				task,
 				eval_tools: self.eval_tools.clone(),
 			},
 			self.events.0.clone(),
@@ -1708,13 +1715,10 @@ impl PoolActor {
 			let Some(item) = next else {
 				break;
 			};
-			match self.spawn_worker().await {
-				Ok(worker) => self.dispatch(worker, vec![item], false).await,
-				Err(_) => {
-					self.state.lock().items[item].state = ItemState::Failed;
-					break;
-				},
-			}
+			let Some(worker) = self.start_for(item).await else {
+				break;
+			};
+			self.dispatch(worker, vec![item], false).await;
 		}
 	}
 

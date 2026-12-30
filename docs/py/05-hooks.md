@@ -685,6 +685,10 @@ code gets an exception that names the hook. A hook therefore runs once for each 
 it fast. The tool that runs is the exact revision in `event.target`, also when another claimant wins
 its name.
 
+A non-observer `tool_call` hook can never invoke a device through `omp.devices.invoke`:
+it is itself a guard, so the host refuses the call. An observer hook is also refused while
+any tool-call guard is active.
+
 An agent that a cell starts reaches the hooks with the batch arguments of `task`:
 `{"context": ..., "tasks": [{"task": ..., "agent": ...}]}`.
 

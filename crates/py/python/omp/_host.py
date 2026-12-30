@@ -162,6 +162,7 @@ class Host:
         "_tier_snapshot",
         "_current_session_snapshot",
         "_backend_installed",
+        "_bootstrap_error",
         "_instrument_sink",
     )
 
@@ -185,6 +186,7 @@ class Host:
         self._tier_snapshot: dict[tuple[str, ...], str] | None = None
         self._current_session_snapshot: Any = None
         self._backend_installed = False
+        self._bootstrap_error: Exception | None = None
         self._instrument_sink = _InstrumentSink(self)
 
     @staticmethod
@@ -637,7 +639,12 @@ class Host:
             agents.depth = agent_depth
             # Authority is installed before declaration import. CONTROL remains
             # unavailable throughout configure/import/FREEZE, then becomes live.
-            self.bootstrap_registry()
+            try:
+                self.bootstrap_registry()
+            except Exception as error:
+                # The FREEZE reply carries it, so that the host can say why and
+                # knows which guards the code had registered.
+                self._bootstrap_error = error
             from . import _install_control_backend
 
             _install_control_backend(self)
@@ -749,6 +756,8 @@ class Host:
         )
         data_tokens: object | None = None
         try:
+            if self._bootstrap_error is not None:
+                raise _bootstrap_rejection(self._bootstrap_error)
             if authority.get("data") is not None:
                 env = importlib.import_module("omp.env")
                 data_tokens = await env._install_invocation_backend(authority, self)
@@ -1042,6 +1051,16 @@ def _scope_from_wire(invocation: str, authority: Mapping[str, Any]) -> _scope.Sc
         headless=bool(authority.get("headless", True)),
         settings=dict(authority.get("settings", {})),
         secret_settings=frozenset(map(str, authority.get("secret_settings", ()))),
+    )
+
+
+def _bootstrap_rejection(error: Exception) -> ControlProtocolError:
+    """Report why the extension did not load, and the hooks it had registered."""
+    registry_module = importlib.import_module("omp._registry")
+    return ControlProtocolError(
+        f"python.{type(error).__name__}",
+        str(error) or type(error).__name__,
+        details={"hooks": registry_module.project_hook_failures()},
     )
 
 

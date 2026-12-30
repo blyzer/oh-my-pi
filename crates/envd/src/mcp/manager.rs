@@ -1386,6 +1386,20 @@ impl McpManager {
 		self.service.leaf_snapshot()
 	}
 
+	/// Whether a mounted device is this original MCP endpoint, not an alias of
+	/// a different server or tool. Used only with a host-issued call receipt.
+	pub(crate) fn is_mounted_tool(&self, path: &str, server: &str, tool: &str) -> bool {
+		self.catalog_snapshot().leaves.iter().any(|leaf| {
+			leaf.mounted
+				&& leaf.name == path
+				&& leaf.value.server == server
+				&& leaf.value.kind == "tool"
+				&& serde_json::from_slice::<Value>(&leaf.value.definition_json)
+					.ok()
+					.is_some_and(|definition| definition["name"] == tool)
+		})
+	}
+
 	/// Returns the declared approval envelope for one live dynamic MCP target,
 	/// beside the server the call reaches.
 	pub(crate) fn dynamic_effects(&self, name: &str) -> Option<(Effects, Str)> {

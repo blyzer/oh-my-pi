@@ -28,8 +28,8 @@ use omp_ai::{
 use omp_cache::telemetry_cache::TelemetryIndex;
 use omp_catalog::ProviderId;
 use omp_contract::{
-	CallOrigin, GateDecision, GateEvent, GateOutcome, HookDispatch as AgentHookDispatch, HookGate,
-	HookPatch, HookPhase, OBSERVE_HANDLER_CAP,
+	CallOrigin, GateDecision, GateEvent, GateOutcome, HookDispatch as AgentHookDispatch,
+	HookEventDescriptor, HookGate, HookPatch, HookPhase, OBSERVE_HANDLER_CAP,
 };
 use omp_core::{ExposeSecret as _, InvocationPhase, LifecyclePhase, SecretString, Str, Ulid, sf};
 use omp_proto::{prost::Message as _, toolhost::v1::HookEventId};
@@ -202,6 +202,7 @@ impl ConsoleUsageFetcher for ExtensionUsageFetcher {
 						secret_settings:   Box::new([]),
 						data:              None,
 						direct_filesystem: None,
+						admitted_device:   None,
 					},
 					policy: self.concurrency,
 					deadline: EventDeadline { at: timeout_at },
@@ -404,7 +405,10 @@ impl HookControlFactory {
 					break;
 				};
 				tokio::spawn(async move {
-					owner.answer_admission_dispatch(dispatch).await;
+					let callers = dispatch.callers.clone();
+					callers
+						.scope(owner.answer_admission_dispatch(dispatch))
+						.await;
 				});
 			}
 		});
@@ -496,6 +500,7 @@ impl HookControlFactory {
 								secret_settings: Box::new([]),
 								data: None,
 								direct_filesystem: None,
+								admitted_device: None,
 							}),
 						};
 						if dispatch.phase == HookPhase::Observe {
@@ -787,6 +792,7 @@ impl HookControlFactory {
 						secret_settings:   Box::new([]),
 						data:              None,
 						direct_filesystem: None,
+						admitted_device:   None,
 					},
 					policy: subscription.concurrency,
 					deadline: EventDeadline {
@@ -864,6 +870,7 @@ impl HookControlFactory {
 							secret_settings:   Box::new([]),
 							data:              None,
 							direct_filesystem: None,
+							admitted_device:   None,
 						}),
 					};
 					let mut callback = JsonMap::new();
@@ -963,6 +970,7 @@ impl HookControlFactory {
 					secret_settings: Box::new([]),
 					data: None,
 					direct_filesystem: None,
+					admitted_device: None,
 				}),
 			};
 			let mut callback = JsonMap::new();
@@ -1068,6 +1076,15 @@ impl HookControlFactory {
 				.and_then(|payload| payload.get("origin"))
 				.and_then(JsonValue::as_str)
 				== Some(<&str>::from(CallOrigin::Eval));
+		// An extension can ask for this decision over CONTROL, past the gate.
+		if let Some(reason) = arguments
+			.get("event")
+			.and_then(JsonValue::as_str)
+			.and_then(HookEventDescriptor::named)
+			.and_then(|event| self.admission_gate.closed_guard(event.id))
+		{
+			return Ok(json!({"kind": "deny", "reason": reason}));
+		}
 		let mut last = None;
 		let mut decision = self
 			.compose_rows(context, arguments, nested, &mut last)
@@ -1086,7 +1103,8 @@ impl HookControlFactory {
 		Ok(decision)
 	}
 
-	/// [`Self::compose`]; `last` is the hook asked last and its extension.
+	/// [`Self::compose`]; `last` is the hook asked last and its extension,
+	/// unless the decision names them.
 	async fn compose_rows(
 		&self,
 		context: &ControlRequestContext,
@@ -1102,6 +1120,13 @@ impl HookControlFactory {
 		})?;
 		check_hook_event_revision(&event, event_rev, &policy)?;
 		let mut payload = arguments.get("payload").cloned().unwrap_or(JsonValue::Null);
+		// An extension can ask for this decision over CONTROL with arguments that
+		// did not pass the gate.
+		if event == "tool_call"
+			&& let Err(reason) = omp_contract::canonicalize_tool_call(&mut payload)
+		{
+			return Ok(json!({"kind": "deny", "reason": reason}));
+		}
 		let scoped_provider = payload.get("provider").and_then(JsonValue::as_str);
 		let mut rows = self
 			.subscriptions
@@ -1160,11 +1185,9 @@ impl HookControlFactory {
 				.await;
 			let result = match result {
 				Ok(result) => result,
-				Err(error) => {
-					match hook_callback_failure(row.on_failure.unwrap_or(policy.on_failure), error) {
-						None => continue,
-						Some(decision) => return Ok(decision),
-					}
+				Err(error) => match failed_hook_decision(&row, &policy, error, last) {
+					None => continue,
+					Some(decision) => return Ok(decision),
 				},
 			};
 			let result = if row.phase == "domain" {
@@ -1180,7 +1203,7 @@ impl HookControlFactory {
 					"HookContractError",
 					"hook callback returned a non-object decision",
 				);
-				match hook_callback_failure(row.on_failure.unwrap_or(policy.on_failure), error) {
+				match failed_hook_decision(&row, &policy, error, last) {
 					None => continue,
 					Some(decision) => return Ok(decision),
 				}
@@ -1191,7 +1214,7 @@ impl HookControlFactory {
 					"HookContractError",
 					"hook callback returned a decision illegal in its phase",
 				);
-				match hook_callback_failure(row.on_failure.unwrap_or(policy.on_failure), error) {
+				match failed_hook_decision(&row, &policy, error, last) {
 					None => continue,
 					Some(decision) => return Ok(decision),
 				}
@@ -1204,7 +1227,7 @@ impl HookControlFactory {
 							"HookContractError",
 							"approval decision omitted its specification",
 						);
-						match hook_callback_failure(row.on_failure.unwrap_or(policy.on_failure), error) {
+						match failed_hook_decision(&row, &policy, error, last) {
 							None => continue,
 							Some(decision) => return Ok(decision),
 						}
@@ -1226,10 +1249,15 @@ impl HookControlFactory {
 						&mut modification,
 						decision,
 					) {
-						match hook_callback_failure(row.on_failure.unwrap_or(policy.on_failure), error) {
+						match failed_hook_decision(&row, &policy, error, last) {
 							None => continue,
 							Some(decision) => return Ok(decision),
 						}
+					}
+					if event == "tool_call"
+						&& let Err(reason) = canonicalize_modified_call(&mut payload, &mut modification)
+					{
+						return Ok(json!({"kind": "deny", "reason": reason}));
 					}
 				},
 				_ => unreachable!("phase legality checked the closed decision vocabulary"),
@@ -1969,6 +1997,7 @@ impl ProviderResponseObserver for HookControlFactory {
 							secret_settings:   Box::new([]),
 							data:              None,
 							direct_filesystem: None,
+							admitted_device:   None,
 						},
 						policy: subscription.concurrency,
 						deadline: EventDeadline {
@@ -2063,6 +2092,7 @@ impl ProviderResponseObserver for HookControlFactory {
 							secret_settings:   Box::new([]),
 							data:              None,
 							direct_filesystem: None,
+							admitted_device:   None,
 						},
 						policy: subscription.concurrency,
 						deadline: EventDeadline {
@@ -2142,6 +2172,26 @@ fn hook_callback_failure(
 	})
 }
 
+/// [`hook_callback_failure`] for `row`, with a reason that names the hook and
+/// its extension. It clears `last`, so that nothing names them again.
+fn failed_hook_decision(
+	row: &HookSubscription,
+	policy: &HookEventPolicy,
+	error: ControlProtocolError,
+	last: &mut Option<(Str, Str)>,
+) -> Option<JsonValue> {
+	let reason = sf!(
+		"hook {} of extension {} could not judge this operation: {}",
+		row.name,
+		row.identity.extension,
+		error.message
+	);
+	let mut decision = hook_callback_failure(row.on_failure.unwrap_or(policy.on_failure), error)?;
+	decision["reason"] = JsonValue::String(reason.to_string());
+	*last = None;
+	Some(decision)
+}
+
 fn hook_decision_is_legal(phase: &str, kind: Option<&str>) -> bool {
 	matches!(
 		(phase, kind),
@@ -2212,6 +2262,30 @@ fn lifecycle_hook_recipient(event: &str, payload: &JsonValue, extension: &str) -
 			.get("extension")
 			.and_then(JsonValue::as_str)
 			.is_none_or(|subject| subject != extension)
+}
+
+/// Brings a call that a hook changed back to its canonical arguments, for the
+/// next hook and in the composed modification.
+fn canonicalize_modified_call(
+	payload: &mut JsonValue,
+	modification: &mut Option<JsonMap<String, JsonValue>>,
+) -> Result<(), Str> {
+	let changed = payload.clone();
+	omp_contract::canonicalize_tool_call(payload)?;
+	let patch = modification
+		.as_mut()
+		.and_then(|output| output.get_mut("patch"))
+		.and_then(JsonValue::as_object_mut);
+	if let Some(patch) = patch {
+		for field in ["args", "raw_args", "target", "batch"] {
+			if let Some(value) = payload.get(field)
+				&& changed.get(field) != Some(value)
+			{
+				patch.insert(field.to_owned(), value.clone());
+			}
+		}
+	}
+	Ok(())
 }
 
 fn compose_hook_modify(
@@ -2877,6 +2951,92 @@ mod tests {
 
 	fn current_revision() -> u16 {
 		u16::try_from(<omp_contract::AgentSettledEvent as omp_contract::HookEvent>::REV).unwrap()
+	}
+
+	/// The decision of two transform hooks that both give `reply` for a `task`
+	/// call, and the arguments that each of them saw.
+	async fn composed_task_call(reply: JsonValue) -> (JsonValue, Vec<JsonValue>) {
+		let (hooks, dispatcher) = settled_factory(reply);
+		let rows = ["a", "b"].map(|extension| {
+			let mut row = settled_named(extension, 1);
+			row.event = sf!("tool_call");
+			row.phase = sf!("transform");
+			row
+		});
+		hooks
+			.policies
+			.write()
+			.insert(sf!("tool_call"), rows[0].event_policy.clone());
+		let context = ControlRequestContext {
+			connection: Arc::clone(&rows[0].identity),
+			request_id: 1,
+			invocation: Some(ControlInvocationAuthority {
+				invocation:        sf!("test"),
+				phase:             InvocationPhase::EffectsAuthorized,
+				session:           sf!("s1"),
+				turn:              None,
+				event:             Some(sf!("tool_call")),
+				call:              None,
+				device:            None,
+				effects:           Box::new([]),
+				place_kind:        sf!("host"),
+				lifecycle:         LifecyclePhase::Active,
+				roots:             Box::new([]),
+				remote:            false,
+				has_ui:            false,
+				headless:          true,
+				settings:          hooks.settings_for(&rows[0].identity),
+				secret_settings:   Box::new([]),
+				data:              None,
+				direct_filesystem: None,
+				admitted_device:   None,
+			}),
+		};
+		install_all(&hooks, rows.into());
+		let args = json!({"context": "", "tasks": [{"task": "go", "agent": "reviewer"}]});
+		let arguments = json!({"event": "tool_call", "event_rev": 1, "payload": {
+			"origin": "model",
+			"target": {"kind": "core", "name": "task", "rev": "@2", "args": args},
+			"args": args,
+		}});
+		let decision = hooks
+			.compose(&context, arguments.as_object().expect("object"))
+			.await
+			.expect("a decision");
+		let seen = dispatcher
+			.seen
+			.lock()
+			.iter()
+			.map(|callback| {
+				let payload = &callback["payload"];
+				assert_eq!(payload["args"], payload["target"]["args"], "one call, two arguments");
+				payload["args"].clone()
+			})
+			.collect();
+		(decision, seen)
+	}
+
+	/// The second hook sees the canonical arguments of a `task` call, whatever
+	/// form the first one gave them, and so does the composed decision. The
+	/// control gives them in the canonical form.
+	#[tokio::test]
+	async fn a_later_hook_sees_the_canonical_form_of_a_changed_task_call() {
+		let scout = json!({"context": "", "tasks": [{"task": "go", "agent": "scout"}]});
+		for args in [scout.clone(), json!({"task": "go", "agent": "scout"})] {
+			let (decision, seen) = composed_task_call(json!({"kind": "modify", "args": args})).await;
+			assert_eq!(seen[1], scout, "the second hook, after {args}");
+			assert_eq!(decision["patch"]["args"], scout, "the decision, after {args}");
+		}
+	}
+
+	/// A patch that leaves both forms in the call refuses it, and no later hook
+	/// is asked.
+	#[tokio::test]
+	async fn a_patch_that_mixes_the_task_forms_refuses_the_call() {
+		let (decision, seen) =
+			composed_task_call(json!({"kind": "modify", "patch": {"agent": "scout"}})).await;
+		assert_eq!(decision["kind"], "deny", "{decision}");
+		assert_eq!(seen.len(), 1);
 	}
 
 	#[tokio::test]

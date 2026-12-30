@@ -1269,7 +1269,7 @@ impl<C: Inference> Kernel<C> {
 	/// abandoning aborted results and the interrupt notice so
 	/// `replay(journal) == state` still holds. The same call ids and arguments
 	/// are dispatched again, then the normal loop continues (steering,
-	/// Directors, yield).
+	/// Directors, yield). The roster and the hooks judge each call again.
 	///
 	/// A call that had started when the process disappeared settled as
 	/// [`Abort::EffectsUnknown`]: re-running it can repeat its side effects.
@@ -1346,6 +1346,49 @@ impl<C: Inference> Kernel<C> {
 				refused += 1;
 				continue;
 			}
+			// The hooks judge the call again: they can have refused it the first
+			// time, or be others now.
+			let judged_args = args.clone();
+			let gated = self
+				.call_gate(session)
+				.judge(&turn_cancel, &control, &identity, &unsettled.call_id, args)
+				.await;
+			let (identity, args, approvals) = match gated {
+				ToolGate::Allow { identity, args, approvals } => (identity, args, approvals),
+				ToolGate::Restricted { args, denial } => {
+					session.call_ready(unsettled.entry, args)?;
+					let prepared = self.dispatcher.prepare_refused(
+						identity,
+						unsettled.call_id,
+						unsettled.entry,
+						cancellation,
+					);
+					self.dispatcher.deny_prepared(session, prepared, &denial)?;
+					self.apply_live_components(session)?;
+					refused += 1;
+					continue;
+				},
+				ToolGate::Deny(reason) => {
+					let prepared = self.dispatcher.prepare_refused(
+						identity,
+						unsettled.call_id,
+						unsettled.entry,
+						cancellation,
+					);
+					self
+						.dispatcher
+						.abort_prepared(session, prepared, Abort::Skipped { reason })?;
+					self.apply_live_components(session)?;
+					refused += 1;
+					continue;
+				},
+			};
+			if args.get() != judged_args.get() {
+				session.call_ready(unsettled.entry, args.clone())?;
+				self.apply_live_components(session)?;
+			}
+			let cancellation =
+				tool_cancellation(self.dispatcher.registry(), identity.name.as_str(), &turn_cancel)?;
 			let mut prepared = self.dispatcher.prepare(
 				identity,
 				unsettled.call_id.clone(),
@@ -1353,6 +1396,7 @@ impl<C: Inference> Kernel<C> {
 				cancellation,
 			)?;
 			prepared.arg_delta(args.get());
+			prepared.require_approvals(approvals);
 			prepared.commit(args);
 			self.events.publish(KernelEvent::ToolReady {
 				call_id: unsettled.call_id,
@@ -4773,6 +4817,7 @@ impl CallGate {
 			session_id: self.session_id.as_str(),
 			turn_id:    self.turn_id.as_str(),
 			call_id:    call_id.as_str(),
+			kind:       omp_contract::TargetKind::Core,
 			identity:   identity.clone(),
 			args:       value,
 			raw_args:   Some(args.get()),
@@ -4803,7 +4848,9 @@ impl CallGate {
 				Ok(args) => ToolGate::Restricted { args, denial },
 				Err(denied) => denied,
 			},
-			Err(crate::CallRefusal::Hook(reason)) => ToolGate::Deny(reason),
+			Err(crate::CallRefusal::Hook(reason) | crate::CallRefusal::Arguments(reason)) => {
+				ToolGate::Deny(reason)
+			},
 		}
 	}
 }

@@ -22,7 +22,7 @@ use omp_driver::discovery::{
 	CL_DISABLED_EXTENSIONS,
 	native::{
 		NativeAdmissionOptions, NativeControlGrantOptions, NativeLoadMode, SandboxProbe,
-		admit_native_extensions_with_control,
+		admit_native_extensions_contained_with_control,
 	},
 	skills::{ActiveSkills, SKILL_ID_PREFIX},
 };
@@ -173,8 +173,8 @@ fn disabled_list(cfg: &Ctx) -> BTreeSet<Str> {
 }
 
 /// Rows in runtime order: every native extension the runtime would admit
-/// (disabled ones included, so they can be re-enabled) followed by every
-/// admitted skill.
+/// (disabled ones included, so they can be re-enabled), every one it cannot
+/// admit (so that a broken guard can be disabled) and every admitted skill.
 fn load_items(project: &Path) -> miette::Result<Vec<SelectorItem>> {
 	let home = omp_core::dirs::home_dir()
 		.ok_or(omp_core::dirs::DataDirError::HomeUnset)
@@ -193,7 +193,7 @@ fn load_items(project: &Path) -> miette::Result<Vec<SelectorItem>> {
 		writable_roots:    &writable_roots,
 		sandbox_available: SandboxProbe::lazy(&probe),
 	};
-	let extensions = admit_native_extensions_with_control(
+	let report = admit_native_extensions_contained_with_control(
 		project,
 		&home,
 		NativeAdmissionOptions {
@@ -204,9 +204,16 @@ fn load_items(project: &Path) -> miette::Result<Vec<SelectorItem>> {
 			disabled:          &[],
 		},
 		&control,
-	)
-	.map_err(|error| miette!("{error}"))?;
-	let mut items = extensions
+	);
+	let broken = report.unadmitted.into_iter().filter_map(|extension| {
+		let Some(id) = extension.id else {
+			tracing::warn!(cause = %extension.cause, "an extension without a readable id is not listed");
+			return None;
+		};
+		Some(SelectorItem { label: sf!("extension {id}"), origin: sf!("cannot be loaded"), id })
+	});
+	let mut items = report
+		.extensions
 		.into_iter()
 		.map(|extension| {
 			let id = Str::new(extension.spec.key.extension().as_str());
@@ -216,6 +223,7 @@ fn load_items(project: &Path) -> miette::Result<Vec<SelectorItem>> {
 				id,
 			}
 		})
+		.chain(broken)
 		.collect::<Vec<_>>();
 	let plugins = omp_ext::claude_plugin::ClaudePlugins::resolve(
 		&data_dir,

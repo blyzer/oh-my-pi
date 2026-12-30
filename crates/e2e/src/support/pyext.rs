@@ -11,7 +11,8 @@ use omp_core::{ArtifactDigest, Provenance, Str};
 use omp_envd::{
 	EnvServer, ExtensionDataBinding,
 	exthost::{
-		ActivationTrigger, DeclarationSet, ExtensionManifest, ServiceManifest, ToolDeclarationKey,
+		ActivationTrigger, DeclarationSet, ExtensionManifest, HookDeclarationKey, ServiceManifest,
+		ToolDeclarationKey,
 	},
 	policy::Grants,
 	worker::{ExtHostSpec, HostKey},
@@ -27,6 +28,7 @@ pub struct PythonExtension {
 	module:      &'static str,
 	source:      &'static str,
 	tools:       &'static [&'static str],
+	hooks:       &'static [&'static str],
 	trusted:     bool,
 	data_grants: &'static [&'static str],
 }
@@ -44,13 +46,20 @@ impl PythonExtension {
 		source: &'static str,
 		tools: &'static [&'static str],
 	) -> Self {
-		Self { module, source, tools, trusted: false, data_grants: &[] }
+		Self { module, source, tools, hooks: &[], trusted: false, data_grants: &[] }
 	}
 
 	/// Lets the module publish hooks its manifest does not declare, as an
 	/// operator-trusted module may.
 	pub const fn trusting(mut self) -> Self {
 		self.trusted = true;
+		self
+	}
+
+	/// Declares these hooks in the manifest, each as `event/phase` with the
+	/// failure class `fail-closed`.
+	pub const fn declaring_guards(mut self, hooks: &'static [&'static str]) -> Self {
+		self.hooks = hooks;
 		self
 	}
 
@@ -103,15 +112,41 @@ impl PythonExtension {
 				}
 			})
 			.collect();
+		let hooks: Vec<StaticDeclaration> = self
+			.hooks
+			.iter()
+			.map(|hook| StaticDeclaration {
+				id: Str::new_static(hook),
+				kind: Str::new_static("hook"),
+				module: Str::new_static(self.module),
+				key: Str::new_static(hook),
+				trigger: Str::new_static("eager-prompt"),
+				api: 1,
+				failure: Str::new_static("fail-closed"),
+				..StaticDeclaration::default()
+			})
+			.collect();
+		let hook_keys = self
+			.hooks
+			.iter()
+			.map(|hook| {
+				let (event, phase) = hook.split_once('/').context("a hook key is event/phase")?;
+				let phase = phase
+					.parse()
+					.map_err(|_| error(format!("unknown hook phase in {hook}")))?;
+				Ok(HookDeclarationKey { event: Str::new_static(event), phase })
+			})
+			.collect::<Result<Vec<_>>>()?;
 		let mut manifest = ExtensionManifest::new_with_static(
 			provenance,
 			Str::new_static(self.module),
 			[],
-			DeclarationSet::new(keys, []),
+			DeclarationSet::new(keys, hook_keys),
 			ServiceManifest::default(),
 			StaticDeclarations {
-				ordered: declarations.clone().into_boxed_slice(),
+				ordered: declarations.iter().chain(&hooks).cloned().collect(),
 				tools: declarations.into_boxed_slice(),
+				hooks: hooks.into_boxed_slice(),
 				..StaticDeclarations::default()
 			},
 			[],
