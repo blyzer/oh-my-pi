@@ -621,8 +621,7 @@ async fn a_pass_without_the_required_isolation_does_not_count_on_resume() {
 				reason:       None,
 				criteria:     None,
 				confidence:   None,
-				probability:  None,
-			}))
+				probability:  None, texts: Vec::new(), facts: None, }))
 			.expect("settle");
 		}
 		if done {
@@ -657,8 +656,7 @@ async fn a_refused_attempt_with_an_effect_is_not_simply_run_again() {
 	let (mut log, _) = RunLog::open(&world.journal, world.definition.digest()).expect("open");
 	log.append(&RunRecord::Halt(RunHalt {
 		reason:  Str::new_static("refused"),
-		refusal: refused().refusal,
-	}))
+		refusal: refused().refusal, cause: None, facts: None, texts: Vec::new(), phase: None, attempt: None, }))
 	.expect("halt");
 	drop(log);
 

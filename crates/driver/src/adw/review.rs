@@ -193,7 +193,7 @@ mod tests {
 	}
 
 	fn halt() -> RunRecord {
-		RunRecord::Halt(RunHalt { reason: Str::new_static("cancelled"), refusal: None })
+		RunRecord::Halt(RunHalt { reason: Str::new_static("cancelled"), refusal: None, cause: None, facts: None, texts: Vec::new(), phase: None, attempt: None, })
 	}
 
 	fn review(event: ReviewEvent) -> RunRecord {

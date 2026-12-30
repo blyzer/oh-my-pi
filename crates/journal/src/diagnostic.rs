@@ -1,0 +1,368 @@
+//! The one failure diagnostic of an ADW run (ADR 0053 D6-G13 item 11, "Failure
+//! output").
+//!
+//! The CLI prints it with and without a terminal, and `adw://` shows it. It is
+//! built only from typed values of the journal, never by cutting a text, so a
+//! word of a judge or of a command cannot reach it. Names come from the
+//! workflow and the policy: they are escaped and shortened, and no line begins
+//! with one, because a CI system can read the start of a line as a command.
+
+use std::fmt::Write as _;
+
+use omp_core::Str;
+
+use crate::{
+	evidence::{NotStored, TextKind, TextRef, TextState},
+	failure::{ExitFact, GateFactResult, Guidance, is_legacy},
+	runlog::{CapabilityRefusal, FailureFactsRef, RunRecord, SettleReason, SettleStatus},
+};
+
+const MAX_NAME: usize = 120;
+
+/// What the caller knows about the evidence of the run.
+#[derive(Clone, Debug, Default)]
+pub struct EvidenceView {
+	/// The run id.
+	pub run:     Str,
+	/// The limit, as text for a reader. Absent when there is no valid record.
+	pub limit:   Option<Str>,
+	/// Whether the limit has passed.
+	pub expired: bool,
+}
+
+/// A name from a workflow or a policy, on one line and with a bounded length.
+#[must_use]
+pub fn name(text: &str) -> String {
+	let mut out = String::new();
+	for char in text.chars() {
+		if out.len() >= MAX_NAME {
+			out.push_str("...");
+			break;
+		}
+		if char.is_control() || matches!(char, '\u{2028}' | '\u{2029}' | '\u{202a}'..='\u{202e}') {
+			out.extend(char.escape_default());
+		} else {
+			out.push(char);
+		}
+	}
+	out
+}
+
+/// The diagnostic of every attempt that was not accepted, of every halt and of
+/// every uncertain attempt, in the order of the journal.
+#[must_use]
+pub fn failures(records: &[RunRecord], view: &EvidenceView) -> Vec<String> {
+	let mut lines = Vec::new();
+	for index in 0..records.len() {
+		lines.extend(failure(records, index, view));
+	}
+	lines
+}
+
+/// The diagnostic of one record, empty when it is no failure.
+#[must_use]
+pub fn failure(records: &[RunRecord], index: usize, view: &EvidenceView) -> Vec<String> {
+	let record = &records[index];
+	let allowed = match records.first() {
+		Some(RunRecord::Start(start)) => start.max_attempts,
+		_ => 0,
+	};
+	let place = place_of(records, index);
+	let mut lines = Vec::new();
+	match record {
+		RunRecord::Settle(settle) if settle.status != SettleStatus::Accepted => {
+			let again = records[index + 1..].iter().any(|later| {
+				matches!(later, RunRecord::Dispatch(next) if next.phase == settle.phase && next.attempt > settle.attempt)
+			});
+			let status = match settle.status {
+				SettleStatus::Failed => "failed",
+				SettleStatus::Accepted | SettleStatus::Rejected => "rejected",
+			};
+			lines.push(format!(
+				"run {}, phase `{}`, attempt {} of {allowed}: {status}{}",
+				view.run,
+				name(&settle.phase),
+				settle.attempt,
+				if again {
+					"; another attempt followed"
+				} else {
+					""
+				},
+			));
+			facts_lines(settle.facts.as_deref(), None, &mut lines);
+			if let Some(code) = settle.reason.as_deref() {
+				lines.push(format!("  reason: {}", name(code)));
+				lines.push(format!("  what to do: {}", reason_guidance(code)));
+			} else if settle.facts.is_none()
+				&& let Some(verdict) = settle.verdict.as_deref()
+			{
+				lines.push(format!("  reason: the judge answered {}", name(verdict)));
+				lines.push(
+					if verdict == "needs-human" {
+						"  what to do: Look at the work yourself; the judge did not decide."
+					} else {
+						"  what to do: Compare the work with the task of the phase."
+					}
+					.to_owned(),
+				);
+			}
+			let unmet: Vec<_> = settle
+				.criteria
+				.iter()
+				.flatten()
+				.filter(|criterion| !criterion.met && !criterion.id.is_empty() && !is_legacy(record))
+				.map(|criterion| name(&criterion.id))
+				.collect();
+			if !unmet.is_empty() {
+				lines.push(format!("  criteria not met: {}", unmet.join(", ")));
+			}
+			evidence_lines(record, &settle.texts, place, view, &mut lines);
+		},
+		RunRecord::Halt(halt) => {
+			let cause = halt.cause.map_or("", |cause| cause.sentence());
+			let why = if cause.is_empty() && !is_legacy(record) {
+				halt.reason.as_str()
+			} else if cause.is_empty() {
+				"an older omp recorded the reason as text"
+			} else {
+				cause
+			};
+			lines.push(format!(
+				"run {}{}: halted, {why}",
+				view.run,
+				where_text(halt.phase.as_deref(), halt.attempt)
+			));
+			facts_lines(halt.facts.as_deref(), halt.refusal.as_ref(), &mut lines);
+			if halt.refusal.is_none()
+				&& let Some(cause) = halt.cause
+			{
+				lines.push(format!("  what to do: {}", cause.guidance()));
+			}
+			evidence_lines(record, &halt.texts, place, view, &mut lines);
+		},
+		RunRecord::Uncertain(uncertain) => {
+			lines.push(format!(
+				"run {}, phase `{}`, attempt {}: uncertain{}",
+				view.run,
+				name(&uncertain.phase),
+				uncertain.attempt,
+				uncertain
+					.cause
+					.map_or_else(String::new, |cause| format!(", {}", cause.sentence())),
+			));
+			facts_lines(uncertain.facts.as_deref(), None, &mut lines);
+			if let Some(cause) = uncertain.cause {
+				lines.push(format!("  what to do: {}", cause.guidance()));
+			}
+			evidence_lines(record, &uncertain.texts, place, view, &mut lines);
+		},
+		_ => {},
+	}
+	lines
+}
+
+/// The phase and the attempt that the texts of a record belong to. An older
+/// halt names neither, so it takes those of the dispatch before it.
+#[must_use]
+pub fn place_of(records: &[RunRecord], index: usize) -> (Str, u32) {
+	match &records[index] {
+		RunRecord::Settle(settle) => return (settle.phase.clone(), settle.attempt),
+		RunRecord::Uncertain(uncertain) => return (uncertain.phase.clone(), uncertain.attempt),
+		RunRecord::Halt(halt) => {
+			if let Some(phase) = &halt.phase {
+				return (phase.clone(), halt.attempt.unwrap_or(0));
+			}
+		},
+		_ => {},
+	}
+	records[..index]
+		.iter()
+		.rev()
+		.find_map(|record| match record {
+			RunRecord::Dispatch(dispatch) => Some((dispatch.phase.clone(), dispatch.attempt)),
+			_ => None,
+		})
+		.unwrap_or_default()
+}
+
+fn where_text(phase: Option<&str>, attempt: Option<u32>) -> String {
+	let mut text = String::new();
+	if let Some(phase) = phase {
+		let _ = write!(text, ", phase `{}`", name(phase));
+	}
+	if let Some(attempt) = attempt {
+		let _ = write!(text, ", attempt {attempt}");
+	}
+	text
+}
+
+fn facts_lines(
+	facts: FailureFactsRef<'_>,
+	refusal: Option<&CapabilityRefusal>,
+	lines: &mut Vec<String>,
+) {
+	if let Some(facts) = facts {
+		if !facts.gates.is_empty() {
+			let gates: Vec<_> = facts
+				.gates
+				.iter()
+				.map(|gate| {
+					let result = match gate.result {
+						GateFactResult::Failed => "failed",
+						GateFactResult::Inconclusive => "inconclusive",
+						GateFactResult::NotEvaluable(_) => "not-evaluable",
+					};
+					if gate.id.is_empty() {
+						format!("the policy ({result})")
+					} else {
+						format!("`{}` ({result})", name(&gate.id))
+					}
+				})
+				.collect();
+			lines.push(format!("  gates that did not pass: {}", gates.join(", ")));
+			lines.push(match facts.gates[0].result {
+				GateFactResult::Failed => {
+					"  what to do: Run the failed checks by hand and correct what they find.".to_owned()
+				},
+				GateFactResult::Inconclusive => {
+					"  what to do: Run the checks by hand and see why they give no answer.".to_owned()
+				},
+				GateFactResult::NotEvaluable(_) => {
+					"  what to do: Correct the verification policy of the project.".to_owned()
+				},
+			});
+		}
+		if let Some(program) = &facts.program {
+			let end = match facts.exit {
+				Some(ExitFact::Code(code)) => format!(", exit code {code}"),
+				Some(ExitFact::Signal(signal)) => format!(", ended by signal {signal}"),
+				None => String::new(),
+			};
+			lines.push(format!("  command: `{}`{end}", name(program)));
+			if refusal.is_none() && facts.host.is_none() {
+				lines.push("  what to do: Run the command by hand to see what it reports.".to_owned());
+			}
+		}
+		if let Some(host) = facts.host {
+			lines.push(format!("  reason: {}", host.sentence()));
+			lines.push(format!("  what to do: {}", host.guidance()));
+		}
+	}
+	if let Some(refusal) = refusal {
+		let target = refusal
+			.target
+			.as_deref()
+			.map_or_else(String::new, |target| format!(" `{}`", name(target)));
+		lines.push(format!(
+			"  refused: {}{target}, by {}",
+			name(&refusal.capability),
+			name(&refusal.enforced_by)
+		));
+		if let Some(key) = &refusal.key {
+			lines.push(format!("  declaration: {}", name(key)));
+		}
+		let guidance = facts
+			.and_then(|facts| facts.guidance)
+			.unwrap_or_else(|| Guidance::of(refusal));
+		lines.push(format!("  what to do: {}", guidance.sentence()));
+	}
+}
+
+/// The guidance for a reason code. A new code does not compile without one.
+fn reason_guidance(code: &str) -> &'static str {
+	const CODES: [SettleReason; 7] = [
+		SettleReason::EvidenceUncomputable,
+		SettleReason::Unverified,
+		SettleReason::IndependenceRequired,
+		SettleReason::VerdictUnparseable,
+		SettleReason::AcceptNotCounted,
+		SettleReason::ReviewerFloor,
+		SettleReason::JudgeExcluded,
+	];
+	let Some(reason) = CODES
+		.into_iter()
+		.find(|reason| <&str>::from(*reason) == code)
+	else {
+		return "Use the omp that wrote this run.";
+	};
+	match reason {
+		SettleReason::EvidenceUncomputable => "Check that the files of the phase can be read.",
+		SettleReason::Unverified => "Add a verification phase or criteria for this phase.",
+		SettleReason::IndependenceRequired => "Give the judge another model than the producer.",
+		SettleReason::VerdictUnparseable => {
+			"Check that the model of the judge answers with one JSON object."
+		},
+		SettleReason::AcceptNotCounted => "Look at the declared criteria that the judge left open.",
+		SettleReason::ReviewerFloor => "Look at the findings of the reviewers that block.",
+		SettleReason::JudgeExcluded => "Choose a judge that did not take part in the work.",
+	}
+}
+
+fn evidence_lines(
+	record: &RunRecord,
+	texts: &[TextRef],
+	(phase, attempt): (Str, u32),
+	view: &EvidenceView,
+	lines: &mut Vec<String>,
+) {
+	let mut stored = false;
+	for text in texts {
+		let kind = match text.kind {
+			TextKind::Feedback => "feedback",
+			TextKind::Reference => "unresolved reference",
+			TextKind::CriterionId => "undeclared criterion",
+			TextKind::Detail => "detail",
+		};
+		let state = match text.state {
+			TextState::Stored { .. } if view.expired => "expired".to_owned(),
+			TextState::Stored { .. } => {
+				stored = true;
+				"stored".to_owned()
+			},
+			TextState::NotStored { cause } => format!("not stored, {}", not_stored(cause)),
+		};
+		let limit = view
+			.limit
+			.as_deref()
+			.map_or_else(String::new, |limit| format!(", limit {limit}"));
+		lines.push(format!("  evidence: {kind}, {state}{limit}, not checked for secrets"));
+	}
+	if is_legacy(record) {
+		stored = !view.expired;
+		lines.push(
+			"  evidence: text of an older omp in the run journal, not checked for secrets".to_owned(),
+		);
+	}
+	if stored {
+		lines.push(format!(
+			"  to read it at a terminal: omp adw evidence export {} --phase {} --attempt {attempt}",
+			view.run,
+			shell_word(&name(&phase)),
+		));
+	}
+}
+
+fn shell_word(text: &str) -> String {
+	if !text.is_empty()
+		&& text
+			.bytes()
+			.all(|byte| byte.is_ascii_alphanumeric() || b"_-./".contains(&byte))
+		&& !text.starts_with('-')
+	{
+		text.to_owned()
+	} else {
+		format!("'{}'", text.replace('\'', "'\\''"))
+	}
+}
+
+/// Why a text was not stored, for a reader.
+#[must_use]
+pub const fn not_stored(cause: NotStored) -> &'static str {
+	match cause {
+		NotStored::NoKey => "the credential store of this system gave no key",
+		NotStored::NotConfined => "a phase of the run was not wholly confined by omp",
+		NotStored::NoRetentionRecord => "the run has no valid retention record",
+		NotStored::Expired => "the limit of the run had passed",
+		NotStored::PutFailed => "the store could not be written",
+	}
+}

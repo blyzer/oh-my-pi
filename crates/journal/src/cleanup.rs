@@ -29,6 +29,7 @@ pub use crate::linefile::LineError;
 use crate::{
 	EntryId, Journal, JournalError, JournalNamespaceLock, WriterLock,
 	blob::BlobRef,
+	evidence::TextKind,
 	holds_newer,
 	linefile::{LineFile, Lines},
 	retention::{
@@ -45,6 +46,9 @@ pub const QUARANTINE_EXTENSION: &str = "quarantine";
 /// Extension of the file that says that a run without a valid retention record
 /// was purged.
 pub const PURGED_EXTENSION: &str = "purged";
+
+/// Extension of the file that records the raw exports of a run.
+pub const EXPORTS_EXTENSION: &str = "exports";
 
 const DAY_MS: u64 = 24 * 60 * 60 * 1000;
 /// `blobs/<2>/<2>/<hash>` is the deepest that a store goes.
@@ -129,6 +133,11 @@ enum RetentionLine {
 		reference_expired_ms: u64,
 		objects:              Vec<ObjectLine>,
 	},
+	/// A phase that omp does not confine was about to start, so the texts went
+	/// before their limit.
+	Removed { at_ms: u64, objects: Vec<ObjectLine> },
+	/// The rewrite command took the texts of an older omp out of the journal.
+	Rewritten { at_ms: u64, sha256: Hash32, moved: usize, dropped: usize },
 }
 
 /// A line of the quarantine file. The last one gives the state.
@@ -170,6 +179,56 @@ enum Quarantine {
 	Active(Option<Damage>),
 	Repaired,
 	Purged,
+}
+
+/// A line of the export file. It holds no text and no hash of one.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "event", rename_all = "kebab-case", deny_unknown_fields)]
+pub enum ExportEvent {
+	/// Written before the first byte leaves.
+	Begin {
+		/// The time in Unix milliseconds.
+		at_ms:         u64,
+		/// The phase.
+		phase:         Str,
+		/// The attempt.
+		attempt:       u32,
+		/// The kinds of the texts.
+		kinds:         Vec<TextKind>,
+		/// The number of texts.
+		texts:         usize,
+		/// Their length.
+		bytes:         u64,
+		/// Where they go.
+		destination:   Str,
+		/// Who authorized it.
+		authorization: ExportAuthorization,
+		/// That omp does not control how long the destination keeps them.
+		retention:     ExternalRetention,
+	},
+	/// Written after the last byte.
+	End {
+		/// The time in Unix milliseconds.
+		at_ms:    u64,
+		/// Whether every byte was written.
+		complete: bool,
+	},
+}
+
+/// How an export was authorized.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ExportAuthorization {
+	/// A person confirmed it at a terminal.
+	Terminal,
+}
+
+/// Who controls how long an exported text is kept.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ExternalRetention {
+	/// The destination, and not omp.
+	ManagedByDestination,
 }
 
 /// What the evidence of a run may still be used for.
@@ -511,7 +570,7 @@ impl<'a> Cleaner<'a> {
 		};
 		let last = facts.lines.iter().rev().find_map(|line| match line {
 			RetentionLine::Released { objects, .. } => Some(pending(objects)),
-			RetentionLine::Shortened { .. } => None,
+			_ => None,
 		});
 		// A pass that changes nothing adds no line, or the file would grow at every
 		// start.
@@ -551,6 +610,154 @@ impl<'a> Cleaner<'a> {
 			File::open(parent)?.sync_all()?;
 		}
 		Ok(removal)
+	}
+
+	/// The release step of a host that holds the journal lock of `run` (ADR 0053
+	/// D6-G13 item 8). `last_ms` is the time of its last entry. It gives `None`
+	/// while there is nothing to say.
+	///
+	/// # Errors
+	///
+	/// [`CleanupError`] when the files of the run cannot be used.
+	pub fn release_held(&self, run: Ulid, last_ms: u64) -> Result<Option<RunReport>, CleanupError> {
+		let files = Files { runs: self.runs, run };
+		if !files.exist()? {
+			return Ok(None);
+		}
+		let facts = files.facts()?;
+		if matches!(facts.quarantine, Quarantine::Active(_) | Quarantine::Purged) {
+			return Ok(None);
+		}
+		let limit = facts.limit().ok_or(CleanupError::Unsupported)?;
+		let now = self.now_ms.unwrap_or(0).max(last_ms);
+		if now < limit.at_ms {
+			return Ok(None);
+		}
+		let done = self.release(&files, &facts, limit.at_ms, now)?;
+		let finding = match done.cause {
+			Some(cause) => Finding::Pending { cause },
+			None if done.objects != 0 => {
+				Finding::Released { objects: done.objects, bytes: done.bytes }
+			},
+			None => return Ok(None),
+		};
+		Ok(Some(RunReport {
+			run,
+			limit: Some(limit),
+			expired: true,
+			delay_ms: now - limit.at_ms,
+			left: done.left,
+			finding,
+		}))
+	}
+
+	/// Removes the stored texts of `run` before a phase starts that omp does not
+	/// confine. The caller holds the journal lock. It gives the number of
+	/// objects that are still there.
+	///
+	/// # Errors
+	///
+	/// [`CleanupError`] when the files of the run cannot be used.
+	pub fn remove_held(&self, run: Ulid, last_ms: u64) -> Result<usize, CleanupError> {
+		let files = Files { runs: self.runs, run };
+		if files.objects()?.is_empty() {
+			return Ok(0);
+		}
+		let facts = files.facts()?;
+		if matches!(facts.quarantine, Quarantine::Active(_) | Quarantine::Purged) {
+			return Err(CleanupError::Quarantined);
+		}
+		let now = self.now_ms.unwrap_or(0).max(last_ms);
+		let done = self.remove_all(&files, now)?;
+		if facts.record.is_ok() {
+			files
+				.retention()
+				.append(&RetentionLine::Removed { at_ms: now, objects: done.lines })?;
+		}
+		Ok(done.left)
+	}
+
+	/// Refuses a rewrite of a run that is quarantined, purged or of a newer omp.
+	///
+	/// # Errors
+	///
+	/// [`CleanupError`] naming the state.
+	pub fn may_rewrite(&self, run: Ulid) -> Result<(), CleanupError> {
+		let files = Files { runs: self.runs, run };
+		let facts = files.facts()?;
+		match files.journal_state(facts.record.as_ref().ok()) {
+			JournalState::Unsupported => Err(CleanupError::Unsupported),
+			JournalState::Damaged(cause) => Err(CleanupError::StillDamaged(cause)),
+			JournalState::Readable { .. } => match facts.quarantine {
+				Quarantine::Active(_) => Err(CleanupError::Quarantined),
+				Quarantine::Purged => Err(CleanupError::Purged),
+				Quarantine::None | Quarantine::Repaired => Ok(()),
+			},
+		}
+	}
+
+	/// Records a rewrite of the journal of `run`.
+	///
+	/// # Errors
+	///
+	/// [`CleanupError`] when the line cannot be written.
+	pub fn rewritten(
+		&self,
+		run: Ulid,
+		sha256: Hash32,
+		moved: usize,
+		dropped: usize,
+	) -> Result<(), CleanupError> {
+		let at_ms = self.now_ms.unwrap_or(0);
+		let line = RetentionLine::Rewritten { at_ms, sha256, moved, dropped };
+		Ok(Files { runs: self.runs, run }.retention().append(&line)?)
+	}
+
+	/// The runs whose journal holds free text of an older omp after their limit.
+	/// Nothing but the rewrite command changes them.
+	///
+	/// # Errors
+	///
+	/// An I/O error when the runs directory cannot be listed. A journal that
+	/// cannot be read is left out.
+	pub fn legacy_runs(&self) -> io::Result<Vec<Ulid>> {
+		let entries = match fs::read_dir(self.runs) {
+			Ok(entries) => entries,
+			Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+			Err(error) => return Err(error),
+		};
+		let mut runs = Vec::new();
+		for entry in entries {
+			let name = entry?.file_name();
+			let Some(run) = name
+				.to_str()
+				.and_then(|name| name.strip_suffix(".oms"))
+				.and_then(|run| run.parse::<Ulid>().ok())
+			else {
+				continue;
+			};
+			let files = Files { runs: self.runs, run };
+			if self.expired(files.facts().ok().and_then(|facts| facts.limit()))
+				&& runlog::RunLog::read(files.path(crate::FILE_EXTENSION))
+					.is_ok_and(|records| records.iter().any(crate::failure::is_legacy))
+			{
+				runs.push(run);
+			}
+		}
+		runs.sort_unstable();
+		Ok(runs)
+	}
+
+	/// Records the begin or the end of a raw export of `run`.
+	///
+	/// # Errors
+	///
+	/// [`CleanupError`] when the line cannot be written. Nothing may be exported
+	/// then.
+	pub fn exported(&self, run: Ulid, event: &ExportEvent) -> Result<(), CleanupError> {
+		Ok(Files { runs: self.runs, run }
+			.file(EXPORTS_EXTENSION)
+			.append(event)?)
 	}
 
 	/// Does `action`, or only says what it would do when `apply` is false. The
@@ -719,7 +926,7 @@ impl Facts {
 			.iter()
 			.filter_map(|line| match line {
 				RetentionLine::Shortened { limit_after_ms, .. } => Some(*limit_after_ms),
-				RetentionLine::Released { .. } => None,
+				_ => None,
 			})
 			.chain(self.purged)
 			.min()
@@ -810,6 +1017,8 @@ impl Files<'_> {
 			.purged()
 			.read::<PurgedLine>()?
 			.and_then(|lines| lines.events.iter().map(|line| line.at_ms).min());
+		// Only a newer version of it matters here.
+		self.file(EXPORTS_EXTENSION).read::<ExportEvent>()?;
 		Ok(Facts {
 			run: self.run,
 			record,

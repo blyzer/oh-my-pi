@@ -533,7 +533,7 @@ async fn drive<H: AdwHost>(
 	loop {
 		if cancel.is_cancelled() {
 			append(&mut log, || {
-				RunRecord::Halt(RunHalt { reason: Str::new_static("cancelled"), refusal: None })
+				RunRecord::Halt(RunHalt { reason: Str::new_static("cancelled"), refusal: None, cause: None, facts: None, texts: Vec::new(), phase: None, attempt: None, })
 			})?;
 			return Ok(cancelled(records));
 		}
@@ -564,7 +564,7 @@ async fn drive<H: AdwHost>(
 					let reason =
 						Str::from(format!("phase `{}` carries no execution detail", phase.name.as_str()));
 					append(&mut log, || {
-						RunRecord::Halt(RunHalt { reason: reason.clone(), refusal: None })
+						RunRecord::Halt(RunHalt { reason: reason.clone(), refusal: None, cause: None, facts: None, texts: Vec::new(), phase: None, attempt: None, })
 					})?;
 					return Ok(halted(records, Some(reason)));
 				};
@@ -624,8 +624,7 @@ async fn drive<H: AdwHost>(
 						append(&mut log, || {
 							RunRecord::Halt(RunHalt {
 								reason:  Str::new_static("cancelled"),
-								refusal: None,
-							})
+								refusal: None, cause: None, facts: None, texts: Vec::new(), phase: None, attempt: None, })
 						})?;
 						return Ok(cancelled(records));
 					},
@@ -639,7 +638,7 @@ async fn drive<H: AdwHost>(
 				// retry the run will never dispatch.
 				if cancel.is_cancelled() {
 					append(&mut log, || {
-						RunRecord::Halt(RunHalt { reason: Str::new_static("cancelled"), refusal: None })
+						RunRecord::Halt(RunHalt { reason: Str::new_static("cancelled"), refusal: None, cause: None, facts: None, texts: Vec::new(), phase: None, attempt: None, })
 					})?;
 					return Ok(cancelled(records));
 				}
@@ -668,8 +667,7 @@ async fn drive<H: AdwHost>(
 						reason: result.reason.clone(),
 						criteria: result.criteria.clone(),
 						confidence: result.confidence,
-						probability: result.probability,
-					})
+						probability: result.probability, texts: Vec::new(), facts: None, })
 				})?;
 				failpoint::crash::<H::Error>(failpoints, Failpoint::AfterSettleAppend)?;
 				let feedback = result.feedback.clone();
@@ -713,7 +711,7 @@ async fn drive<H: AdwHost>(
 			Step::Wait => {
 				let reason = Str::new_static("no phase can proceed");
 				append(&mut log, || {
-					RunRecord::Halt(RunHalt { reason: reason.clone(), refusal: None })
+					RunRecord::Halt(RunHalt { reason: reason.clone(), refusal: None, cause: None, facts: None, texts: Vec::new(), phase: None, attempt: None, })
 				})?;
 				return Ok(halted(records, Some(reason)));
 			},
@@ -772,7 +770,7 @@ fn blocked<E: StdError + 'static>(
 	reason: Str,
 	refusal: CapabilityRefusal,
 ) -> Result<RunExit<E>, Error<E>> {
-	append(log, || RunRecord::Halt(RunHalt { reason: reason.clone(), refusal: Some(refusal) }))?;
+	append(log, || RunRecord::Halt(RunHalt { reason: reason.clone(), refusal: Some(refusal), cause: None, facts: None, texts: Vec::new(), phase: None, attempt: None, }))?;
 	Ok(RunExit { code: 1, status: RunStatus::Blocked, records, reason: Some(reason) })
 }
 
@@ -833,8 +831,7 @@ fn host_failed<E: StdError + 'static>(
 				"phase `{}` attempt {attempt} failed in its host",
 				phase.name.as_str()
 			)),
-			refusal: None,
-		})
+			refusal: None, cause: None, facts: None, texts: Vec::new(), phase: None, attempt: None, })
 	})?;
 	let (confinement, unconfined_programs) = ran.unzip();
 	records.push(PhaseRecord {
@@ -1545,8 +1542,7 @@ mod tests {
 			reason:       None,
 			criteria:     None,
 			confidence:   None,
-			probability:  None,
-		})
+			probability:  None, texts: Vec::new(), facts: None, })
 	}
 
 	#[allow(
@@ -1762,8 +1758,7 @@ depends_on = ["build"]
 		log.append(&settle("build")).expect("settle");
 		log.append(&RunRecord::Halt(RunHalt {
 			reason:  Str::new_static("stopped by the operator"),
-			refusal: None,
-		}))
+			refusal: None, cause: None, facts: None, texts: Vec::new(), phase: None, attempt: None, }))
 		.expect("halt");
 		drop(log);
 

@@ -147,10 +147,9 @@ pub async fn resume_with<H: AdwHost>(
 					log.append(&RunRecord::Uncertain(PhaseUncertain {
 						phase: Str::new(phase.as_str()),
 						attempt,
-						reason: reason.clone(),
-					}))?;
+						reason: reason.clone(), cause: None, facts: None, texts: Vec::new(), }))?;
 				}
-				log.append(&RunRecord::Halt(RunHalt { reason: reason.clone(), refusal: None }))?;
+				log.append(&RunRecord::Halt(RunHalt { reason: reason.clone(), refusal: None, cause: None, facts: None, texts: Vec::new(), phase: None, attempt: None, }))?;
 				return Ok(halted(Vec::new(), Some(reason)));
 			},
 		}
@@ -378,8 +377,7 @@ fn settle_attempt<E: StdError + 'static>(
 		reason: result.reason.clone(),
 		criteria: result.criteria.clone(),
 		confidence: result.confidence,
-		probability: result.probability,
-	}))?;
+		probability: result.probability, texts: Vec::new(), facts: None, }))?;
 	failpoint::crash(failpoints, Failpoint::AfterSettleAppend)?;
 	let outcome = if result.accepted {
 		run.accept(phase)?

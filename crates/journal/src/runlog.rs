@@ -16,7 +16,11 @@ use thiserror::Error;
 
 use crate::{
 	Entry, EntryDraft, EntryId, Journal, JournalError, Kind, KindError, Vocabulary,
-	idempotency::IdempotencyKey, kind::JOURNAL,
+	evidence::TextRef,
+	failure::{FailureFacts, StopCause},
+	idempotency::IdempotencyKey,
+	kind::JOURNAL,
+	retention::RetentionStart,
 };
 
 /// `adw.run.start@1`: the first record of a run journal.
@@ -405,6 +409,13 @@ pub struct PhaseSettle {
 	/// when the verdict gave none.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub probability:  Option<u16>,
+	/// The references to the texts of this record, which lie in the evidence
+	/// store (ADR 0053 D6-G13 item 11).
+	#[serde(default, skip_serializing_if = "Vec::is_empty")]
+	pub texts:        Vec<TextRef>,
+	/// What the host knows about a rejection besides the text.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub facts:        Option<Box<FailureFacts>>,
 }
 
 /// A command the sandbox or the host refused, as data.
@@ -438,6 +449,16 @@ pub struct PhaseUncertain {
 	pub attempt: u32,
 	/// Why recovery could not decide the attempt.
 	pub reason:  Str,
+	/// The cause whose fixed sentence `reason` is. Absent on every record
+	/// written before this field existed.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub cause:   Option<StopCause>,
+	/// What the host knows about it besides the text.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub facts:   Option<Box<FailureFacts>>,
+	/// The references to the texts of this record.
+	#[serde(default, skip_serializing_if = "Vec::is_empty")]
+	pub texts:   Vec<TextRef>,
 }
 
 /// Payload of `adw.run.halt@1`.
@@ -449,7 +470,42 @@ pub struct RunHalt {
 	/// every record written before this field existed.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub refusal: Option<CapabilityRefusal>,
+	/// The cause whose fixed sentence `reason` is. Absent on every record
+	/// written before this field existed.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub cause:   Option<StopCause>,
+	/// What the host knows about it besides the text.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub facts:   Option<Box<FailureFacts>>,
+	/// The references to the texts of this record.
+	#[serde(default, skip_serializing_if = "Vec::is_empty")]
+	pub texts:   Vec<TextRef>,
+	/// The phase that the run stopped at.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub phase:   Option<Str>,
+	/// The attempt that the run stopped at. Absent when nothing was dispatched.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub attempt: Option<u32>,
 }
+
+impl RunHalt {
+	/// A halt with the fixed sentence of `cause` and nothing else.
+	#[must_use]
+	pub const fn new(cause: StopCause) -> Self {
+		Self {
+			reason:  Str::new_static(cause.sentence()),
+			refusal: None,
+			cause:   Some(cause),
+			facts:   None,
+			texts:   Vec::new(),
+			phase:   None,
+			attempt: None,
+		}
+	}
+}
+
+/// The facts of a record, when it has some.
+pub(crate) type FailureFactsRef<'a> = Option<&'a FailureFacts>;
 
 /// Payload of `adw.run.done@1`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -612,11 +668,15 @@ pub enum RunLogError {
 /// A run journal open for appending.
 #[derive(Debug)]
 pub struct RunLog {
-	journal:  Journal,
-	last:     EntryId,
-	finished: bool,
-	run:      Str,
-	records:  Vec<RunRecord>,
+	journal:    Journal,
+	last:       EntryId,
+	/// The entry of the `RunStart`.
+	start:      EntryId,
+	/// The entry of the first dispatch, and whether this process appended it.
+	dispatched: Option<(EntryId, bool)>,
+	finished:   bool,
+	run:        Str,
+	records:    Vec<RunRecord>,
 }
 
 impl RunLog {
@@ -652,8 +712,16 @@ impl RunLog {
 			data:  Str::new(genesis),
 		})?;
 		let run = start.run.clone();
-		let mut log = Self { journal, last: genesis.id, finished: false, run, records: Vec::new() };
-		log.append(&RunRecord::Start(start))?;
+		let mut log = Self {
+			journal,
+			last: genesis.id,
+			start: genesis.id,
+			dispatched: None,
+			finished: false,
+			run,
+			records: Vec::new(),
+		};
+		log.start = log.append(&RunRecord::Start(start))?;
 		Ok(log)
 	}
 
@@ -681,7 +749,19 @@ impl RunLog {
 			.map(|entry| entry.id)
 			.ok_or(RunLogError::MissingStart)?;
 		let finished = records.last().is_some_and(RunRecord::is_terminal);
-		Ok((Self { journal, last, finished, run, records: records.clone() }, records))
+		let mut ids = entries
+			.iter()
+			.filter(|entry| entry.kind.name.as_str() != JOURNAL)
+			.map(|entry| entry.id)
+			.zip(&records);
+		let start = ids.next().map_or(last, |(id, _)| id);
+		let dispatched = ids
+			.find(|(_, record)| matches!(record, RunRecord::Dispatch(_)))
+			.map(|(id, _)| (id, false));
+		Ok((
+			Self { journal, last, start, dispatched, finished, run, records: records.clone() },
+			records,
+		))
 	}
 
 	/// Reads a run journal without locking it or truncating a torn tail.
@@ -699,6 +779,38 @@ impl RunLog {
 	#[must_use]
 	pub fn records(&self) -> &[RunRecord] {
 		&self.records
+	}
+
+	/// The journal file.
+	#[must_use]
+	pub fn path(&self) -> &Path {
+		self.journal.path()
+	}
+
+	/// The time of the last entry in Unix milliseconds.
+	#[must_use]
+	pub const fn last_ms(&self) -> u64 {
+		self.last.as_ulid().timestamp_ms()
+	}
+
+	/// The entry of the `RunStart`.
+	#[must_use]
+	pub const fn start_entry(&self) -> EntryId {
+		self.start
+	}
+
+	/// Where the period of a new retention record starts, or `None` before the
+	/// first dispatch: nothing is stored then. Only the process that appended
+	/// that dispatch knows that nothing was stored before `now_ms`.
+	#[must_use]
+	pub fn retention_start(&self, now_ms: u64) -> Option<RetentionStart> {
+		self.dispatched.map(|(dispatch, here)| {
+			if here {
+				RetentionStart::FirstStorage { dispatch, now_ms }
+			} else {
+				RetentionStart::Dispatch(dispatch)
+			}
+		})
 	}
 
 	/// The run id recorded in the start record.
@@ -725,6 +837,9 @@ impl RunLog {
 			data,
 		})?;
 		self.last = entry.id;
+		if matches!(record, RunRecord::Dispatch(_)) {
+			self.dispatched.get_or_insert((entry.id, true));
+		}
 		self.finished = record.is_terminal();
 		self.records.push(record.clone());
 		Ok(entry.id)

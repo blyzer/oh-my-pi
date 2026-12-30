@@ -648,8 +648,7 @@ mod tests {
 			reason: None,
 			criteria: None,
 			confidence: None,
-			probability: None,
-		})
+			probability: None, texts: Vec::new(), facts: None, })
 	}
 
 	/// A review decision record, the kind a review session writes.
@@ -730,7 +729,7 @@ mod tests {
 			dispatch("build", 1),
 			settle("build", 1, SettleStatus::Rejected, "tests fail"),
 			dispatch("build", 2),
-			RunRecord::Halt(RunHalt { reason: Str::new("operator cancelled"), refusal: None }),
+			RunRecord::Halt(RunHalt { reason: Str::new("operator cancelled"), refusal: None, cause: None, facts: None, texts: Vec::new(), phase: None, attempt: None, }),
 		]);
 		write_run(temp.path(), "01CCCCCCCCCCCCCCCCCCCCCCCC", "other", "2026-01-03T00:00:00Z", &[
 			dispatch("scan", 1),
@@ -852,7 +851,7 @@ mod tests {
 			dispatch("build", 1),
 			settle("build", 1, SettleStatus::Rejected, "tests fail"),
 			dispatch("build", 2),
-			RunRecord::Halt(RunHalt { reason: Str::new("operator cancelled"), refusal: None }),
+			RunRecord::Halt(RunHalt { reason: Str::new("operator cancelled"), refusal: None, cause: None, facts: None, texts: Vec::new(), phase: None, attempt: None, }),
 		]);
 		let mut builder = omp_tools::read::resolver::ResolverTable::builder();
 		builder
