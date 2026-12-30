@@ -1,6 +1,7 @@
 //! Terminal presentation adapter for the driver-owned workflow host.
 
 use std::{
+	io::{self, IsTerminal as _, Write as _},
 	path::{Path, PathBuf},
 	sync::Arc,
 };
@@ -9,7 +10,9 @@ use miette::IntoDiagnostic as _;
 use omp_core::{Str, sf};
 use omp_driver::{
 	adw::{
-		RunExit, RunStatus, definition,
+		RunExit, RunStatus,
+		capabilities::{self, Preflight},
+		definition,
 		production::{ProductionAdwHost, ProductionError},
 		remote::AdwExecPolicy,
 		resume::{
@@ -18,7 +21,10 @@ use omp_driver::{
 	},
 	workspace_trust::evaluate_workspace,
 };
-use omp_ext::workspace_trust::{WorkspaceTrust, inventory::WORKFLOWS_DIR};
+use omp_ext::{
+	workflow_capability::PhaseCapabilities,
+	workspace_trust::{WorkspaceTrust, inventory::WORKFLOWS_DIR},
+};
 use tokio_util::sync::CancellationToken;
 
 use crate::{cli::AdwCommand, process_ctx_with};
@@ -90,8 +96,19 @@ async fn execute(
 		Some(policy) => host.with_exec_policy(policy),
 		None => host,
 	};
-	let (mut log, journal_path) =
-		create_run_log(&definition, project, &data_dir, max_attempts, &model, explicit, &host)?;
+	let capabilities = authorize(&definition, &host)?;
+	let host = host.with_capabilities(capabilities.clone());
+
+	let (mut log, journal_path) = create_run_log(
+		&definition,
+		project,
+		&data_dir,
+		max_attempts,
+		&model,
+		explicit,
+		&host,
+		&capabilities,
+	)?;
 	println!("Recording run to `{}`.", journal_path.display());
 	let cancel = CancellationToken::new();
 	let exit = {
@@ -158,6 +175,44 @@ fn print_exit(workflow: &str, exit: &RunExit<ProductionError>) {
 	}
 }
 
+/// Gets the user's one answer for everything that the workflow's phases need
+/// beyond the sandbox settings, before the run has a journal or a phase. Only a
+/// person at a terminal is asked.
+fn authorize(
+	definition: &omp_driver::adw::definition::WorkflowDefinition,
+	host: &ProductionAdwHost,
+) -> miette::Result<Vec<PhaseCapabilities>> {
+	let needs_grant = definition
+		.workflow()
+		.phases()
+		.iter()
+		.any(|phase| !definition.needs(&phase.name).is_empty());
+	if !needs_grant {
+		return Ok(Vec::new());
+	}
+	if !host.workspace_trusted() {
+		return Err(miette::miette!(
+			"this project is not trusted, so its workflow cannot be granted anything: review the \
+			 project, then run `omp trust` in it"
+		));
+	}
+	let places = host.places();
+	let ask = (io::stdin().is_terminal() && io::stdout().is_terminal()).then_some(ask);
+	Preflight { definition, places: &places }
+		.authorize(ask)
+		.into_diagnostic()
+}
+
+/// Shows the preflight's question at the terminal and reads the answer.
+fn ask(question: &str) -> io::Result<bool> {
+	let mut out = io::stdout().lock();
+	write!(out, "{question}Type yes to grant all of it and start: ")?;
+	out.flush()?;
+	let mut answer = String::new();
+	io::stdin().read_line(&mut answer)?;
+	Ok(answer.trim() == "yes")
+}
+
 /// Creates the run's journal at `<data dir>/adw/runs/<run-id>.oms` (ADR 0051
 /// S2) and commits its start record.
 fn create_run_log(
@@ -168,6 +223,7 @@ fn create_run_log(
 	model: &Str,
 	model_explicit: bool,
 	host: &ProductionAdwHost,
+	capabilities: &[PhaseCapabilities],
 ) -> miette::Result<(omp_journal::runlog::RunLog, PathBuf)> {
 	let run = omp_core::ulid::Ulid::generate().to_string();
 	let path = omp_journal::create_adw_directory(data_dir, "runs")
@@ -194,6 +250,7 @@ fn create_run_log(
 		workspace_root: Str::from(root.display().to_string()),
 		workspace_head: head.map(Str::from),
 		created: Str::from(jiff::Timestamp::now().to_string()),
+		capabilities: capabilities::recorded(capabilities),
 	};
 	let log = omp_journal::runlog::RunLog::create_private(&path, start)
 		.map_err(|error| miette::miette!("could not create run log: {error}"))?;
@@ -268,6 +325,9 @@ pub(crate) async fn resume_recorded(
 				Some(policy) => host.with_exec_policy(policy),
 				None => host,
 			};
+			// What the journal says was granted. The host starts no phase with it
+			// unless the user's grant file and the workflow say the same.
+			let host = host.with_capabilities(capabilities::from_record(&start.capabilities));
 			let trust = if host.workspace_trusted() {
 				WorkspaceTrust::Trusted
 			} else {

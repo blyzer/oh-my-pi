@@ -799,16 +799,17 @@ pub struct TrustArgs {
 	/// once. The home directory, `/`, and their ancestors are refused.
 	#[arg(long, conflicts_with_all = ["revoke", "deny", "show"])]
 	pub subtree:  bool,
-	/// Remove the workspace's own trust rows (and its subtree grant), and every
-	/// authorization of its external agents. With `--external`, only the
-	/// authorizations of that workflow.
+	/// Remove the workspace's own trust rows (and its subtree grant), every
+	/// authorization of its external agents, and every grant of what its
+	/// workflows need. With `--external`, only the external agents of that
+	/// workflow.
 	#[arg(long, conflicts_with_all = ["subtree", "deny", "show"])]
 	pub revoke:   bool,
 	/// Record that the workspace is never trusted, whatever subtree covers it.
 	#[arg(long, conflicts_with_all = ["subtree", "revoke", "show"])]
 	pub deny:     bool,
-	/// Print the current decision and the authorized external agents without
-	/// changing anything.
+	/// Print the current decision, the authorized external agents and what
+	/// workflows were granted, without changing anything.
 	#[arg(long, conflicts_with_all = ["subtree", "revoke", "deny"])]
 	pub show:     bool,
 	/// Let this workflow start its external agents, which omp does not confine.

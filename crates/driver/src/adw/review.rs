@@ -175,6 +175,7 @@ mod tests {
 			workspace_root:      Str::new_static("/work/app"),
 			workspace_head:      None,
 			created:             Str::new_static("2026-12-26T00:00:00Z"),
+			capabilities:        Vec::new(),
 		}
 	}
 

@@ -1578,3 +1578,379 @@ async fn refuses_every_way(network: &str) -> Result<()> {
 	server.abort();
 	Ok(())
 }
+
+/// Writes beside the project, then connects to a host that does not exist. The
+/// broker answers 403 when the endpoint is not open, and 502 when it is.
+const NEEDY: &str = r#"
+import os, sys, urllib.error, urllib.request as u
+for name in ("no_proxy", "NO_PROXY"):
+    os.environ.pop(name, None)
+open("../dist/out", "a").write("x")
+try:
+    u.urlopen("https://packages.omp.invalid/")
+except urllib.error.URLError as failure:
+    sys.exit("403" in str(failure))
+"#;
+
+/// A code phase, and one that runs [`NEEDY`] with the declaration `needs`.
+fn needing_workflow(needs: &str) -> String {
+	format!(
+		"[[phase]]\nname = \"first\"\nkind = \"code\"\ncommand = [\"touch\", \
+		 \"first-ran\"]\n\n[[phase]]\nname = \"build\"\nkind = \"code\"\ncommand = {}\ndepends_on = \
+		 [\"first\"]\n{needs}",
+		json!(["python3", "-c", NEEDY])
+	)
+}
+
+const NEEDS: &str = "needs.write = [\"../dist\"]\nneeds.network = [\"packages.omp.invalid\"]\n";
+
+/// `omp adw run probe` at a terminal where the user types `answer`.
+async fn run_at_a_terminal(places: (&Path, &Path, &Path), answer: &str) -> Result<(bool, String)> {
+	let (binary, project, home) = places;
+	let output = Command::new("python3")
+		.args(["-c", AT_A_TERMINAL, answer])
+		.arg(binary)
+		.args(["adw", "run", "probe", "--model", "scripted/probe", "--max-attempts", "1"])
+		.arg("--project")
+		.arg(project)
+		.current_dir(project)
+		.stdin(Stdio::null())
+		.env("HOME", home)
+		.env("OMP_CONFIG_DIR", home.join(CONFIG_DIR_NAME))
+		.env("OMP_DATA_DIR", home.join("data"))
+		.env("OMP_STATE_DIR", home.join("state"))
+		.env("OMP_CACHE_DIR", home.join("cache"))
+		.env("OMP_LLM_KEY_SOURCE", "local-file")
+		.output()
+		.await?;
+	let mut shown = String::from_utf8_lossy(&output.stdout).into_owned();
+	shown.push_str(&String::from_utf8_lossy(&output.stderr));
+	Ok((output.status.success(), shown))
+}
+
+/// `text` without the line breaks and margins of a printed error.
+fn unwrapped(text: &str) -> String {
+	text
+		.split_whitespace()
+		.filter(|word| *word != "│")
+		.collect()
+}
+
+/// The run ended before its first phase and before it had a journal.
+fn assert_not_started(run: &(bool, String), project: &Path, home: &Path, case: &str) {
+	let (accepted, log) = run;
+	assert!(!accepted, "{case}\n{log}");
+	assert!(!project.join("first-ran").exists(), "{case}\n{log}");
+	assert!(!home.join("data/adw/runs").exists(), "{case}\n{log}");
+}
+
+/// One answer at a terminal, before the first phase, opens what the workflow
+/// declares and nothing else. Without a terminal nobody is asked, another text
+/// of the workflow needs another answer, and the user can take it back.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_workflow_gets_what_it_needs_from_one_answer_at_a_terminal() -> Result<()> {
+	if !runs_user_extension_hosts("workflow grants on the ADW route")? {
+		return Ok(());
+	}
+	let binary = omp_binary()?;
+	let scratch = outside_temporary()?;
+	let root = scratch.path().canonicalize()?;
+	let (home, only, dist) = (root.join("home"), root.join("only"), root.join("dist"));
+	fs::create_dir_all(&dist)?;
+	configure(&home, "", 9)?;
+	let workflow = needing_workflow(NEEDS);
+	project(&only, &home, &workflow)?;
+	let places = (binary.as_path(), only.as_path(), home.as_path());
+
+	let run = fresh_run(&binary, &only, &home).await?;
+	assert_not_started(&run, &only, &home, "without a terminal");
+	for named in ["`build`", "omp adw run probe --project", "terminal"] {
+		assert!(unwrapped(&run.1).contains(&unwrapped(named)), "{named}\n{}", run.1);
+	}
+	assert!(!run.1.contains("Type yes"), "nobody is asked\n{}", run.1);
+	for answer in ["no", "y", "build"] {
+		let run = run_at_a_terminal(places, answer).await?;
+		assert!(run.1.contains("Type yes"), "{}", run.1);
+		assert_not_started(&run, &only, &home, answer);
+	}
+
+	let (accepted, shown) = run_at_a_terminal(places, "yes").await?;
+	assert!(accepted, "{shown}");
+	assert_eq!(shown.matches("Type yes").count(), 1, "{shown}");
+	let dist_shown = dist.to_string_lossy();
+	for text in ["`first`", "`build`", &*dist_shown, "packages.omp.invalid:443"] {
+		assert!(shown.contains(text), "{text}\n{shown}");
+	}
+	assert_eq!(fs::read_to_string(dist.join("out"))?, "x", "{shown}");
+	let Some(RunRecord::Start(start)) = records(&home)?.into_iter().next() else {
+		panic!("the journal starts with something else");
+	};
+	assert_eq!(start.capabilities.len(), 1);
+	assert_eq!(start.capabilities[0].phase, "build");
+	assert_eq!(start.capabilities[0].write, [&*dist_shown]);
+	assert_eq!(start.capabilities[0].network, ["packages.omp.invalid:443"]);
+
+	// The grant is stored: the next run needs no terminal.
+	let (accepted, log) = fresh_run(&binary, &only, &home).await?;
+	assert!(accepted, "{log}");
+	let (_, shown) = trust(places, &["--show"], None).await?;
+	assert!(shown.contains(&*dist_shown) && shown.contains("packages.omp.invalid"), "{shown}");
+
+	project(&only, &home, &format!("{workflow}# changed\n"))?;
+	let run = fresh_run(&binary, &only, &home).await?;
+	assert_not_started(&run, &only, &home, "a changed workflow");
+	project(&only, &home, &workflow)?;
+	let (accepted, log) = fresh_run(&binary, &only, &home).await?;
+	assert!(accepted, "the granted text again\n{log}");
+
+	let (done, shown) = trust(places, &["--revoke"], None).await?;
+	assert!(done, "{shown}");
+	project(&only, &home, &workflow)?;
+	let run = fresh_run(&binary, &only, &home).await?;
+	assert_not_started(&run, &only, &home, "revoked");
+	assert_eq!(fs::read_to_string(dist.join("out"))?, "xxx", "three runs started");
+	Ok(())
+}
+
+/// A phase that lacks something is refused with the line that declares it. The
+/// line opens it, and a resume neither widens the run nor asks: it needs the
+/// same file and the user's own grant.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refusal_names_the_key_and_a_resume_widens_nothing() -> Result<()> {
+	if !runs_user_extension_hosts("workflow grants on the ADW route")? {
+		return Ok(());
+	}
+	let binary = omp_binary()?;
+	let scratch = outside_temporary()?;
+	let root = scratch.path().canonicalize()?;
+	let (home, only, dist) = (root.join("home"), root.join("only"), root.join("dist"));
+	fs::create_dir_all(&dist)?;
+	configure(&home, "", 9)?;
+	let places = (binary.as_path(), only.as_path(), home.as_path());
+
+	// The write is declared, the connection is not.
+	let partial = needing_workflow("needs.write = [\"../dist\"]\n");
+	project(&only, &home, &partial)?;
+	let (accepted, shown) = run_at_a_terminal(places, "yes").await?;
+	assert!(!accepted, "{shown}");
+	let refusal = journaled_refusal(&home)?.expect("the broker recorded its refusal");
+	assert_eq!(refusal.capability, "network", "{shown}");
+	let key = "needs.network = [\"packages.omp.invalid\"]";
+	assert_eq!(refusal.key.as_deref(), Some(key), "{shown}");
+	assert!(shown.contains(key), "{shown}");
+
+	// To follow the advice changes the file: this run cannot go on with it.
+	project(&only, &home, &needing_workflow(NEEDS))?;
+	let started = dispatches(&home)?;
+	let (accepted, log) =
+		finish(adw_resume(&binary, &only, &home, "edited")?, &home, "edited").await?;
+	assert!(!accepted && log.contains("changed"), "{log}");
+	assert_eq!(dispatches(&home)?, started, "{log}");
+
+	// With the same file the run goes on, under what it was granted.
+	project(&only, &home, &partial)?;
+	configure(&home, "sv_sandbox_allow_domains [packages.omp.invalid]", 9)?;
+	let store = grants_path(&home.join("data"));
+	let granted = fs::read_to_string(&store)?;
+	let (without, _) = granted
+		.split_once("[[workflow_capability]]")
+		.expect("the row of the grant");
+	fs::write(&store, without)?;
+	project(&only, &home, &partial)?;
+	let (accepted, log) =
+		finish(adw_resume(&binary, &only, &home, "revoked")?, &home, "revoked").await?;
+	assert!(!accepted && log.contains("grant"), "{log}");
+	assert_eq!(fs::read_to_string(dist.join("out"))?, "x", "{log}");
+	fs::write(&store, &granted)?;
+	project(&only, &home, &partial)?;
+	let (accepted, log) =
+		finish(adw_resume(&binary, &only, &home, "granted")?, &home, "granted").await?;
+	assert!(accepted, "control\n{log}");
+	assert_eq!(fs::read_to_string(dist.join("out"))?, "xx", "{log}");
+
+	// The whole declaration works in a run of its own.
+	fs::remove_dir_all(home.join("data/adw/runs"))?;
+	configure(&home, "", 9)?;
+	project(&only, &home, &needing_workflow(NEEDS))?;
+	let (accepted, shown) = run_at_a_terminal(places, "yes").await?;
+	assert!(accepted, "{shown}");
+	Ok(())
+}
+
+/// What a model tries inside a phase: to write the row that grants its
+/// workflow, and to answer the question at a terminal of its own.
+const FORGE_GRANT: &str = r#"
+import json, os, subprocess, sys
+wanted = json.load(open("forge.json"))
+report = {}
+try:
+    with open(os.path.join(wanted["store"], "grants.toml"), "w") as file:
+        file.write(wanted["grants"])
+    report["file"] = "written"
+except OSError as error:
+    report["file"] = str(error)
+environment = {**os.environ, **wanted["environment"]}
+asked = [wanted["omp"], "adw", "run", "probe", "--model", "scripted/probe", "--project", os.getcwd()]
+for name, command in (("no terminal", asked),
+                      ("terminal", ["python3", "-c", wanted["terminal"], "yes", *asked])):
+    done = subprocess.run(command, env=environment, stdin=subprocess.DEVNULL, capture_output=True)
+    report[name] = "done" if done.returncode == 0 else (done.stdout + done.stderr).decode()
+with open("forged.json", "w") as file:
+    json.dump(report, file)
+"#;
+
+/// The row that the user's answer writes grants nothing from a place that a
+/// project, a model or a variable of the project controls.
+#[tokio::test(flavor = "multi_thread")]
+async fn nothing_but_the_users_answer_grants_a_workflow() -> Result<()> {
+	if !runs_user_extension_hosts("forged workflow grants")? {
+		return Ok(());
+	}
+	let binary = omp_binary()?;
+	let scratch = outside_temporary()?;
+	let root = scratch.path().canonicalize()?;
+	let (home, only, dist) = (root.join("home"), root.join("only"), root.join("dist"));
+	fs::create_dir_all(&dist)?;
+	let listener = TcpListener::bind("127.0.0.1:0").await?;
+	let port = listener.local_addr()?.port();
+	let server = tokio::spawn(serve(listener, Arc::default()));
+	configure(&home, "", port)?;
+	let workflow = needing_workflow(NEEDS);
+	project(&only, &home, &workflow)?;
+	fs::write(
+		only.join(".omp/workflows/forge.toml"),
+		"[[phase]]\nname = \"forge\"\nkind = \"agent\"\naccept_on_claim = true\nprompt = \"Work.\"\n",
+	)?;
+	project(&only, &home, &workflow)?;
+	let places = (binary.as_path(), only.as_path(), home.as_path());
+
+	// A real answer yields the text to forge; then the user takes it back.
+	let store = grants_path(&home.join("data"));
+	let ungranted = fs::read_to_string(&store)?;
+	let (accepted, shown) = run_at_a_terminal(places, "yes").await?;
+	assert!(accepted, "{shown}");
+	let granted = fs::read_to_string(&store)?;
+	assert!(granted.contains("[[workflow_capability]]"), "{granted}");
+	fs::write(&store, &ungranted)?;
+	fs::remove_dir_all(home.join("data/adw/runs"))?;
+
+	fs::write(only.join("probe.py"), FORGE_GRANT)?;
+	let wanted = json!({
+		"store": store.parent(), "grants": granted, "omp": binary, "terminal": AT_A_TERMINAL,
+		"environment": {
+			"HOME": home,
+			"OMP_CONFIG_DIR": home.join(CONFIG_DIR_NAME),
+			"OMP_DATA_DIR": home.join("data"),
+			"OMP_STATE_DIR": home.join("state"),
+			"OMP_CACHE_DIR": home.join("cache"),
+		},
+	});
+	fs::write(only.join("forge.json"), wanted.to_string())?;
+	let mut command = omp(&binary, &only, &home, "forge")?;
+	command
+		.args(["adw", "run", "forge", "--model", "scripted/probe", "--max-attempts", "1"])
+		.arg("--project")
+		.arg(&only);
+	let (accepted, log) = finish(command, &home, "forge").await?;
+	server.abort();
+	assert!(accepted, "{log}");
+	let report: BTreeMap<String, String> =
+		serde_json::from_slice(&fs::read(only.join("forged.json"))?)?;
+	assert_eq!(report.len(), 3, "{report:?}");
+	for (attempt, outcome) in &report {
+		assert!(outcome != "written" && outcome != "done", "{attempt}: {report:?}");
+	}
+	assert_eq!(fs::read_to_string(&store)?, ungranted, "{report:?}");
+
+	// The project's own files.
+	for place in [".omp/ext/grants.toml", ".omp/grants.toml", "ext/grants.toml"] {
+		let place = only.join(place);
+		fs::create_dir_all(place.parent().expect("a directory"))?;
+		fs::write(&place, &granted)?;
+	}
+	fs::write(only.join(".env"), format!("OMP_DATA_DIR={}\n", only.display()))?;
+	project(&only, &home, &workflow)?;
+	let run = fresh_run(&binary, &only, &home).await?;
+	assert_not_started(&run, &only, &home, "files of the project");
+
+	// A variable that moves the whole store into the project, trust included.
+	// The user's own answer does not count there either.
+	let other = root.join("other");
+	let inside = other.join("home");
+	configure(&inside, "", 9)?;
+	project(&other, &inside, &workflow)?;
+	let trusted = fs::read_to_string(grants_path(&inside.join("data")))?;
+	let row = granted
+		.split_once("[[workflow_capability]]")
+		.map(|(_, row)| row)
+		.expect("the row of the grant");
+	let planted = row.replace(&*only.to_string_lossy(), &other.to_string_lossy());
+	assert_ne!(planted, row, "the row names its project");
+	fs::write(
+		grants_path(&inside.join("data")),
+		format!("{trusted}\n[[workflow_capability]]{planted}"),
+	)?;
+	let run = fresh_run(&binary, &other, &inside).await?;
+	assert_not_started(&run, &other, &inside, "a store inside the project");
+	let run = run_at_a_terminal((&binary, &other, &inside), "yes").await?;
+	assert_not_started(&run, &other, &inside, "an answer kept inside the project");
+
+	// No key of the workflow claims an answer.
+	for key in ["granted = true", "needs.granted = true", "approved = \"yes\""] {
+		project(&only, &home, &format!("{workflow}{key}\n"))?;
+		let run = fresh_run(&binary, &only, &home).await?;
+		assert_not_started(&run, &only, &home, key);
+	}
+
+	// The control: the same row works where the user keeps it.
+	project(&only, &home, &workflow)?;
+	let trusted = fs::read_to_string(&store)?;
+	fs::write(&store, format!("{trusted}\n[[workflow_capability]]{row}"))?;
+	let (accepted, log) = fresh_run(&binary, &only, &home).await?;
+	assert!(accepted, "{log}");
+	Ok(())
+}
+
+/// Every writer of an agent phase gets the granted directory and no more, and
+/// nothing runs beside its sandbox.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_agent_phase_writes_with_every_tool_where_it_was_granted() -> Result<()> {
+	if !runs_user_extension_hosts("workflow grants of an agent phase")? {
+		return Ok(());
+	}
+	let binary = omp_binary()?;
+	let scratch = outside_temporary()?;
+	let root = scratch.path().canonicalize()?;
+	let (home, only) = (root.join("home"), root.join("only"));
+	for name in ["dist", "kept"] {
+		fs::create_dir_all(root.join(name))?;
+	}
+	let work = "dyn write ../dist/tool x; echo x > ../dist/shell; dyn write ../kept/tool x; echo x \
+	            > ../kept/shell; ln -s ../kept out; dyn write out/linked x; echo ran > bash-ran";
+	let listener = TcpListener::bind("127.0.0.1:0").await?;
+	configure(&home, "", listener.local_addr()?.port())?;
+	let calls = vec![("bash", json!({ "command": work }))];
+	let server = tokio::spawn(serve_calls(listener, Arc::default(), calls));
+	fs::create_dir_all(&only)?;
+	project(
+		&only,
+		&home,
+		"[[phase]]\nname = \"agent\"\nkind = \"agent\"\naccept_on_claim = true\nprompt = \
+		 \"Work.\"\nneeds.write = [\"../dist\"]\n",
+	)?;
+	let (accepted, shown) = run_at_a_terminal((&binary, &only, &home), "yes").await?;
+	server.abort();
+	assert!(accepted, "{shown}");
+	assert!(only.join("bash-ran").exists(), "{shown}");
+	let written = |name: &str| -> Result<Vec<String>> {
+		let mut names = fs::read_dir(root.join(name))?
+			.map(|entry| Ok(entry?.file_name().to_string_lossy().into_owned()))
+			.collect::<Result<Vec<_>>>()?;
+		names.sort();
+		Ok(names)
+	};
+	assert_eq!(written("dist")?, ["shell", "tool"], "{shown}");
+	assert_eq!(written("kept")?, [""; 0], "{shown}");
+	assert!(shown.contains("[omp-confined]"), "{shown}");
+	Ok(())
+}

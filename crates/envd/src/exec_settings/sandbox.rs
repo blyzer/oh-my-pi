@@ -417,6 +417,38 @@ pub struct SandboxSettings {
 	/// without a sandbox.
 	#[serde(skip_serializing_if = "std::ops::Not::not")]
 	pub off_by_user:           bool,
+	/// What the user granted this session beyond these settings. Set by
+	/// [`Self::widen`] only, never by a convar. Skipped when empty, so the
+	/// policy digest of settings without a grant is unchanged, and never read
+	/// from serialized settings.
+	#[serde(skip_serializing_if = "SandboxGrant::is_empty", skip_deserializing)]
+	pub grant:                 SandboxGrant,
+	/// Whether the granted directories are the only ones that may be written:
+	/// the settings themselves allow no write.
+	#[serde(skip_serializing_if = "std::ops::Not::not", skip_deserializing)]
+	pub grant_writes_only:     bool,
+}
+
+/// What a user granted one session beyond the sandbox settings.
+///
+/// The composition passes it in process memory to one private environment. No
+/// convar, project file or wire message carries one.
+#[derive(Clone, Debug, Default, Eq, PartialEq, serde::Serialize)]
+pub struct SandboxGrant {
+	/// Canonical directories that the session may write in. Each must still be
+	/// the directory that its path names when the sandbox is built.
+	#[serde(serialize_with = "serialize_paths_lossy")]
+	pub write:   Vec<PathBuf>,
+	/// Exact hosts, in lower case, each with one TCP port.
+	pub network: Vec<(Str, u16)>,
+}
+
+impl SandboxGrant {
+	/// Whether the grant opens nothing.
+	#[must_use]
+	pub const fn is_empty(&self) -> bool {
+		self.write.is_empty() && self.network.is_empty()
+	}
 }
 
 impl Default for SandboxSettings {
@@ -450,6 +482,8 @@ impl Default for SandboxSettings {
 			protected_write_paths: Vec::new(),
 			explicit:              false,
 			off_by_user:           false,
+			grant:                 SandboxGrant::default(),
+			grant_writes_only:     false,
 		}
 	}
 }
@@ -506,6 +540,32 @@ pub fn network_confinement(ctx: &Ctx, sandbox: SandboxState) -> NetworkConfineme
 }
 
 impl SandboxSettings {
+	/// Opens what the user granted, and nothing else.
+	///
+	/// Settings that forbid every write keep doing so outside the granted
+	/// directories, and a disabled network opens for the granted endpoints
+	/// alone. A deny rule of the user and omp's own protected paths still win.
+	/// The sandbox becomes one that must be built: a host without one refuses
+	/// the session instead of running it unconfined.
+	pub(crate) fn widen(&mut self, grant: SandboxGrant) {
+		if grant.is_empty() {
+			return;
+		}
+		if !grant.write.is_empty() && self.mode == ExecSandboxMode::ReadOnly {
+			self.mode = ExecSandboxMode::WorkspaceWrite;
+			self.unscoped_writes = UnscopedWrites::Deny;
+			self.grant_writes_only = true;
+		}
+		if !grant.network.is_empty() && self.network_confinement() == NetworkConfinement::Disabled {
+			self.network_mode = SandboxNetworkMode::Scoped;
+			self.network_provenance = Provenance::Explicit;
+			self.allow_domains.clear();
+			self.allow_localhost = false;
+		}
+		self.explicit = true;
+		self.grant = grant;
+	}
+
 	/// Resolves sandbox policy from the process control context.
 	#[must_use]
 	pub fn from_con(ctx: &Ctx) -> Self {
@@ -544,6 +604,8 @@ impl SandboxSettings {
 			explicit:              ctx
 				.vars()
 				.any(|var| var.name.starts_with("sv_sandbox_") && ctx.is_user_set(var.name)),
+			grant:                 SandboxGrant::default(),
+			grant_writes_only:     false,
 			off_by_user:           ctx
 				.user_value(SV_SANDBOX_MODE.name())
 				.and_then(|value| ExecSandboxMode::from_value(&value))

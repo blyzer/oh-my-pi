@@ -20,6 +20,7 @@ pub fn external_agent(text: &WorkflowText, agent: &ExternalProgram) -> RefusedCo
 			capability:  Str::new_static("external-agent"),
 			target:      Some(sf!("{} ({program})", agent.executor)),
 			enforced_by: Str::new_static("host"),
+			key:         None,
 		},
 		text:    sf!(
 			"`{}` is an external agent (`{program}`). omp does not confine it and has not verified \
@@ -45,6 +46,7 @@ pub fn isolation(confinement: Confinement, agent: Option<&str>) -> RefusedComman
 			capability:  Str::new_static("isolation"),
 			target:      Some(sf!("{confinement}")),
 			enforced_by: Str::new_static("host"),
+			key:         None,
 		},
 		text:    sf!(
 			"it requires isolation, and omp has not verified any where the phase would run \
@@ -53,8 +55,16 @@ pub fn isolation(confinement: Confinement, agent: Option<&str>) -> RefusedComman
 	}
 }
 
+/// How a phase gets what it lacked, given the `key` that declares it.
+pub fn declare(key: &str) -> Str {
+	sf!(
+		"To let the phase do this, add this line to it in the workflow file: {key}\nThe next `omp \
+		 adw run` at a terminal then asks you once."
+	)
+}
+
 /// `text` as one word of a POSIX shell command.
-fn shell_word(text: &str) -> Str {
+pub fn shell_word(text: &str) -> Str {
 	let plain = |byte: u8| byte.is_ascii_alphanumeric() || b"_-./".contains(&byte);
 	if !text.is_empty() && !text.starts_with('-') && text.bytes().all(plain) {
 		Str::new(text)
@@ -77,6 +87,7 @@ pub fn record(refusal: &Refusal) -> CapabilityRefusal {
 		capability: Str::new_static(capability),
 		target,
 		enforced_by: sf!("{}", refusal.enforced_by),
+		key: None,
 	}
 }
 

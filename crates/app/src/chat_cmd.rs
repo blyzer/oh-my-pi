@@ -636,6 +636,7 @@ impl Launch {
 			sessions_dir: session_dir.clone(),
 			ephemeral: no_session,
 			confined: false,
+			sandbox_grant: omp_envd::exec_settings::SandboxGrant::default(),
 			offline: false,
 			no_tools,
 			tools: tools.map(|tools| tools.0),

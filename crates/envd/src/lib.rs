@@ -995,6 +995,9 @@ impl ProjectEnvironment {
 			)
 			.await;
 		}
+		if !options.bridges.sandbox_grant.is_empty() {
+			return Err(EnvdError::UnconfinedGrant);
+		}
 		publish_launcher_build(state_dir)?;
 		let trust = options.bridges.content.workspace_trust;
 		let policy = daemon_policy::from_con_with_protected_write_paths(

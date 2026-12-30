@@ -113,6 +113,11 @@ pub struct RegistryBridges {
 	/// production roster explicitly. A test crate adds a
 	/// [`omp_tools::roster::RosterExtension`].
 	pub selected_roster:        Option<omp_tools::roster::SelectedRoster>,
+	/// What the user granted this session beyond the sandbox settings. Only a
+	/// private environment under a confined roster takes one: a project daemon
+	/// serves other sessions, and a session that is not confined starts programs
+	/// that the grant's boundary does not hold.
+	pub sandbox_grant:          crate::exec_settings::SandboxGrant,
 	/// Settings context the read-only `config` device reads (ADR 0058 C1).
 	///
 	/// The device mounts only when `session_device_gate` admits it, so `None`

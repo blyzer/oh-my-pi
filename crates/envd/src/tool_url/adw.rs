@@ -203,6 +203,15 @@ impl AdwResolver {
 			}
 		);
 		let _ = writeln!(out, "- Workspace trusted: {}", yes_no(start.workspace_trusted));
+		for held in &start.capabilities {
+			let write = held.write.iter().map(|path| format!("write {path}"));
+			let network = held
+				.network
+				.iter()
+				.map(|endpoint| format!("network {endpoint}"));
+			let granted = write.chain(network).collect::<Vec<_>>().join(", ");
+			let _ = writeln!(out, "- Granted to phase {}: {}", held.phase, one_line(&granted));
+		}
 		let _ = writeln!(
 			out,
 			"- Model: {}{}",
@@ -603,6 +612,7 @@ mod tests {
 			workspace_root:      Str::new("/work/project"),
 			workspace_head:      None,
 			created:             Str::new(created),
+			capabilities:        Vec::new(),
 		}
 	}
 

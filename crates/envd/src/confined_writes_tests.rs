@@ -29,7 +29,7 @@ use tokio_util::sync::CancellationToken;
 use crate::{
 	AgentControlBinding, ProjectEnvironment, RegistryBridges,
 	blobs::BlobHost,
-	exec_settings::ExecSandboxMode,
+	exec_settings::{ExecSandboxMode, SandboxGrant, SandboxSettings},
 	workspace::{WorkspaceHost, WorkspaceOperations},
 	write_boundary::WriteBoundary,
 	write_boundary_tests::{Tree, uri},
@@ -83,6 +83,33 @@ impl Session {
 		Self { tree, _state: state, environment, _agent: agent, _events: events }
 	}
 
+	/// The environment that a workflow phase gets, with omp's real sandbox and
+	/// what the user granted the phase. `None` on a host without a sandbox.
+	async fn phase(
+		mode: ExecSandboxMode,
+		grant: impl FnOnce(&Tree) -> SandboxGrant,
+	) -> Option<Self> {
+		let tree = Tree::new();
+		fs::create_dir_all(tree.home.join("kept/.git/hooks")).expect("repository");
+		fs::create_dir_all(tree.home.join("kept/sub")).expect("directory");
+		let probe = SandboxSettings { mode, ..SandboxSettings::default() };
+		if !crate::exec_sandbox::probe(&probe, &tree.ws).confines() {
+			assert!(
+				std::env::var_os("OMP_REQUIRE_LIVE_BUBBLEWRAP").is_none(),
+				"OMP_REQUIRE_LIVE_BUBBLEWRAP is set but no sandbox is available"
+			);
+			return None;
+		}
+		let state = tempfile::tempdir().expect("state");
+		let grant = grant(&tree);
+		let environment = attach_phase(&tree, state.path(), mode, grant, true)
+			.await
+			.expect("environment");
+		let (sender, events) = flume::unbounded::<omp_contract::EnvEvent>();
+		let agent = environment.bind_agent_control(Arc::new(sender));
+		Some(Self { tree, _state: state, environment, _agent: agent, _events: events })
+	}
+
 	/// Runs one tool call to its end and returns its outcome.
 	async fn call(&self, name: &str, args: &Value) -> Value {
 		let rev = self
@@ -120,6 +147,11 @@ impl Session {
 					Ok(Some(omp_env::InvocationEvent::Verdict(verdict))) => {
 						break serde_json::from_slice(&verdict.json).expect("CallOutcome JSON");
 					},
+					// Nobody sits at the terminal of a phase.
+					Ok(Some(omp_env::InvocationEvent::Admission(_))) => invocation
+						.admit(omp_env::frame::Admission { allow: false, ..Default::default() })
+						.await
+						.expect("the refusal arrives"),
 					Ok(Some(_)) => {},
 					other => panic!("{name} closed before its verdict: {other:?}"),
 				}
@@ -161,6 +193,43 @@ impl Session {
 			.collect::<Vec<_>>();
 		String::from_utf8_lossy(&shown).into_owned()
 	}
+}
+
+/// Opens the environment of one phase as `omp adw run` does. The scratch
+/// directories are not writable by themselves.
+async fn attach_phase(
+	tree: &Tree,
+	state: &Path,
+	mode: ExecSandboxMode,
+	grant: SandboxGrant,
+	confined: bool,
+) -> Result<ProjectEnvironment, crate::EnvdError> {
+	let con = omp_con::Ctx::new();
+	crate::exec_settings::SV_SANDBOX_MODE
+		.set(&con, mode)
+		.expect("mode");
+	con.exec(
+		"sv_sandbox_exclude_tmpdir 1; sv_sandbox_exclude_slash_tmp 1",
+		omp_con::Source::Config(sf!("test")),
+	)
+	.expect("scratch directories");
+	omp_tool_settings::SV_TOOLS_APPROVAL_MODE
+		.set(&con, omp_contract::posture::ApprovalMode::Yolo)
+		.expect("explicit yolo");
+	let mut bridges = RegistryBridges { sandbox_grant: grant, ..RegistryBridges::default() };
+	bridges.content.workspace_trust = omp_ext::workspace_trust::WorkspaceTrust::Trusted;
+	bridges.selected_roster = confined.then(omp_tools::roster::SelectedRoster::confined);
+	ProjectEnvironment::attach(&tree.ws, state, crate::AttachOptions {
+		py_eval: false,
+		approval_mode: None,
+		trusted_extensions: Vec::new(),
+		contributed_values: Vec::new(),
+		con: Arc::new(con),
+		bridges,
+		spawn_idle_timeout: None,
+		spawn_policy: None,
+	})
+	.await
 }
 
 fn ulid() -> String {
@@ -722,4 +791,100 @@ async fn a_row_write_within_the_boundary_keeps_the_database_whole() {
 	let refused = write(4).await.expect_err("the log holds a row").to_string();
 	assert!(refused.contains("-wal"), "{refused}");
 	assert_eq!(rows(&open()), "1,2,3");
+}
+
+/// What `bash` may write and what the file tools may write is one answer: with
+/// the user's grant for a workflow phase, and without it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn live_bubblewrap_every_writer_obeys_the_same_granted_boundary() {
+	let kept = |tree: &Tree| SandboxGrant { write: vec![tree.home.join("kept")], network: vec![] };
+	let nothing = |_: &Tree| SandboxGrant::default();
+	for (mode, granted, workspace, directory) in [
+		(ExecSandboxMode::WorkspaceWrite, false, true, false),
+		(ExecSandboxMode::WorkspaceWrite, true, true, true),
+		(ExecSandboxMode::ReadOnly, false, false, false),
+		(ExecSandboxMode::ReadOnly, true, false, true),
+	] {
+		let session = if granted {
+			Session::phase(mode, kept).await
+		} else {
+			Session::phase(mode, nothing).await
+		};
+		let Some(session) = session else {
+			return;
+		};
+		let (ws, home) = (session.tree.ws.clone(), session.tree.home.clone());
+		for (path, may) in [
+			(ws.join("plain"), workspace),
+			(ws.join(".git/hooks/new"), false),
+			(home.join("kept/new"), directory),
+			(home.join("kept/sub/new"), directory),
+			(home.join("kept/.git/hooks/new"), false),
+			(home.join("new"), false),
+			// A link in the workspace to a file beside the granted directory.
+			(ws.join("out-new"), false),
+		] {
+			let case = format!("{mode:?}, granted {granted}: {}", path.display());
+			let name = path.display();
+			for (writer, tool, args) in [
+				("the shell", "bash", json!({"command": format!("printf x > '{name}'")})),
+				(
+					"a program",
+					"bash",
+					json!({"command": format!("/bin/sh -c \"printf x > '{name}'\"")}),
+				),
+				("write", "write", json!({"path": path, "content": "x"})),
+			] {
+				let outcome = session.call(tool, &args).await;
+				let wrote = fs::metadata(&path).is_ok();
+				assert_eq!(wrote, may, "{case}, by {writer}: {outcome}");
+				if wrote {
+					fs::remove_file(&path).expect("remove");
+				}
+			}
+		}
+		// A change in place goes through the same boundary.
+		let file = home.join("kept/old");
+		fs::write(&file, "old").expect("file");
+		let replaced = session
+			.call("write", &json!({"path": file, "content": "new"}))
+			.await;
+		assert_eq!(read(&file) == "new", directory, "{mode:?}, granted {granted}: {replaced}");
+		// This tool stays in the workspace, whatever was granted beside it.
+		let file = ws.join("old.ts");
+		fs::write(&file, "old(1);\n").expect("file");
+		let proposal = session.preview("old.ts").await;
+		let edited = session.resolve(&proposal).await;
+		let changed = read(&file) == "new(1);\n";
+		assert_eq!(changed, workspace, "{mode:?}, granted {granted}: {edited}");
+	}
+}
+
+/// The grant names a directory as the user saw it. A link in its place opens
+/// no session, and a session that shares the project's daemon takes no grant.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn live_bubblewrap_a_grant_opens_only_a_private_session_on_the_same_directory() {
+	let kept = |tree: &Tree| SandboxGrant { write: vec![tree.home.join("kept")], network: vec![] };
+	if Session::phase(ExecSandboxMode::WorkspaceWrite, kept)
+		.await
+		.is_none()
+	{
+		return;
+	}
+	let tree = Tree::new();
+	let grant = kept(&tree);
+	fs::create_dir(tree.home.join("elsewhere")).expect("elsewhere");
+	fs::remove_dir_all(tree.home.join("kept")).expect("remove");
+	symlink(tree.home.join("elsewhere"), tree.home.join("kept")).expect("link");
+	let state = tempfile::tempdir().expect("state");
+	let opened =
+		attach_phase(&tree, state.path(), ExecSandboxMode::WorkspaceWrite, grant, true).await;
+	let error = format!("{:?}", opened.err().expect("the link was followed"));
+	assert!(error.contains("not the one that was approved"), "{error}");
+
+	let tree = Tree::new();
+	let state = tempfile::tempdir().expect("state");
+	let opened =
+		attach_phase(&tree, state.path(), ExecSandboxMode::WorkspaceWrite, kept(&tree), false).await;
+	assert!(matches!(opened, Err(crate::EnvdError::UnconfinedGrant)));
 }

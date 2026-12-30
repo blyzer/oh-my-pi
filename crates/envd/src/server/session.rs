@@ -280,6 +280,10 @@ impl EnvServer {
 		let offline = bridges
 			.selected_roster
 			.is_some_and(omp_tools::roster::SelectedRoster::is_offline);
+		if !confined && !bridges.sandbox_grant.is_empty() {
+			return Err(EnvdError::UnconfinedGrant);
+		}
+		let sandbox_grant = std::mem::take(&mut bridges.sandbox_grant);
 		if confined
 			&& let Some(extension) = ext_host_config
 				.extensions
@@ -405,8 +409,11 @@ impl EnvServer {
 			&crate::tool_url::local::session_local_root(&state_dir.join("sessions"), &session_id),
 			blobs.store().clone(),
 		)?;
-		let (mut host_settings, mut shell_settings, sandbox_settings) =
+		let (mut host_settings, mut shell_settings, mut sandbox_settings) =
 			execution_settings(con, protected_write_paths);
+		// Before anything reads them, so that `bash`, the file tools and the eval
+		// workers all get the same boundary.
+		sandbox_settings.widen(sandbox_grant);
 		if confined {
 			shell_settings.direnv = crate::exec_settings::DirenvMode::Off;
 		}
@@ -626,6 +633,11 @@ impl EnvServer {
 		mut bridges: RegistryBridges,
 		protected_write_paths: Vec<PathBuf>,
 	) -> Result<Self, EnvdError> {
+		// Other sessions use this composition's daemon, and none of them was
+		// granted anything.
+		if !bridges.sandbox_grant.is_empty() {
+			return Err(EnvdError::UnconfinedGrant);
+		}
 		let scheme_generation = install_scheme_generation(&mut bridges, &mut ext_host_config);
 		let workspace = WorkspaceHost::open(root)?;
 		let root = workspace.root().to_path_buf();
@@ -974,6 +986,11 @@ impl EnvServer {
 		owner: EnvClient,
 		protected_write_paths: Vec<PathBuf>,
 	) -> Result<Self, EnvdError> {
+		// Other sessions use this composition's daemon, and none of them was
+		// granted anything.
+		if !bridges.sandbox_grant.is_empty() {
+			return Err(EnvdError::UnconfinedGrant);
+		}
 		let scheme_generation = install_scheme_generation(&mut bridges, &mut ext_host_config);
 		let owner_info = owner.info().ok_or(EnvdError::MissingOwnerHello)?;
 		let workspace = WorkspaceHost::open(root)?;
@@ -1103,6 +1120,7 @@ impl EnvServer {
 			ask_presenter,
 			content,
 			selected_roster,
+			sandbox_grant: _,
 			config_context: _,
 			session_device_gate: _,
 		} = bridges;

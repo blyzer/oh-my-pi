@@ -104,6 +104,24 @@ pub struct RunStart {
 	pub workspace_head:      Option<Str>,
 	/// Creation time in the controller's canonical representation.
 	pub created:             Str,
+	/// What the user granted each phase beyond the sandbox settings, for this
+	/// text of the workflow. Empty when no phase needed anything, and on every
+	/// record written before this field existed.
+	#[serde(default, skip_serializing_if = "Vec::is_empty")]
+	pub capabilities:        Vec<GrantedPhase>,
+}
+
+/// What the user granted one phase for the whole run.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GrantedPhase {
+	/// The phase.
+	pub phase:   Str,
+	/// Canonical directories that it may write in.
+	#[serde(default, skip_serializing_if = "Vec::is_empty")]
+	pub write:   Vec<Str>,
+	/// Endpoints that it may connect to, as `host:port`.
+	#[serde(default, skip_serializing_if = "Vec::is_empty")]
+	pub network: Vec<Str>,
 }
 
 /// An input version a dispatched attempt consumed.
@@ -388,7 +406,8 @@ pub struct PhaseSettle {
 pub struct CapabilityRefusal {
 	/// What was missing: `read`, `write`, `remove`, `network`, `sandbox`, a
 	/// posture scope (`write-scope`, `network-scope`, `approval-scope`),
-	/// `isolation`, `external-agent` (the user's authorization for one), or
+	/// `isolation`, `external-agent` (the user's authorization for one),
+	/// `workflow-grant` (the user's grant of what the phase needs), or
 	/// `unidentified`.
 	pub capability:  Str,
 	/// The path, the `host:port`, the required scope, why there is no sandbox,
@@ -398,6 +417,10 @@ pub struct CapabilityRefusal {
 	pub target:      Option<Str>,
 	/// What refused it: `sandbox`, `egress-broker` or `host`.
 	pub enforced_by: Str,
+	/// What the phase must declare in the workflow file to get it, as a line of
+	/// TOML. Absent when no declaration would help.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub key:         Option<Str>,
 }
 
 /// Payload of `adw.phase.uncertain@1`.

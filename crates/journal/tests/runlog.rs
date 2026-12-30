@@ -89,6 +89,7 @@ fn start(digest: &str) -> RunStart {
 		workspace_root:      Str::new_static("/work/app"),
 		workspace_head:      Some(Str::new_static("abc123")),
 		created:             Str::new_static("2026-11-12T00:00:00Z"),
+		capabilities:        Vec::new(),
 	}
 }
 

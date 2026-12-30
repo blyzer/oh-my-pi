@@ -2289,6 +2289,20 @@ fn policy_parts(
 	)
 }
 
+/// Refuses a granted directory that is gone or that a link now leads
+/// elsewhere: the user approved the directory, not the name.
+fn verify_granted_directories(granted: &[PathBuf]) -> Result<(), SandboxError> {
+	for path in granted {
+		let refuse = |source| SandboxError::Canonicalize { path: path.clone(), source };
+		if fs::canonicalize(path).map_err(refuse)? != *path || !path.is_dir() {
+			return Err(refuse(io::Error::other(
+				"the granted directory is not the one that was approved any more",
+			)));
+		}
+	}
+	Ok(())
+}
+
 fn policy_parts_with_approved_scope(
 	settings: &SandboxSettings,
 	workspace_root: &Path,
@@ -2443,20 +2457,25 @@ fn policy_parts_with_approved_scope(
 	let mut writable = Vec::new();
 	let mut denied = Vec::new();
 	if settings.mode == ExecSandboxMode::WorkspaceWrite {
-		let mut configured = Vec::with_capacity(3 + settings.writable_roots.len());
-		configured.push((workspace_root.to_path_buf(), true));
-		configured.extend(
-			settings
-				.writable_roots
-				.iter()
-				.map(|root| (PathBuf::from(root.as_str()), true)),
-		);
-		if !settings.exclude_tmpdir {
-			configured.push((std::env::temp_dir(), false));
+		let mut configured =
+			Vec::with_capacity(3 + settings.writable_roots.len() + settings.grant.write.len());
+		if !settings.grant_writes_only {
+			configured.push((workspace_root.to_path_buf(), true));
+			configured.extend(
+				settings
+					.writable_roots
+					.iter()
+					.map(|root| (PathBuf::from(root.as_str()), true)),
+			);
+			if !settings.exclude_tmpdir {
+				configured.push((std::env::temp_dir(), false));
+			}
+			if !settings.exclude_slash_tmp {
+				configured.push((PathBuf::from("/tmp"), false));
+			}
 		}
-		if !settings.exclude_slash_tmp {
-			configured.push((PathBuf::from("/tmp"), false));
-		}
+		verify_granted_directories(&settings.grant.write)?;
+		configured.extend(settings.grant.write.iter().map(|root| (root.clone(), true)));
 
 		let mut roots = Vec::with_capacity(configured.len());
 		for (root, protect_carve_outs) in configured {
@@ -2593,6 +2612,10 @@ fn policy_parts_with_approved_scope(
 				source,
 			})?;
 	}
+
+	// The spec resolved the granted directories itself. What it found must be
+	// what the user saw.
+	verify_granted_directories(&settings.grant.write)?;
 
 	// The rules above name paths, and so does the kernel. Another name that a
 	// denied file has gets a rule of its own.
@@ -2764,6 +2787,7 @@ pub(crate) fn named_locations(
 			.writable_roots
 			.iter()
 			.map(|root| Path::new(root.as_str()))
+			.chain(settings.grant.write.iter().map(PathBuf::as_path))
 			.chain([workspace_root]);
 		write.extend(roots.flat_map(|root| CARVE_OUTS.map(|name| root.join(name))));
 	}

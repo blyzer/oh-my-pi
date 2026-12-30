@@ -72,6 +72,7 @@ fn refused() -> PhaseResult {
 			capability:  Str::new_static("network"),
 			target:      Some(Str::new_static("example.com:443")),
 			enforced_by: Str::new_static("egress-broker"),
+			key:         None,
 		}),
 	}
 }
@@ -389,6 +390,7 @@ impl World {
 			workspace_root:      Str::new_static("/project"),
 			workspace_head:      None,
 			created:             Str::new_static("2026-12-16T00:00:00Z"),
+			capabilities:        Vec::new(),
 		}
 	}
 

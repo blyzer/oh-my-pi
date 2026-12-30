@@ -7,9 +7,10 @@ mod shell;
 pub use async_jobs::AsyncJobSettings;
 pub use sandbox::{
 	EVALGATE_STORE_DIR, ExecSandboxMode, NetworkConfinement, OWNER_RUN_DIR, ProtectedWriteError,
-	SV_SANDBOX_MODE, SV_SANDBOX_NETWORK_MODE, SV_SANDBOX_WRITABLE_ROOTS, SandboxNetworkMode,
-	canonical_protected_location, credential_store_paths, host_protected_write_paths,
-	network_confinement, protected_write_paths, refuse_protected_move, refuse_protected_write,
+	SV_SANDBOX_MODE, SV_SANDBOX_NETWORK_MODE, SV_SANDBOX_WRITABLE_ROOTS, SandboxGrant,
+	SandboxNetworkMode, canonical_protected_location, credential_store_paths,
+	host_protected_write_paths, network_confinement, protected_write_paths, refuse_protected_move,
+	refuse_protected_write,
 };
 pub(crate) use sandbox::{
 	EnvironmentInheritance, ReadMode, SandboxSettings, UnscopedWrites, is_credential_store_path,

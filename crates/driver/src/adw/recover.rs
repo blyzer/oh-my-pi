@@ -226,6 +226,7 @@ fn unproven_pass<'a>(
 					capability:  Str::new_static("isolation"),
 					target:      Some(recorded),
 					enforced_by: Str::new_static("host"),
+					key:         None,
 				},
 			})
 		})

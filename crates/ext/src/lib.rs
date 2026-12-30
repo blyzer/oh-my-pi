@@ -20,6 +20,7 @@ pub mod scheme;
 pub mod scope;
 pub mod trust;
 pub mod upgrade;
+pub mod workflow_capability;
 pub mod workspace_trust;
 
 use omp_core::{Str, sf};

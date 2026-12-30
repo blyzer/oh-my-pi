@@ -160,6 +160,9 @@ pub struct KernelOptions {
 	/// access and no extension egress
 	/// (`omp_tools::roster::SelectedRoster::offline`). Inference still works.
 	pub offline:            bool,
+	/// What the user granted this one session beyond the sandbox settings. It
+	/// needs [`Self::confined`].
+	pub sandbox_grant:      omp_envd::exec_settings::SandboxGrant,
 	/// Disable every project tool while retaining normal inference discovery.
 	pub no_tools:           bool,
 	/// Restrict the registry to these validated stable tool names.
@@ -2797,7 +2800,7 @@ pub async fn compose_kernel(
 	if options.offline {
 		roster = roster.offline();
 	}
-	let bridges = if tools_enabled {
+	let mut bridges = if tools_enabled {
 		omp_envd::RegistryBridges {
 			command_credentials: Some(Arc::new(crate::bridges::CommandCredentials)),
 			search: inference_bridge
@@ -2839,6 +2842,7 @@ pub async fn compose_kernel(
 			..omp_envd::RegistryBridges::default()
 		}
 	};
+	bridges.sandbox_grant.clone_from(&options.sandbox_grant);
 
 	// Control grants come only from the operator's grant records, which native
 	// admission has already applied to the native specs; the specs the caller

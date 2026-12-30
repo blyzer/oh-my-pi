@@ -1714,6 +1714,7 @@ pub(crate) fn production_registry<
 		ask_presenter,
 		content,
 		selected_roster,
+		sandbox_grant: _,
 		config_context,
 		session_device_gate,
 	} = bridges;

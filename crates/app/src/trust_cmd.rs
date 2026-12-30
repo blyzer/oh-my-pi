@@ -46,6 +46,11 @@ fn run_with(
 			.unwrap_or_else(|_| args.path.clone());
 		let agents = GrantsFile::revoke_external_agents(&path, &workspace, args.external.as_deref())
 			.into_diagnostic()?;
+		let capabilities = if args.external.is_none() {
+			GrantsFile::revoke_capabilities(&path, &workspace, None).into_diagnostic()?
+		} else {
+			0
+		};
 		if let Some(workflow) = &args.external {
 			writeln!(
 				out,
@@ -75,7 +80,7 @@ fn run_with(
 			out,
 			"Revoked {}: {} trust rows removed.",
 			args.path.display(),
-			subtree + exact + agents
+			subtree + exact + agents + capabilities
 		)
 		.into_diagnostic()?;
 		return Ok(());
@@ -107,6 +112,7 @@ fn run_with(
 		}
 		.into_diagnostic()?;
 		show_external(&path, &workspace, out)?;
+		show_capabilities(&path, &workspace, out)?;
 		return Ok(());
 	}
 	if args.subtree {
@@ -260,6 +266,40 @@ fn show_external(path: &Path, workspace: &Path, out: &mut impl Write) -> Result<
 			row.granted_at
 		)
 		.into_diagnostic()?;
+	}
+	Ok(())
+}
+
+/// Lists what the user granted the phases of workflows in `workspace`.
+fn show_capabilities(path: &Path, workspace: &Path, out: &mut impl Write) -> Result<()> {
+	let grants = GrantsFile::read(path).into_diagnostic()?;
+	for row in &grants.workflow_grants {
+		if row.text.workspace != workspace {
+			continue;
+		}
+		let current = definition::load(workspace, &row.text.workflow)
+			.is_ok_and(|definition| definition.text_in(workspace) == row.text);
+		writeln!(
+			out,
+			"Workflow `{}` has a grant{}, given {}:",
+			row.text.workflow.escape_debug(),
+			if current {
+				""
+			} else {
+				" that no longer counts (its text has changed since)"
+			},
+			row.granted_at
+		)
+		.into_diagnostic()?;
+		for held in &row.phases {
+			let phase = held.phase.escape_debug();
+			for path in &held.write {
+				writeln!(out, "  phase `{phase}` may write in {}", path.display()).into_diagnostic()?;
+			}
+			for endpoint in &held.network {
+				writeln!(out, "  phase `{phase}` may connect to {endpoint}").into_diagnostic()?;
+			}
+		}
 	}
 	Ok(())
 }

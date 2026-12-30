@@ -53,6 +53,7 @@ fn start(definition: &adw::definition::WorkflowDefinition, root: &Path) -> RunSt
 		workspace_root:      Str::new(root.to_string_lossy().as_ref()),
 		workspace_head:      None,
 		created:             Str::new_static("2026-12-20T00:00:00Z"),
+		capabilities:        Vec::new(),
 	}
 }
 

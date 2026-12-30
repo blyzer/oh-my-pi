@@ -11,6 +11,7 @@
 //! here as observed evidence and go *into* the domain, rather than the domain
 //! reaching out for them.
 
+pub mod capabilities;
 pub mod definition;
 pub mod failpoint;
 pub mod independence;
@@ -798,6 +799,7 @@ fn posture_refusal(error: &PostureError) -> CapabilityRefusal {
 		capability: Str::new_static(capability),
 		target,
 		enforced_by: Str::new_static("host"),
+		key: None,
 	}
 }
 
@@ -1432,6 +1434,7 @@ mod tests {
 			workspace_root:      Str::new_static("/project"),
 			workspace_head:      None,
 			created:             Str::new_static("2026-11-12T00:00:00Z"),
+			capabilities:        Vec::new(),
 		}
 	}
 

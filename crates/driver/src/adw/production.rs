@@ -26,8 +26,8 @@ use omp_contract::posture::{ApprovalMode, effective_approval_mode};
 use omp_core::{Hash32, Str, StrMut, dirs::DataDirError, sf};
 use omp_env::EnvClient;
 use omp_envd::{
-	admission::probe_sandbox,
-	exec_settings::{ExecSandboxMode, NetworkConfinement, network_confinement},
+	admission::{SandboxState, probe_sandbox},
+	exec_settings::{ExecSandboxMode, NetworkConfinement, SV_SANDBOX_MODE, network_confinement},
 };
 use omp_exec::{
 	BackendId, Eligibility, EnvEntry, ExecHost as _, ExecutionBackend, ExecutionError,
@@ -39,6 +39,7 @@ use omp_ext::{
 	claude_plugin::{ClaudeCodeHome, ClaudePlugins},
 	external_agent::WorkflowText,
 	trust::GrantsFileError,
+	workflow_capability::PhaseCapabilities,
 	workspace_trust::{TrustDecision, WorkspaceTrust},
 };
 use omp_journal::runlog::{
@@ -51,6 +52,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::{
 	AdwHost, PhaseResult, PhaseSpec, RefusedCommand, WorkflowDefinition, bounds_network,
+	capabilities::{self, Places, Preflight},
 	independence, needs_isolation,
 	remote::{AdwExecPolicy, AdwRemoteError, SV_EXEC_FALLBACK_LOCAL, SV_EXEC_POLICY, eligible},
 	verdict,
@@ -179,6 +181,10 @@ pub struct ProductionAdwHost {
 	/// The text of the workflow that the preflight showed to the user's
 	/// authorizations. Without it no external agent starts.
 	workflow:                  parking_lot::Mutex<Option<WorkflowText>>,
+	/// What the user granted the run's phases beyond the sandbox settings, for
+	/// that text of the workflow. The grant file is read again before each of
+	/// them starts.
+	capabilities:              Vec<PhaseCapabilities>,
 	/// An inference gateway every model phase's child kernel dials instead of
 	/// composing a production stack. `None` in production; set by tests that
 	/// script the provider.
@@ -214,6 +220,7 @@ impl ProductionAdwHost {
 			verification_policy: parking_lot::Mutex::new(None),
 			dispatched_models: parking_lot::Mutex::new(BTreeMap::new()),
 			workflow: parking_lot::Mutex::new(None),
+			capabilities: Vec::new(),
 			gateway: None,
 		})
 	}
@@ -230,6 +237,86 @@ impl ProductionAdwHost {
 	pub fn with_gateway(mut self, gateway: omp_rpc::GatewayConnection) -> Self {
 		self.gateway = Some(gateway);
 		self
+	}
+
+	/// Runs the phases under what the user granted them ([`Preflight`]). It
+	/// opens nothing that the grant file does not hold too.
+	#[must_use]
+	pub fn with_capabilities(mut self, capabilities: Vec<PhaseCapabilities>) -> Self {
+		self.capabilities = capabilities;
+		self
+	}
+
+	/// What this project may never grant.
+	#[must_use]
+	pub fn places(&self) -> Places {
+		Places::new(&self.root, &self.data_dir, &self.ctx)
+	}
+
+	/// What `phase` was granted, when there is a sandbox to widen for it.
+	fn granted(&self, phase: &Phase) -> Option<&PhaseCapabilities> {
+		if SV_SANDBOX_MODE.get(&self.ctx) == ExecSandboxMode::Off
+			&& SandboxState::Off == probe_sandbox(&self.ctx, &self.root)
+		{
+			return None;
+		}
+		self
+			.capabilities
+			.iter()
+			.find(|held| held.phase.as_str() == phase.name.as_str())
+	}
+
+	/// Why `phase` may not start under what it was granted. Asked for every
+	/// start: the user can take the grant back during a run, and an earlier
+	/// phase can put a link in the way.
+	fn withdrawn(
+		&self,
+		held: &PhaseCapabilities,
+	) -> Result<Option<RefusedCommand>, ProductionError> {
+		let text = self
+			.workflow
+			.lock()
+			.clone()
+			.unwrap_or_else(|| WorkflowText {
+				workspace:       self.root.clone(),
+				workflow:        Str::default(),
+				workflow_digest: Str::default(),
+			});
+		Ok(self.places().admits(&text, &self.capabilities, held)?)
+	}
+
+	/// An environment for one phase alone, under the sandbox settings and
+	/// `held`. The project's daemon has one policy for all its sessions, so a
+	/// phase with a grant cannot share it.
+	async fn granted_environment(
+		&self,
+		held: &PhaseCapabilities,
+	) -> Result<omp_envd::ProjectEnvironment, ProductionError> {
+		let state_dir = omp_env::project_state::directory(&self.data_dir, &self.root)?;
+		fs::create_dir_all(&state_dir)?;
+		let mut options = attach_options(&self.root, &self.ctx, self.workspace_trust.trust());
+		options.bridges.selected_roster = Some(omp_tools::roster::SelectedRoster::confined());
+		options.bridges.sandbox_grant = capabilities::sandbox_grant(held);
+		Ok(omp_envd::ProjectEnvironment::attach(&self.root, &state_dir, options).await?)
+	}
+
+	/// The rejection of a phase whose command was refused, with the key of the
+	/// workflow file that would declare what it lacked.
+	fn refused(
+		&self,
+		binary: &str,
+		refusal: &omp_exec::Refusal,
+		stdout: &[u8],
+		stderr: &[u8],
+	) -> PhaseResult {
+		let mut result = refused(binary, refusal, stdout, stderr);
+		if let Some(key) = self.places().key(refusal) {
+			result.feedback = sf!("{}\n{}", crate::refusal::declare(&key), result.feedback);
+			if let Some(refusal) = result.refusal.as_mut() {
+				refusal.key = Some(key);
+			}
+		}
+		result
 	}
 
 	/// Overrides the operator's execution policy for this process only.
@@ -290,6 +377,7 @@ impl ProductionAdwHost {
 		&self,
 		prompt: Str,
 		phase: &Phase,
+		held: Option<&PhaseCapabilities>,
 		cancel: &CancellationToken,
 	) -> Result<(Str, Option<Str>), ProductionError> {
 		let (model, model_override) = self.model_phase_selector_for(phase.kind);
@@ -299,8 +387,9 @@ impl ProductionAdwHost {
 			compose_kernel(&self.data_dir, &self.root, model, Arc::clone(&self.ctx), KernelOptions {
 				gateway: self.gateway.clone(),
 				no_tools: self.gateway.is_some(),
-				confined: needs_isolation(phase.requires),
+				confined: needs_isolation(phase.requires) || held.is_some(),
 				offline: bounds_network(phase.requires),
+				sandbox_grant: held.map(capabilities::sandbox_grant).unwrap_or_default(),
 				..child_kernel_options(&self.workspace_trust, model_override)
 			})
 			.await?;
@@ -320,8 +409,16 @@ impl ProductionAdwHost {
 
 	/// Whether `command` of a phase goes to the remote runner. omp verifies
 	/// nothing there, so a phase that requires isolation stays on this machine
-	/// wherever the policy leaves a choice.
+	/// wherever the policy leaves a choice. A phase with a grant always stays:
+	/// the grant widens the sandbox here and nothing elsewhere.
 	fn goes_remote(&self, phase: &Phase, binary: &str, args: &[Str]) -> bool {
+		if self
+			.capabilities
+			.iter()
+			.any(|held| held.phase.as_str() == phase.name.as_str())
+		{
+			return false;
+		}
 		match self.exec_policy() {
 			AdwExecPolicy::RemoteOnly => eligible(binary, args),
 			AdwExecPolicy::RemotePreferred => {
@@ -481,6 +578,25 @@ impl ProductionAdwHost {
 		self.model_phase_selector()
 	}
 
+	/// The run's posture, with what `held` adds to it.
+	fn granted_posture(&self, held: Option<&PhaseCapabilities>) -> Result<Posture, ProductionError> {
+		let mut posture = self.posture()?;
+		let Some(held) = held else {
+			return Ok(posture);
+		};
+		if held.write.iter().any(|path| !path.starts_with(&self.root)) {
+			// No scope means "the workspace and one more directory". The looser
+			// one is the claim that holds.
+			posture.write = WriteScope::Unconfined;
+		} else if !held.write.is_empty() {
+			posture.write = posture.write.max(WriteScope::WorkspaceWrite);
+		}
+		if !held.network.is_empty() {
+			posture.network = posture.network.max(NetworkScope::Scoped);
+		}
+		Ok(posture)
+	}
+
 	async fn run_command(
 		&self,
 		phase: &Phase,
@@ -489,6 +605,12 @@ impl ProductionAdwHost {
 		cwd: Option<&str>,
 		cancel: &CancellationToken,
 	) -> Result<PhaseResult, ProductionError> {
+		let held = self.granted(phase);
+		if let Some(held) = held
+			&& let Some(refused) = self.withdrawn(held)?
+		{
+			return Ok(unstarted(refused));
+		}
 		let policy = self.exec_policy();
 		// Remote-only: eligible phases must go remote; LocalRequired phases cannot.
 		// Remote-preferred: eligible phases go remote first; on a fallback-eligible
@@ -524,14 +646,21 @@ impl ProductionAdwHost {
 			.resolver
 			.resolve(&[binary])
 			.ok_or_else(|| ProductionError::UnresolvedBinary { binary: Str::new(binary) })?;
-		let environment = self.environment_owner().await?;
+		let private;
+		let environment = match held {
+			Some(held) => {
+				private = self.granted_environment(held).await?;
+				&private
+			},
+			None => self.environment_owner().await?,
+		};
 		let platform = local_platform();
 		let backend = LocalBackend::new(LocalConfig {
 			id: BackendId::new_static("local"),
 			root: self.root.clone(),
 			host: environment.exec_host(),
 			platform,
-			enforced: self.posture()?,
+			enforced: self.granted_posture(held)?,
 		});
 		let mut argv = Vec::with_capacity(args.len() + 1);
 		argv.push(Str::new(resolved.to_string_lossy()));
@@ -560,7 +689,7 @@ impl ProductionAdwHost {
 		let mut run = match backend.start(request).await {
 			Ok(run) => run,
 			Err(ExecutionError::Refused { refusal }) => {
-				return Ok(refused(binary, &refusal, b"", b""));
+				return Ok(self.refused(binary, &refusal, b"", b""));
 			},
 			Err(error) if matches!(&error, ExecutionError::Infrastructure { .. }) => {
 				// The command never started, so this is not a sandbox denial: name the
@@ -642,6 +771,15 @@ impl ProductionAdwHost {
 						StrMut::new(format!("`{binary}` ended with {:?}\n", result.outcome));
 					feedback.push_str(&String::from_utf8_lossy(&stdout));
 					feedback.push_str(&String::from_utf8_lossy(&stderr));
+					if let Some(key) = [&stderr, &stdout]
+						.into_iter()
+						.find_map(|output| omp_exec_local::reported_refusal(output))
+						.and_then(|path| self.places().write_key(Path::new(path)))
+					{
+						feedback.push_str("If it is right: ");
+						feedback.push_str(&crate::refusal::declare(&key));
+						feedback.push_str("\n");
+					}
 					return Ok(PhaseResult {
 						accepted:     false,
 						feedback:     feedback.freeze(),
@@ -656,7 +794,7 @@ impl ProductionAdwHost {
 					});
 				},
 				Some(ExecutionEvent::Settled(Err(ExecutionError::Refused { refusal }))) => {
-					return Ok(refused(binary, &refusal, &stdout, &stderr));
+					return Ok(self.refused(binary, &refusal, &stdout, &stderr));
 				},
 				Some(ExecutionEvent::Settled(Err(error))) => {
 					return Err(ProductionError::Execution(error));
@@ -669,6 +807,22 @@ impl ProductionAdwHost {
 				},
 			}
 		}
+	}
+}
+
+/// The rejection of a phase that its host did not start.
+fn unstarted(refused: RefusedCommand) -> PhaseResult {
+	PhaseResult {
+		accepted:     false,
+		feedback:     refused.text,
+		verdict:      None,
+		independent:  None,
+		independence: None,
+		reason:       None,
+		criteria:     None,
+		confidence:   None,
+		probability:  None,
+		refusal:      Some(refused.refusal),
 	}
 }
 
@@ -749,13 +903,13 @@ impl AdwHost for ProductionAdwHost {
 		&self.root
 	}
 
-	fn phase_posture(&self, _phase: &Phase, spec: &PhaseSpec) -> Result<Posture, Self::Error> {
+	fn phase_posture(&self, phase: &Phase, spec: &PhaseSpec) -> Result<Posture, Self::Error> {
 		if matches!(spec, PhaseSpec::Verification(_)) {
 			return Ok(native_verification_posture(&self.root)?);
 		}
 		if let PhaseSpec::Command { binary, args, .. } = spec
 			&& self.exec_policy() == AdwExecPolicy::RemoteOnly
-			&& eligible(binary, args)
+			&& self.goes_remote(phase, binary, args)
 		{
 			return Ok(REMOTE_POSTURE);
 		}
@@ -767,7 +921,7 @@ impl AdwHost for ProductionAdwHost {
 				approval: ApprovalScope::Yolo,
 			});
 		}
-		self.posture()
+		self.granted_posture(self.granted(phase))
 	}
 
 	async fn confinement(
@@ -798,7 +952,7 @@ impl AdwHost for ProductionAdwHost {
 					return Ok(Confinement::UnverifiedExternal);
 				}
 				let confined = self.posture()?.write != WriteScope::Unconfined;
-				if confined && !needs_isolation(phase.requires) {
+				if confined && !needs_isolation(phase.requires) && self.granted(phase).is_none() {
 					// Such a phase keeps its MCP servers and the like, which run
 					// outside the sandbox (`run_child`).
 					return Ok(Confinement::PartlyConfined);
@@ -928,6 +1082,33 @@ impl AdwHost for ProductionAdwHost {
 			return Ok(self
 				.authorize(&registry, &ExecutorId::new(executor.as_str()))?
 				.err());
+		}
+		if !definition.needs(&phase.name).is_empty() {
+			if !self.workspace_trusted() {
+				// Trust in the project is necessary for a grant, not a part of it.
+				return Err(ProductionError::UntrustedWorkspace);
+			}
+			let places = self.places();
+			let preflight = Preflight { definition, places: &places };
+			if let Some(refused) = preflight.check(phase, &self.capabilities)? {
+				return Ok(Some(refused));
+			}
+		}
+		if let Some(held) = self.granted(phase) {
+			// Without a sandbox the environment below would not open at all.
+			let shared = self.environment_owner().await?.exec_host();
+			let refusal = match shared.command_refusal() {
+				Some(refusal) => Some(refusal),
+				None => self
+					.granted_environment(held)
+					.await?
+					.exec_host()
+					.command_refusal(),
+			};
+			return Ok(refusal.map(|refusal| RefusedCommand {
+				refusal: crate::refusal::record(&refusal),
+				text:    crate::refusal::explain(phase.name.as_str(), &refusal, b"", b""),
+			}));
 		}
 		let PhaseSpec::Command { binary, args, .. } = spec else {
 			return Ok(None);
@@ -1064,7 +1245,15 @@ impl AdwHost for ProductionAdwHost {
 						}
 					},
 					// `native` names the same path (ADR 0052 D5).
-					None => self.run_child(prompt, phase, cancel).await?,
+					None => {
+						let held = self.granted(phase);
+						if let Some(held) = held
+							&& let Some(refused) = self.withdrawn(held)?
+						{
+							return Ok(unstarted(refused));
+						}
+						Box::pin(self.run_child(prompt, phase, held, cancel)).await?
+					},
 				};
 				let judge_model = dispatched.clone();
 				match dispatched {
