@@ -28,7 +28,7 @@ async def body(**args):
     return {"answer": args["value"]}
 @omp.hook("extension_activate")
 async def activate(event, ctx):
-    await parent.mount_many(MountSpec(subpath="echo", body=body,
+    await parent.mount_many(MountSpec(subpath="echo", body=body, summary="Echo the value back",
         schema={"type":"object", "properties":{"value":{"type":"integer"}}, "required":["value"]}))
 @omp.hook("tool_call", phase=omp.HookPhase.REVIEW)
 def guard(event, ctx):
@@ -47,7 +47,8 @@ async def launch(value: int):
 "#,
 	&["launch"],
 )
-.trusting();
+.trusting()
+.declaring_parents(&[("live", "live", 1)]);
 async fn call(client: &EnvClient, id: &str, args: Value) -> Result<Value> {
 	let mut call = within(
 		"open live guarded call",

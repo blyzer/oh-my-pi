@@ -28,6 +28,7 @@ pub struct PythonExtension {
 	module:      &'static str,
 	source:      &'static str,
 	tools:       &'static [&'static str],
+	parents:     &'static [(&'static str, &'static str, u16)],
 	hooks:       &'static [&'static str],
 	trusted:     bool,
 	data_grants: &'static [&'static str],
@@ -46,7 +47,7 @@ impl PythonExtension {
 		source: &'static str,
 		tools: &'static [&'static str],
 	) -> Self {
-		Self { module, source, tools, hooks: &[], trusted: false, data_grants: &[] }
+		Self { module, source, tools, parents: &[], hooks: &[], trusted: false, data_grants: &[] }
 	}
 
 	/// Lets the module publish hooks its manifest does not declare, as an
@@ -60,6 +61,16 @@ impl PythonExtension {
 	/// failure class `fail-closed`.
 	pub const fn declaring_guards(mut self, hooks: &'static [&'static str]) -> Self {
 		self.hooks = hooks;
+		self
+	}
+
+	/// Declares dynamic device parents (`omp.devices.parent`) in the manifest,
+	/// each as `(name, family, rev)`, so their leaves can be mounted at runtime.
+	pub const fn declaring_parents(
+		mut self,
+		parents: &'static [(&'static str, &'static str, u16)],
+	) -> Self {
+		self.parents = parents;
 		self
 	}
 
@@ -91,11 +102,17 @@ impl PythonExtension {
 			key.tier().clone(),
 			1,
 		);
-		let keys: Vec<ToolDeclarationKey> = self
+		let mut keys: Vec<ToolDeclarationKey> = self
 			.tools
 			.iter()
 			.map(|name| ToolDeclarationKey::new(*name, self.module, 1))
 			.collect();
+		keys.extend(
+			self
+				.parents
+				.iter()
+				.map(|&(name, family, rev)| ToolDeclarationKey::new(name, family, rev)),
+		);
 		let declarations: Vec<StaticDeclaration> = keys
 			.iter()
 			.map(|tool| {
