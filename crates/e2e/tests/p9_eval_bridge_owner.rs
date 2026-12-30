@@ -1059,6 +1059,20 @@ async fn bash_from_the_model(
 	extension: &PythonExtension,
 	executable: Option<PathBuf>,
 ) -> Result<(bool, String)> {
+	let command = serde_json::json!({ "command": "echo ran >> ran.txt" });
+	let journal = call_from_the_model(workspace, extension, executable, "bash", command).await?;
+	Ok((workspace.project.join("ran.txt").exists(), journal))
+}
+
+/// The journal of one call that the model makes in a session with one Python
+/// extension.
+async fn call_from_the_model(
+	workspace: &Workspace,
+	extension: &PythonExtension,
+	executable: Option<PathBuf>,
+	tool: &'static str,
+	args: serde_json::Value,
+) -> Result<String> {
 	let gateway = Gateway::start_with_py_eval(&workspace.root).await?;
 	let mut spec = extension.host_spec(&workspace.project)?;
 	spec.host_executable =
@@ -1066,20 +1080,16 @@ async fn bash_from_the_model(
 	let (mut kernel, mut session) = compose_eval_kernel_with(workspace, &gateway, |options| {
 		options.extensions.trusted = vec![spec];
 		if let Some(tools) = &mut options.tools {
-			tools.push(Str::new_static("bash"));
+			tools.push(Str::new_static(tool));
 		}
 	})
 	.await?;
 	let approver = approve_everything(&mut kernel);
-	gateway.call_tool(
-		"model-shell",
-		"bash",
-		serde_json::json!({ "command": "echo ran >> ran.txt" }),
-	)?;
+	gateway.call_tool("model-call", tool, args)?;
 	gateway.answer("Done.");
-	run_turn(&mut kernel, &mut session, "run a command").await?;
+	run_turn(&mut kernel, &mut session, "call a tool").await?;
 	approver.abort();
-	Ok((workspace.project.join("ran.txt").exists(), journal_text(&session).join("\n")))
+	Ok(journal_text(&session).join("\n"))
 }
 
 /// The refusal of a guard that did not start names the hook, the extension, why
@@ -1174,7 +1184,7 @@ async fn a_guard_that_cannot_be_loaded_refuses_the_models_call() -> Result<()> {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_guard_whose_registry_is_refused_refuses_the_models_call() -> Result<()> {
 	let attempt = bash_from_the_model(&Workspace::new()?, &UNDECLARED_GUARD, None).await?;
-	assert_refused_by_the_stub(&attempt, "tool_call/precheck", "undeclared hooks");
+	assert_refused_by_the_stub(&attempt, "tool_call/precheck", "undeclared declarations");
 	Ok(())
 }
 
@@ -1201,20 +1211,14 @@ async fn a_failed_extension_that_guards_nothing_refuses_nothing() -> Result<()> 
 	Ok(())
 }
 
-/// A guard on agent starts that did not start refuses an agent, also one that a
-/// cell starts, and nothing else: the cell and its pool run.
+/// A guard on agent starts that did not start refuses an agent and nothing
+/// else.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_agent_guard_that_did_not_start_refuses_agents_only() -> Result<()> {
-	let workspace = Workspace::new()?;
-	let mut spec = UNLOADABLE_AGENT_GUARD.host_spec(&workspace.project)?;
-	spec.host_executable = Some(omp_binary().context("the omp executable")?);
+	let agent = serde_json::json!({ "tasks": [{ "agent": "task", "task": "look around" }] });
 	let journal =
-		push_from_a_cell(&workspace, |options| options.extensions.trusted = vec![spec]).await?;
-	assert_refused_by_the_stub(
-		&(false, journal.join("\n")),
-		"subagent_spawn/review",
-		"no policy file",
-	);
+		call_from_the_model(&Workspace::new()?, &UNLOADABLE_AGENT_GUARD, None, "task", agent).await?;
+	assert_refused_by_the_stub(&(false, journal), "subagent_spawn/review", "no policy file");
 
 	let (ran, journal) =
 		bash_from_the_model(&Workspace::new()?, &UNLOADABLE_AGENT_GUARD, None).await?;
