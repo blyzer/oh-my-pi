@@ -857,6 +857,10 @@ pub fn sandbox_grant(
 			.chain(caches.iter().map(|(_, path)| path.clone()))
 			.chain(private.map(Path::to_path_buf))
 			.collect(),
+		read_deny: private.into_iter().flat_map(|path| {
+			let parent = path.parent().expect("private phase directory");
+			[parent.join("left"), parent.join("checked")]
+		}).collect(),
 		network: held
 			.network
 			.iter()

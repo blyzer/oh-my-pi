@@ -491,6 +491,47 @@ fn the_program_cannot_hide_a_change_from_git() {
 	);
 }
 
+/// Every component is opened without following links, including components
+/// above the file. The phase must not trick an unsandboxed copy into reading
+/// a file outside its private Git directory.
+#[test]
+fn snapshot_never_follows_links_in_parent_directories() {
+	let fixture = Fixture::new();
+	let private = fixture.private();
+	let secret = fixture.base.join("outside");
+	fs::create_dir_all(&secret).expect("secret directory");
+	fs::write(secret.join("main"), format!("{}\n", git(&fixture.root, &["rev-parse", "HEAD"]))).expect("secret");
+	let refs = private.directory().join("refs/heads");
+	fs::remove_dir_all(&refs).expect("phase refs");
+	std::os::unix::fs::symlink(&secret, &refs).expect("parent link");
+	let refused = private.import().expect_err("link in parent");
+	assert!(refused.to_string().contains("cannot be used"), "{refused}");
+	let copied = private.top.join("left/refs/heads/main");
+	assert!(!copied.exists(), "outside data entered snapshot");
+}
+
+#[test]
+fn new_refs_cannot_alias_existing_names_or_their_parents() {
+	for (old, new) in [("v1", "V1"), ("É/x", "e\u{301}/y"), ("ß", "ss"), ("Σ", "ς")] {
+		let fixture = Fixture::new();
+		git(&fixture.root, &["tag", old]);
+		git(&fixture.root, &["pack-refs", "--all"]);
+		let private = fixture.private();
+		inside(&private, &["commit", "-q", "--allow-empty", "-m", "new"]);
+		// Direct text avoids filesystem-specific Git name checks in the fixture.
+		let tip = inside(&private, &["rev-parse", "HEAD"]);
+		let packed = private.directory().join("packed-refs");
+		use std::io::Write as _;
+		writeln!(fs::OpenOptions::new().append(true).open(packed).expect("refs"), "{tip} refs/tags/{new}").expect("new ref");
+		let refused = private.import().expect_err("alias").to_string();
+		assert!(refused.contains("collides"), "{old}/{new}: {refused}");
+	}
+	let fixture = Fixture::new();
+	let private = fixture.private();
+	inside(&private, &["tag", "distinct"]);
+	private.import().expect("control: distinct tag");
+}
+
 /// What the user did in the meantime is not overwritten.
 #[test]
 fn work_of_the_user_in_the_meantime_wins() {

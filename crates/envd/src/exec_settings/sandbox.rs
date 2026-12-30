@@ -444,6 +444,8 @@ pub struct SandboxGrant {
 	/// Variables that lead a tool to its granted directory. They replace what
 	/// the user's environment or settings say.
 	pub env:     Vec<(Str, Str)>,
+	/// Host-only snapshot/check areas of a phase.
+	pub read_deny: Vec<PathBuf>,
 }
 
 impl SandboxGrant {
@@ -567,6 +569,7 @@ impl SandboxSettings {
 		}
 		self.explicit = true;
 		self.env_set.extend(grant.env.iter().cloned());
+		self.read_deny.extend(grant.read_deny.iter().map(|p| Str::from(p.to_string_lossy())));
 		self.grant = grant;
 	}
 

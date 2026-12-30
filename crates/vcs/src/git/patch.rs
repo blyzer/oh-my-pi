@@ -1776,7 +1776,7 @@ const fn is_hfs_ignorable(c: char) -> bool {
 /// leave the comparison key, or `link -> .git` and a later
 /// `l\u{200c}ink/config` are one entry on disk and two distinct keys here —
 /// the link is written first and the content write follows it into the store.
-fn normalize_repo_path(rel: &str) -> String {
+pub(super) fn normalize_repo_path(rel: &str) -> String {
 	let mut normalized = String::with_capacity(rel.len());
 	for segment in rel
 		.split(['/', '\\'])

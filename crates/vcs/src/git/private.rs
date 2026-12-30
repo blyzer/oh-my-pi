@@ -323,7 +323,7 @@ impl PrivateRepo {
 		}
 		let path = checked.join("HEAD");
 		fs::write(&path, head_text(&self.head)).map_err(at(&path))?;
-		copy_left(&self.directory(), &left)?;
+		copy_snapshot::snapshot(&self.directory(), &left)?;
 
 		let head = read_head(&left)?;
 		let left = open(&left)?;
@@ -410,6 +410,21 @@ impl PrivateRepo {
 			}
 			if name.split('/').any(|part| part.starts_with('-')) {
 				return refuse("looks like an option to git");
+			}
+			if !self.refs.contains_key(name) {
+				let mut prefixes = BTreeMap::new();
+				for other in self.refs.keys().chain(now.keys()) {
+					let mut prefix = other.as_str();
+					loop {
+						let key = super::patch::normalize_repo_path(prefix);
+						if let Some(previous) = prefixes.insert(key, prefix)
+							&& previous != prefix {
+							return refuse("collides with another ref after case folding or Unicode normalization");
+						}
+						let Some((parent, _)) = prefix.rsplit_once('/') else { break };
+						prefix = parent;
+					}
+				}
 			}
 			changed.insert(name.clone(), *id);
 		}
@@ -1080,6 +1095,9 @@ fn copy(from: &Path, to: &Path) -> Result<bool> {
 	io::copy(&mut file.take(entry.len()), &mut target).map_err(at(to))?;
 	Ok(true)
 }
+
+#[path = "private_copy.rs"]
+mod copy_snapshot;
 
 #[cfg(all(test, unix))]
 #[path = "private_tests.rs"]
