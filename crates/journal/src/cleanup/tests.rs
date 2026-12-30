@@ -714,6 +714,73 @@ fn a_linked_runs_directory_is_not_cleaned() {
 	assert_eq!(run.objects(), 0, "control: under its own name it is");
 }
 
+/// The open itself refuses links, not just the metadata check before it.
+#[cfg(unix)]
+#[test]
+fn directory_opens_never_follow_links() {
+	let root = tempfile::tempdir().expect("root");
+	fs::create_dir(root.path().join("real")).expect("directory");
+	std::os::unix::fs::symlink("real", root.path().join("link")).expect("link");
+	assert!(open_runs(&root.path().join("link")).is_err());
+	let parent = open_runs(root.path()).expect("parent");
+	assert!(open_child(&parent, Path::new("link")).is_err());
+	assert!(open_child(&parent, Path::new("real")).is_ok(), "control");
+}
+
+/// Even a replacement after the inventory and after the directory was opened
+/// cannot redirect deletion to another directory.
+#[cfg(unix)]
+#[test]
+fn a_directory_replaced_during_deletion_cannot_redirect_it() {
+	use std::cell::RefCell;
+	thread_local! {
+		static SWAP: RefCell<Option<(PathBuf, PathBuf, PathBuf)>> = const { RefCell::new(None) };
+	}
+	fn remove(parent: &Dir, name: &Path) -> io::Result<()> {
+		SWAP.with(|swap| {
+			if let Some((live, moved, target)) = swap.borrow_mut().take() {
+				fs::rename(&live, moved)?;
+				std::os::unix::fs::symlink(target, live)?;
+			}
+			parent.remove_file(name)
+		})
+	}
+	let run = Stored::new();
+	let blobs = run.path(STORE_EXTENSION).join("blobs");
+	let shard = fs::read_dir(&blobs)
+		.expect("shards")
+		.next()
+		.expect("shard")
+		.expect("entry")
+		.path();
+	let leaf = fs::read_dir(&shard)
+		.expect("second shard")
+		.next()
+		.expect("second shard")
+		.expect("entry")
+		.path();
+	let target = tempfile::tempdir().expect("target");
+	for entry in fs::read_dir(&leaf).expect("objects") {
+		let entry = entry.expect("object");
+		fs::write(target.path().join(entry.file_name()), b"the user's file").expect("target file");
+	}
+	let before = fs::read_dir(target.path()).expect("target").count();
+	assert_ne!(before, 0, "a path-based deletion would find a matching name");
+	SWAP.with(|swap| {
+		*swap.borrow_mut() = Some((leaf.clone(), run.dir.path().join("moved"), target.path().into()));
+	});
+	let cleaner = Cleaner { remove, ..run.at(run.limit) };
+	cleaner.pass().expect("pass");
+	assert!(leaf.is_symlink(), "the swap happened");
+	let after = fs::read_dir(target.path()).expect("target");
+	let mut found = 0;
+	for entry in after {
+		assert_eq!(fs::read(entry.expect("file").path()).expect("target bytes"), b"the user's file");
+		found += 1;
+	}
+	assert_eq!(found, before);
+}
+
 /// A run with nothing left is not looked at again: neither its journal nor its
 /// lock.
 #[test]

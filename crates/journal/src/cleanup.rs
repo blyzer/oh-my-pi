@@ -22,10 +22,9 @@ use std::{
 	path::{Path, PathBuf},
 };
 
-use cap_std::{
-	ambient_authority,
-	fs::{Dir, Metadata},
-};
+#[cfg(not(unix))]
+use cap_std::ambient_authority;
+use cap_std::fs::{Dir, Metadata};
 use omp_core::{Hash32, Str, Ulid};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -1266,7 +1265,7 @@ impl Files<'_> {
 			Err(error) => return Err(error),
 			Ok(_) => {},
 		}
-		let runs = Dir::open_ambient_dir(self.runs, ambient_authority())?;
+		let runs = open_runs(self.runs)?;
 		let name = format!("{}.{STORE_EXTENSION}", self.run);
 		let Some(store) = enter(&runs, name.as_ref(), visit)? else {
 			return Ok(());
@@ -1312,13 +1311,45 @@ fn enter(parent: &Dir, name: &Path, visit: &mut Visit<'_>) -> io::Result<Option<
 		}
 		return Ok(None);
 	}
-	let directory = parent.open_dir(name)?;
-	// The open could have followed a link that came after the look. Then it is
-	// another directory.
+	let directory = open_child(parent, name)?;
+	// Refuse a directory replaced between the metadata check and the open.
 	if !is_same(&seen, &directory.dir_metadata()?) {
 		return Err(io::Error::other("a directory of the evidence store was replaced"));
 	}
 	Ok(Some(directory))
+}
+
+/// Opens the runs directory without following a final link, also when one is
+/// installed after the metadata check.
+#[cfg(unix)]
+fn open_runs(path: &Path) -> io::Result<Dir> {
+	use std::os::unix::fs::OpenOptionsExt as _;
+	let file = fs::OpenOptions::new()
+		.read(true)
+		.custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+		.open(path)?;
+	Ok(Dir::from_std_file(file))
+}
+
+#[cfg(not(unix))]
+fn open_runs(path: &Path) -> io::Result<Dir> {
+	Dir::open_ambient_dir(path, ambient_authority())
+}
+
+/// Opens one child relative to its parent handle, without following a link.
+#[cfg(unix)]
+fn open_child(parent: &Dir, name: &Path) -> io::Result<Dir> {
+	use cap_std::fs::OpenOptionsExt as _;
+	let mut options = cap_std::fs::OpenOptions::new();
+	options
+		.read(true)
+		.custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW);
+	Ok(Dir::from_std_file(parent.open_with(name, &options)?.into_std()))
+}
+
+#[cfg(not(unix))]
+fn open_child(parent: &Dir, name: &Path) -> io::Result<Dir> {
+	parent.open_dir(name)
 }
 
 #[cfg(unix)]
