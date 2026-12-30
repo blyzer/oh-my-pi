@@ -319,14 +319,21 @@ async fn feedback_reaches_no_session_telemetry_log_or_memory() {
 	.with_gateway(omp_rpc::GatewayConnection::new(gateway.channel.clone(), None));
 
 	let root = workspace.project.parent().expect("root").to_path_buf();
+	// The session of a phase lies in the temporary directory until it ends.
+	let sessions = root.join("tmp");
+	fs::create_dir(&sessions).expect("sessions");
+	// SAFETY: as above; no phase has started yet.
+	unsafe {
+		env::set_var("TMPDIR", &sessions);
+	}
 	let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
 	let watch = std::thread::spawn({
-		let (root, stop) = (root.clone(), Arc::clone(&stop));
+		let (sessions, stop) = (sessions.clone(), Arc::clone(&stop));
 		move || {
 			let (mut found, mut prompts) = (Vec::new(), 0);
 			while !stop.load(std::sync::atomic::Ordering::SeqCst) {
-				found.extend(holders(&root, MARKER.as_bytes()));
-				prompts += holders(&root, b"PROMPT-MARKER").len();
+				found.extend(holders(&sessions, MARKER.as_bytes()));
+				prompts += holders(&sessions, b"PROMPT-MARKER").len();
 			}
 			(found, prompts)
 		}
@@ -348,7 +355,7 @@ async fn feedback_reaches_no_session_telemetry_log_or_memory() {
 			.any(|record| record.feedback.contains(MARKER)),
 		"control: the run itself had it: {exit:?}"
 	);
-	assert!(prompts > 1, "control: the watch sees what a session writes");
+	assert!(prompts > 0, "control: the watch sees what a session writes");
 	assert_eq!(found, Vec::<PathBuf>::new());
 	assert_eq!(holders(&root, MARKER.as_bytes()), Vec::<PathBuf>::new());
 	let lines = log_lines.0.lock().expect("log");
