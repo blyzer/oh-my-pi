@@ -15,7 +15,9 @@ Revision 5 (2026-12-27). Section 5.1a now holds the evidence on I-8, with I-3 an
 
 Revision 8 (2026-12-29). The owner answered the retention questions of ADR 0053, and this file disagreed with his answers. On his instruction it is brought into line with ADR 0053 at commit `e8fcd76171`. Section 2c quotes his words, section 17 lists each disagreement, and section 16 lists what still needs a decision. This revision chooses nothing that his words leave open. It is not an approval, and no reviewer has read it.
 
-Revision 9 (2026-12-29). The owner answered RF-10: approvals stay disabled until this corrected design "has passed independent review". Section 2d quotes him, says where this file conflicts with his words, and what that changes. The independent review has not been made. This design is neither reviewed in its present form nor approved.
+Revision 11 (2026-12-29). An independent review by another model provider read revision 10 as a whole (commit `c02070e713`, every line) and gave the verdict **FAIL**: 6 P1 and 2 P2. Section 17 holds each finding with its verdict and its change. This revision answers it and has had no review. It needs a second independent review, and it is not approved.
+
+Revision 9 (2026-12-29). The owner answered RF-10: approvals stay disabled until this corrected design "has passed independent review". Section 2d quotes him, says where this file conflicts with his words, and what that changes. The independent review had not been made then.
 
 ## Exposure in today's code
 
@@ -32,7 +34,7 @@ This is independent of overrides. It existed until S1 (`2d2b412828`), which clos
 - ADR 0053 was being edited by another author in the working tree during this pass, and its lines moved once between two reads. Each ADR citation therefore names its label or section; the line number (`0053:N`) is that of the working tree at the last check. The numbers moved five times during this work and will move again; the label is the reference.
 - Revision 8 cites ADR 0053 by section and item only. The older line numbers (`0053:N`) are out of date. Sections 3 and 4 describe the tree of 2026-12-27 before S1 and S3a; where they say that `<data>/adw` is not in the protected set, S1 has changed that.
 - Method: code reading. No test of the repository was run and nothing was compiled locally, so each statement about behaviour is a reading of the cited lines, not an observed result. The one exception is section 5.1a, which reports three throwaway probes and says which statements they support. Section 15 lists what was not traced.
-- One author. A fresh-context reviewer read revision 1; nobody has reviewed revisions 2 and 3. Platform facts from outside the repository are marked "external" and listed in section 19.
+- One author. A fresh-context reviewer read revision 1; nobody reviewed revisions 2 to 9 as a whole; a reader of another provider read revision 10 and failed it (section 17); nobody has read revision 11. Platform facts from outside the repository are marked "external" and listed in section 19.
 
 ## 2. What ADR 0053 asks of this design
 
@@ -214,7 +216,9 @@ The contract names what a boundary must guarantee for one execution path. It doe
 | I-9 | The path can read neither the per-run evidence store nor the key of that store, and cannot ask a key provider for it (added in revision 8, from ADR 0053 D6-G13 item 11, "Access-controlled"). | The store and its key are read-denied or absent from the path's view; `IpcRestrict` keeps the path from the user bus, where the Linux Secret Service answers. Reads of `<data>/adw` are not refused today; Slice C of ADR 0053 has to add that. |
 | I-7 | Fail closed: a missing capability, a caveat on a required capability, an unknown backend or an unproven combination gives `Unresolved`. | The host check (10.5) |
 
-**Proven.** A combination (operating system, architecture, backend) is proven when the negative tests of section 12 passed live on it, in a recorded run, and a code change that cites that run adds the combination to a table compiled into the host. The table is not a setting. This follows the closed-enum rule that the tree uses for executors (`crates/driver/src/delegated_host.rs:23`). ARM64 and AMD64 are separate rows. The seccomp filter is compiled for the architecture of the running build (`crates/sandbox/src/backends/landlock.rs:523`, `:622`); no run on either architecture was made here.
+**Proven.** A combination (operating system, architecture, backend, launch route) is proven when the negative tests of section 12 passed live on it, in a recorded run, and a code change that cites that run adds the combination to a table compiled into the host. The table is not a setting. This follows the closed-enum rule that the tree uses for executors (`crates/driver/src/delegated_host.rs:23`). ARM64 and AMD64 are separate rows. The seccomp filter is compiled for the architecture of the running build (`crates/sandbox/src/backends/landlock.rs:523`, `:622`); no run on either architecture was made here.
+
+The launch route is a part of the key since revision 11 (review, finding 8). A route is one place in the code that starts a process of the run: the command phase, the shell tool, the other commands of `envd`, the extension host, the verification runner, a guest adapter. Each builds its own command and seals its own descriptors, so a probe of one proves nothing about another. Proven routes today: none, because no table exists. Probed are the command phase, the shell tool and the extension host (5.1a, table of 2026-12-29). Not probed are the verification runner and every guest route; the guest route is not designed (5.3). A route that is not in the table gives `Unresolved`.
 
 The host records what it configured, not what the path reports about itself.
 
@@ -258,7 +262,7 @@ Two more changes close the gap behind the defect. The local backend checks a pha
 | Bubblewrap, ARM64 | The same, with `process_vm_*` shown at the filter only and `TIOCSTI` not shown. |
 | Seatbelt | Not met: the kept terminal; `ptrace` has no proof of its own; the backend claims neither capability. Ineligible. |
 
-**What is left, and which slice it needs.** The request and the record of `proc.isolate` and `tty.detach` on the ADW route belong to the rest of S3 and to the dispatch record of S2; neither has a go-ahead. The real signing component comes with S4; the probe used a stand-in. No slice covers the Seatbelt terminal rule. Not probed: the verification phase, a delegated executor (S9), a remote executor (S11), a process with root or `CAP_SYS_PTRACE`, and a descriptor that another thread opens between the seal and the exec.
+**What is left, and which slice it needs.** The request and the record of `proc.isolate` and `tty.detach` on the ADW route belong to the rest of S3 and to the dispatch record of S2; neither has a go-ahead. The real signing component comes with S4; the probe used a stand-in. No slice covers the Seatbelt terminal rule. Not probed: the verification phase, a delegated executor (S9), a remote executor (S11), and a process with root or `CAP_SYS_PTRACE`. (Revision 11: this list also named a descriptor that another thread opens between the seal and the exec. By source that cannot reach the child. The seal is a `pre_exec` closure, `crates/core/src/fd_seal.rs:45-57`; the standard library forks when a command has one, and the child then has one thread and a descriptor table of its own. What stays possible is a closure that is registered after the seal and opens a descriptor; the doc comment forbids it and no test covers each caller.)
 
 Why it matters: a producer that can attach to the `omp adw run` host, or to a signing component, needs to write no file.
 
@@ -414,7 +418,7 @@ The sandbox crate only; no ADW code.
 1. Add `proc.isolate` and `tty.detach` to `Capability` (`crates/sandbox/src/capability.rs`).
 2. Bubblewrap: add the hidden helper in every network mode. `FilterMode::Enabled` already compiles the deny list with no network rule (`landlock.rs:423-438`, `:521`), and Landlock uses it. Change the test at `tests/bubblewrap.rs:91`, which pins the opposite.
 3. The helper closes every descriptor above 2 that the launch did not declare, before it starts the program. Today nothing does (`bubblewrap.rs:124-126`).
-   **Deviation of the build from this item (PROVISIONAL choice of the orchestrating agent).** The helper does not close the undeclared descriptors. The shell passes process-substitution descriptors to its child on purpose (`bubblewrap.rs:124-126`: "Leaving them open preserves shell-injected high descriptors such as process-substitution fd 63"; the live test at `crates/sandbox/tests/bubblewrap.rs:836` pins it), and a helper inside the boundary cannot tell those from a leak. Instead the spawning side marks every descriptor above 2 that it did not declare close-on-exec, right before the exec. The requirement is unchanged: the child inherits only what the launch declares. What moves is the place: the side that knows the declared set enforces it, for every backend and not only where a helper runs. Not checked by this author: that a descriptor opened by another thread between the marking and the exec cannot pass, and that the declared set of the shell is exactly its own descriptor table.
+   **Deviation of the build from this item (PROVISIONAL choice of the orchestrating agent).** The helper does not close the undeclared descriptors. The shell passes process-substitution descriptors to its child on purpose (`bubblewrap.rs:124-126`: "Leaving them open preserves shell-injected high descriptors such as process-substitution fd 63"; the live test at `crates/sandbox/tests/bubblewrap.rs:836` pins it), and a helper inside the boundary cannot tell those from a leak. Instead the spawning side marks every descriptor above 2 that it did not declare close-on-exec, right before the exec. The requirement is unchanged: the child inherits only what the launch declares. What moves is the place: the side that knows the declared set enforces it, for every backend and not only where a helper runs. A descriptor that another thread of the host opens between the marking and the exec cannot pass, because the marking runs in the forked child (5.1a, "What is left"). Not checked by this author: that the declared set of the shell is exactly its own descriptor table.
 4. Bubblewrap then enforces both capabilities. Seatbelt claims neither until a live test passes and the `/dev/tty` rule is narrowed or the child is started in a new session.
 5. The live tests below, on a Linux runner with Bubblewrap for each architecture, and on macOS.
 
@@ -477,7 +481,7 @@ An approval is a signature that meets every line below. A backend is admitted on
 | C-4 | Trusted transaction confirmation (reading 2). The owner: "The approval key must not be usable without the confirmation screen." | The registry entry's confirmation class, fixed at enrolment (6.3). |
 | C-5 | Enrolment and revocation. | Section 7. |
 | C-6 | Expiry. The owner: "At most 24 hours". | `granted_at` is in the row and `issued_at` in the challenge, so both are signed. The 24 hours start at the earlier of the two; the approval is expired at start plus 24 hours, that instant included. Checked when the approve verb stores the row and at the readings K2 and K3 of ADR 0053 OV-1. |
-| C-7 | Replay protection. | The challenge names one attempt of one run; a row is spent once its override settle exists (OV-2, `0053:1335`); the authenticator's signature counter is recorded where it has one. |
+| C-7 | Replay protection. | The challenge names one attempt of one run; a row is spent once its override settle exists (OV-2, `0053:1335`); the authenticator's signature counter is recorded where it has one. The journal alone cannot show this after a rollback: section 7a. |
 | C-8 | Binding to the exact attempt, evidence and policy. | The challenge covers `approval_digest`, `evidence_digest` and the policy digest (10.3). |
 | C-9 | No insecure fallback. | No backend, an unknown kind, or a failed check means nothing is honored. No software key, no password alone, no terminal answer alone, no OS account alone. |
 
@@ -489,27 +493,28 @@ Sources are in section 19. None was tested.
 
 | Backend | C-1 | C-2 | C-3 | C-4 | Platforms and cost | Verdict |
 |---|---|---|---|---|---|---|
-| FIDO2 with user verification (a security key with a PIN or a fingerprint reader) | Yes. | Yes, in the signature: the signed authenticator data carries a User Verified flag beside User Present (WebAuthn, authenticator data). | Yes: the caller chooses the 32 bytes that are signed with the authenticator data. | Weak on the agent's machine: common keys have no display, WebAuthn's transaction-text extension of Level 1 was dropped, and any local process can send its own request to a USB key. A PIN typed on the host can be seen by a process of the user; a fingerprint on the key cannot. Settled by the owner (fourth form): a security key plugged into the agent's own machine "is then not enough". | macOS and Linux, ARM64 and AMD64. No signed build. A FIDO2 library, or OpenSSH's FIDO keys with `verify-required` and `ssh-keygen -Y sign` (details not re-verified). | Admitted when signing happens on a separate device (6.3), or with on-key verification and a display; otherwise it fails C-4. |
+| FIDO2 with user verification (a security key with a PIN or a fingerprint reader) | Yes. | Yes, in the signature: the signed authenticator data carries a User Verified flag beside User Present (WebAuthn, authenticator data). | Yes: the caller chooses the 32 bytes that are signed with the authenticator data. | Weak on the agent's machine: common keys have no display, WebAuthn's transaction-text extension of Level 1 was dropped, and any local process can send its own request to a USB key. A PIN typed on the host can be seen by a process of the user; a fingerprint on the key cannot. Settled by the owner (fourth form): a security key plugged into the agent's own machine "is then not enough". | macOS and Linux, ARM64 and AMD64. No signed build. A FIDO2 library, or OpenSSH's FIDO keys with `verify-required` and `ssh-keygen -Y sign` (details not re-verified). | Admitted only when signing happens on a separate device (6.3). On the governed host it is never enrolled, also not with verification and a display on the key (reading 1 of section 2b). |
 | Apple Secure Enclave with Touch ID | Yes: a key created with `kSecAttrTokenIDSecureEnclave`. | Enforced by the enclave through the key's access control (`privateKeyUsage` with a biometry flag). The signature itself carries no flag, so the proof is the enrolment record. | Yes. | Good if a signed helper is the only route to the key: the key's keychain access group admits only that helper, and the helper shows the fields and signs their digest. The Touch ID dialog text comes from the caller, so it proves nothing by itself. | macOS only. Needs a signed build: the data protection keychain relies on access groups, which are restricted entitlements authorised by a provisioning profile. omp has no signing story today (ADR 0070 O3, `:147`). | Admitted after a signed helper exists. A good signing device for a Linux host. |
 | Separate-device approval | By the device's own authenticator (one of the rows above). | The same. | Yes: the challenge travels to the device and the signature back. | Best: the device shows the fields itself, and no agent of the run executes there. The host cannot prove that; the registry entry asserts it. | (a) A second machine of the operator runs the signing component. (b) A phone as a FIDO authenticator through the hybrid transport of CTAP 2.2 (a QR code, Bluetooth proximity and a tunnel service); library support outside browsers is not verified. M18 gives a pattern for pairing and challenge, not a credential. | **Recommended deployment**, in form (a). |
 | TPM 2.0 key | Yes. | By an authorization value: a policy can be bound to it (`TPM2_PolicyAuthValue`), and failed tries count toward a lockout. The value is typed on the host and handed to the TPM by a process, and a TPM has no touch. A process of the user that learned the value can then use the key unseen. | Yes. | None. | Linux and Windows hardware; not Macs. | Not admitted as an authenticator. A candidate for the registry anchor (7). |
 
-**Council, Q21 (PROVISIONAL).** Order of backends: FIDO2 with user verification first, Apple Secure Enclave with Touch ID second; a TPM key is not an authenticator. A, 3 to 0. The note that all three seats wrote against it: on the agent's own machine common keys fail C-4, so the first use needs a separate device, or an authenticator with its own display. That is the confirmation class rule of 6.3, which the vote leaves in place.
+**Council, Q21 (PROVISIONAL).** Order of backends: FIDO2 with user verification first, Apple Secure Enclave with Touch ID second; a TPM key is not an authenticator. A, 3 to 0. The note that all three seats wrote against it: on the agent's own machine common keys fail C-4, so the first use needs a separate device, or an authenticator with its own display. That is the confirmation class rule of 6.3, which the vote leaves in place. (The second half of that note no longer holds: since the owner's fourth form a security key counts only on a separate device.)
 
 ### 6.3 Confirmation classes
 
-The registry entry of a key states one class, set at enrolment:
+The registry entry of a key states one of two classes, set at enrolment:
 
 - `separate-device`: the signing component and the key are on a machine where the operator declares that no agent of the governed host runs.
 - `exclusive-helper`: the key can be used only through a signing component that the agent cannot modify and that shows what it signs.
-- `authenticator-display`: the authenticator shows the content itself. By reading 1 of section 2b it counts only on a separate device.
+
+A third class, `authenticator-display`, is withdrawn (revision 11; review, finding 7). It counted only on a separate device, so it admitted nothing that `separate-device` does not, and it read like a way to enrol a key with a display on the governed host.
 
 Rules from the owner's fourth form:
 
 - "The approval key must not be usable without the confirmation screen. A security key plugged into the agent's own machine is then not enough". A security key attached to the governed host is not enrolled for that host. On the governed host only `exclusive-helper` remains.
 - "A typed PIN counts only on a separate device". The registry entry records how the authenticator verifies the operator. With a typed PIN the entry is valid only in the class `separate-device`. On the governed host, C-2 is met only by verification on the authenticator itself, which a signed helper over the Secure Enclave with Touch ID gives.
 
-A key with none of these is not enrolled. The class is the operator's declaration at enrolment, not a cryptographic proof; section 15 states that.
+A key with neither class is not enrolled. The class is the operator's declaration at enrolment, not a cryptographic proof; section 15 states that.
 
 ### 6.4 A test-only authenticator, and why it cannot ship
 
@@ -533,29 +538,82 @@ The verifier, the registry, the gate and the negative tests must run where no ha
 | T-4 | Enrolment is an operator act at least as strong as an approval. A revocation needs that act and an administrator act. The owner: "Revoking a key is complete only after an administrator confirms it". |
 | T-5 | An entry holds: key id, public key, authenticator kind, access-control facts, how the authenticator verifies the operator (a typed PIN is valid only with the class `separate-device`), confirmation class, enrolment time, expiry, revocation mark. |
 | T-6 | The first key needs more than an administrator act, because an administrator is an OS account (section 2d). What comes beside it is question 9 of section 16; until it is answered no first key can be enrolled. |
+| T-7 | Of two signed states with the same generation at most one can count once a change that takes authority away is complete (added in revision 11). |
+| T-8 | An entry is never dropped. A revoked or expired key stays, with the generation and the time of its enrolment and of its revocation, so that a later reader can tell a key that was enrolled from one that never was (added in revision 11). |
 
 **Implementations evaluated.**
 
 | Implementation | T-1 | Cost and limits |
 |---|---|---|
 | (a) A root-owned file | By file ownership. Fails where the user's processes can become root unasked. | Linux and macOS. Every change needs an administrator. Revision 2's choice; the owner calls it "one Linux implementation". |
-| (b) A signed registry under an anchor | Entries and a generation number are signed by a registry root key that itself meets section 6. The file may lie anywhere. Only the root public key and the lowest accepted generation, the anchor, need protection. | An enrolment needs the operator's hardware act and no change of the anchor. A revocation is complete only after an administrator has raised the anchor's `min_generation` (below). |
+| (b) A signed registry under an anchor | Entries and a generation number are signed by a registry root key that itself meets section 6. The file may lie anywhere. Only the anchor needs protection: the root public key, the lowest accepted generation and the digest of the state at it. | An enrolment needs the operator's hardware act and no change of the anchor. A revocation is complete only after an administrator has raised the anchor's `min_generation` (below). |
 | (c) A protected system service | A system daemon holds the registry and takes changes after an administrator prompt. | A new daemon and its installer; larger. Reading needs no trust in the caller. |
 | (d) A platform trust store | macOS: the System keychain, which needs administrator authorization to change (external, not re-verified). Linux: none in common use. A TPM non-volatile index with a write policy can hold the anchor (external, not re-verified). | Per platform. Useful as an anchor for (b). |
 
 **The anchor, corrected (council Q22).** Revision 3 said that the anchor is written once. That was wrong: a process of the user could put back an older registry that the root key had signed, with a generation that the anchor still accepted, and so undo a revocation. All three seats said that the text must change. The rule is now:
 
-- The anchor holds the registry root public key and `min_generation`, the lowest registry generation that the host accepts. It is **not** written once.
-- The host refuses a registry whose generation is below `min_generation`, and gives no key when the anchor cannot be read or fails its ownership check.
-- A change that adds authority (an enrolment) is a signed change at the next generation and needs no change of the anchor. Putting back an older registry can only remove that key, which fails closed.
+- The anchor holds a random `host_id`, the registry root public key, `min_generation`, the lowest registry generation that the host accepts, and `state_digest`, the SHA-256 of the one state that is accepted at that generation. It is **not** written once.
+- Each signed state holds its generation and the digest of the state before it.
+- The host refuses a registry whose generation is below `min_generation`, one at that generation with another digest than `state_digest`, and one above it that is not linked to the anchored state by an unbroken chain of signed states. It gives no key when the anchor cannot be read or fails its ownership check.
+- A change that adds authority (an enrolment) is a signed change at the next generation and needs no change of the anchor. Putting back an older registry can only remove that key, which fails closed. Two enrolments that were signed side by side give two states of one generation; the host uses the one in the file, the key of the other is missing, and that fails closed too.
 - A change that removes or narrows authority (revoking a key, shortening an expiry, changing a confirmation class, replacing the root key) is complete only when an administrator act has raised `min_generation` to the generation of that change. The revoke verb does both steps, reads the anchor back, and reports "complete" only then. Otherwise it reports that the revocation is pending and that an older registry can still restore the key, and it exits with a failure status.
 - T-4 states the same: a revocation needs the operator's hardware act and an administrator act. This is the owner's rule since the fourth form ("Revoking a key is complete only after an administrator confirms it"); "confirms" is read as the raise of `min_generation` (reading 4 of section 2b).
+
+**Forks (added in revision 11; review, finding 5).** Until revision 10 the anchor held the generation and no digest. That was a real hole, and it needed no two requests at one moment. The operator signs an enrolment as generation 6; an agent keeps that file back, so the host still sees generation 5. Later the operator revokes a key, again as generation 6, and the administrator raises `min_generation` to 6. The agent then puts back the first generation 6, in which the revoked key stands, and the host accepts it. The digest in the anchor closes this. The steps of a change that takes authority away:
+
+1. The verb takes a lock on the registry, reads the current state and builds the next one. The lock keeps honest commands apart. It does not stop another process of the user, and no step relies on it.
+2. The operator's hardware signs the new state. It is written to a temporary file, synced and renamed.
+3. The administrator step takes a lock that only an administrator can take. It reads the anchor again, verifies the signature and the chain from the anchored state to the new one, and refuses when the chain does not start at the anchor's present `state_digest`. So of two changes that were built on one parent only the first can be anchored; the second has to be built and signed again. It prints which keys lose what, then replaces the anchor in one rename and syncs the directory.
+4. The verb reads the anchor back and compares both values. Only then does it report "complete".
+
+A crash before step 3 is done leaves the change pending, as above. A crash after it leaves the change complete, also when nothing was printed. An anchor whose state is not in the file gives no key until that signed state is put in its place. This strengthens a PROVISIONAL council rule (Q22) and takes nothing from the owner's words. It is not built and not tested.
+
+**The first key (T-6; review, finding 6).** First enrolment stays disabled. Whatever ceremony the owner chooses has to bind five things in one act, and to show that it did: the operator, this host (`host_id`), the key, its confirmation class, and the administrator act that writes the first anchor. The enrolment record is signed by the new key, with presence and verification, over the host, the key, the class and a random value that the administrator step made. That proves that somebody used the key. It does not prove who, and a display of the governed host that shows a fingerprint can be imitated by any process of the user. Question 9 of section 16 lists the ceremonies.
 
 Limit, stated: between the signed change and the raise of the anchor the revoked key can be restored. Cost, which Design wrote against it: every revocation needs administrator rights.
 
 **Council, Q22 (PROVISIONAL for the signed registry; the revocation rule is confirmed by the owner).** 3 to 0 that the text had to change. 2 to 1 for the rule above (Design and Ready). Zoom's minority: make the first Linux registry one root-owned file that meets T-1 to T-5, and defer the signed registry, the root key and the generations; then every enrolment and revocation needs an administrator.
 
 **Recommendation:** the contract, implemented as (b) with the anchor rule above. The first anchor is a root-owned file on Linux. A TPM index and the macOS System keychain are later anchors, each admitted after its own validation.
+
+## 7a. What must survive a rollback (added in revision 11)
+
+The review showed (findings 1 and 2) that the design kept some facts only in files that any process of the user can replace. Such a process is the second adversary of section 3. It copies files while they are favourable and puts them back later. The signature on an approval stays genuine, so no check of revision 10 saw it. Three examples:
+
+- A signed row is copied. The operator revokes it, which only removes the row (ADR 0053 OV-2). The copy is put back.
+- The journal, the retention record, the quarantine file and the store are copied. The run is repaired, shortened or purged. The whole set is put back. The journal marks of D6-G13 item 9 agree with each other, as the ADR says itself: "when the journal and the retention record are both put back from one older copy, the marks agree and nothing shows it".
+- The run is declined, or its approval is spent. The older journal is put back, and the run waits again. (The review named the spend; the decline is the same case.)
+
+Two things limit the damage, and neither closes it. An approval dies 24 hours after its start at the latest, so for an approval the window is that long. And the clock is the host's; setting it back is taken to need an administrator (not checked).
+
+**The facts.** Each of them only takes authority away:
+
+| Fact | Names | Effect |
+|---|---|---|
+| approval revoked | the attempt | every approval of that attempt whose `issued_at` is not later is void. It names the attempt and not one row, because a second signature for the attempt can exist that was never stored. |
+| approval spent | `approval_digest` | that approval gives no second override |
+| run declined or ended | the run | no override |
+| run quarantined, repaired | the run | as D6-G13 item 9: none while quarantined; after a repair only approvals that started later |
+| run shortened, purged | the run | no override |
+| key revoked | `key_id`, the generation | order against "approval spent", for a replay (10.3) |
+
+**Contract for the record that holds them, the freshness record.**
+
+| # | Requirement |
+|---|---|
+| F-1 | No process of the user can change, remove, hide or reorder a line. Adding one may be open to it, because every line can only refuse. |
+| F-2 | The line is durable and read back before the act that it records: before the row is removed, before the bytes are removed, before the override settle is appended. When the line cannot be written, no row is removed as "revoked" and no override settle is appended. Decline, quarantine, repair, shorten and purge do not depend on the record: they do their work as the ADR states it, also in Slice C, which has no such record. They then report that the fact is not on record, and can be run again to add it. |
+| F-3 | The host reads the record in the approve verb and at K2 and K3. A record that is absent, cannot be read, does not parse, or fails its protection check gives no override. |
+| F-4 | It belongs to one host (`host_id`). A data directory that was moved to another host gives no override there. |
+| F-5 | It holds ids, digests and times, and no text. |
+
+A stop between "approval spent" and the append of the settle costs the approval: the operator revokes it and signs again. That fails closed.
+
+How this meets the ADR's table, for its author: a run-level fact gives check 2, `not-honored`; a revoked or spent approval that is back in the file gives check 21, `approval-expired`, as an approval from before a repair does. No name is added.
+
+**In force.** What holds the record is question 11 of section 16. Until the owner has chosen and it is built, F-3 decides: no host has a freshness record, so no approval is honored on any host. A revoke command that runs without the record must not say "revoked". It says that the row was removed, and that a copy of it could be put back until the approval expires.
+
+**Limit, stated.** This keeps the honest host honest. A process of the user outside the boundary can still replace the `omp` binary or fake an ordinary acceptance, for which it needs no override (section 15, item 1; ADR 0053 OV-4).
 
 ## 8. Exclusions, and how they end
 
@@ -595,23 +653,32 @@ Reuse, as the owner instructed: the capability contract and its plan (M17), the 
 ### 10.1 Principal and authentication
 
 - The principal is `key:<sha256 of the enrolled public key>`. The row's `approver` is that string, taken from the registry, never from an argument.
-- The host authenticates when the approve verb stores the row and when it honors the row, at the readings K2 and K3 of ADR 0053 OV-1. Whether a replay verifies the signature again is open (question 6 of section 16); replay check 3 of OV-4 is a lookup by digest. The signing component is not trusted to have checked anything.
-- The signing component shows the ten fields, the evidence digest, the policy digest and the expiry, then asks for the operator act. On a separate device it receives the challenge and the fields as a file or a code and returns the signature.
-- The tenth field is `justification_ref`: the SHA-256 and the length of the sealed bytes of the operator's text, which lies in the per-run store (ADR 0053 OV-2, OV-3; D6-G13 item 11). A hash tells the operator nothing, and the device cannot open the sealed bytes. So the signing component must show the words themselves, and the signature must cover what it showed. How the words reach a separate device and how they are bound is question 2 of section 16. Until it is answered no signing component meets C-4 on a separate device.
+- The host authenticates when the approve verb stores the row and when it honors the row, at the readings K2 and K3 of ADR 0053 OV-1. What a replay verifies is open (question 6 of section 16); replay check 3 of OV-4 is a lookup by digest and does not show that a row was signed. The signing component is not trusted to have checked anything.
+- The signing component shows the ten fields, the evidence digest, the policy digest and the expiry, then asks for the operator act. On a separate device it receives the fields as a file or a code, computes the challenge from them itself (10.3, "The signed request") and returns the signature.
+- The tenth field is `justification_ref`: the SHA-256 and the length of the sealed bytes of the operator's text, which lies in the per-run store (ADR 0053 OV-2, OV-3; D6-G13 item 11). A hash tells the operator nothing, and the device cannot open the sealed bytes. So the signing component must show the words themselves, and the signature must cover what it showed. How they are bound is in 10.3 since revision 11. Whether the words may go to a separate device at all is question 2 of section 16. Until it is answered no signing component meets C-4 on a separate device.
 - The approve verb shows the judge's feedback on the governed host (OV-3). The signing request never holds the feedback or other raw evidence; it names the evidence by its digest.
 - An answer over the owner socket, RPC or ACP, a terminal answer without a signature, and a row written by hand are not approvals.
 
 ### 10.2 Registry
 
-Section 7. The host loads the registry on every check. A load that fails, an anchor that fails its ownership check, a generation below the anchor's `min_generation`, or an entry that is expired or revoked gives no key.
+Section 7. The host loads the registry on every check. A load that fails, an anchor that fails its ownership check, a state that the anchor does not admit (its generation, its digest or its chain, section 7), or an entry that is expired or revoked gives no key.
 
 ### 10.3 The challenge
 
-`challenge = sha256(json(("omp.adw.override-challenge.v1", approval_digest, evidence_digest, policy_digest, key_id, registry_generation, issued_at, expires_at)))`, in the encoding that the ADR uses for `approval_digest` (`0053:1372`).
+`challenge = sha256(json(("omp.adw.override-challenge.v1", host_id, approval_digest, justification_commitment, evidence_digest, policy_digest, key_id, registry_generation, issued_at, expires_at)))`, in the encoding that the ADR uses for `approval_digest` (`0053:1372`).
 
 - `approval_digest` covers the ten fields of the row, so the run, the phase, the attempt and `rejected_settle_digest` are bound, and with them the one attempt.
 - `evidence_digest` and `policy_digest` are those of the attempt's `Rejected` settle and its bundle. They are reachable from `rejected_settle_digest` already; naming them makes the owner's "evidence and policy" explicit and lets the signing component show them.
+- `host_id` is the one in the anchor (section 7), so an approval for one host counts on no other.
+- `justification_commitment = sha256(json(("omp.adw.justification.v1", salt, words)))`. The salt is 32 random bytes. It is sealed in one object with the words, the object that `justification_ref` names.
 - The host recomputes the challenge. The evidence, the policy and the rejected settle come from the journal and the bundle, never from the row.
+- *The signed request* (added in revision 11; review, finding 4). Until then the words that a device shows and the sealed text that the row names were tied by nothing. A changed request could show one text while the row named another.
+  1. The host draws the salt, seals the salt and the words, and takes `justification_ref` from the sealed bytes. The ten fields and `approval_digest` are then fixed.
+  2. The request (`omp.adw.override-request.v1`, a closed schema) holds `host_id`, the ten fields, the evidence digest, the policy digest, `key_id`, `registry_generation`, `issued_at`, `expires_at`, the salt and the words. It holds no finished challenge and no finished digest of the fields. A request with an unknown, a missing or a doubled field is refused.
+  3. The signing component shows the fields and the words. It computes `approval_digest`, the commitment and the challenge from exactly what it showed, and signs that.
+  4. When the signature comes back, the host opens the sealed object that the row names, after checking its hash. It computes the commitment from the salt and the words that it finds there, and the challenge from the journal, the bundle, the anchor and the row. Then it verifies the signature, before it stores the row and again when check 20 reads it. It takes no commitment and no challenge from the request, the reply or the envelope.
+  5. So another text on the device, another sealed object behind the row, or another attempt, evidence, policy, host or time gives another challenge, and the signature does not verify. The operator who signed a false text approved nothing.
+- This procedure serves the options A and C of question 2. It chooses neither. It asks two things of the ADR's author: the sealed text also holds the salt, and OV-1 says where the operator signs.
 - The signature, the backend's assertion data, `key_id`, `registry_generation`, `issued_at` and `expires_at` are stored beside the row and outside `approval_digest`. The OV-2 row block and its strict loader need an amendment for them, by the ADR's author (council Q24, below).
 - `issued_at` is the time of the signing request, at which the operator is asked to sign. Which clock gives it, and where the request stands in the approve sequence, is question 1 of section 16.
 - *The 24 hours* (the owner, fourth form and 2026-12-29). The start is the earlier of `granted_at` and `issued_at`. The host refuses a row whose `expires_at` is later than the start plus 24 hours, and a row of which one of the two times is later than the host clock. The approval is expired when `now >= start + 24 hours`, or at an earlier `expires_at`. A setting can lower the 24 hours and cannot raise them. Its name and its default are not defined; until they are, check 21 `approval-expired` of ADR 0053 fails (question 4 of section 16).
@@ -620,15 +687,25 @@ Section 7. The host loads the registry on every check. A load that fails, an anc
 
 **Council, Q24 (PROVISIONAL).** The envelope lies outside the ten-field digest: A, 3 to 0, because a signature cannot lie inside the digest that it signs, and the ten-field golden vector stays unchanged. Three notes against it, and what this file does with each:
 
-- *Every envelope field must be bound by the challenge or checked separately* (Zoom). `key_id`, `registry_generation` and `expires_at` are inside the challenge. The backend's assertion data is signed together with the challenge by the authenticator. The signature is the thing verified. No envelope field is left unbound.
-- *Replay check 3 compares only the ten-field digest, so a replay must verify the envelope separately* (Ready). OPEN (question 6 of section 16): this file proposed that the override settle carries the envelope, with the public key, so that a replay can verify the signature and that `key_id` is the hash of that key. Whether the key was enrolled at `registry_generation` cannot be proven again later without the registry of that time; a replay takes it as recorded.
+- *Every envelope field must be bound by the challenge or checked separately* (Zoom). `key_id`, `registry_generation` and `expires_at` are inside the challenge. The backend's assertion data is signed together with the challenge by the authenticator. The signature is the thing verified. No envelope field is left unbound. (Revision 11: `host_id` and the commitment to the words are inside it too.)
+- *Replay check 3 compares only the ten-field digest, so a replay must verify the envelope separately* (Ready). OPEN (question 6 of section 16): this file proposed that the override settle carries the envelope, with the public key, so that a replay can verify the signature and that `key_id` is the hash of that key. SUPERSEDED in revision 11 (review, finding 3): "Whether the key was enrolled at `registry_generation` cannot be proven again later without the registry of that time; a replay takes it as recorded." A signature that verifies under a key in the settle shows only that somebody holds that key. A process of the user can write a settle, a row and a real signature of its own key. What a replay needs instead stands below.
 - *The settle carries no signature, and a recorded honoring time conflicts with the whole-settle equality of check 4* (Design; `0053:1470`). OPEN (question 6 of section 16). Revision 3 said that the settle records the honoring time; that sentence is withdrawn until `override_settle` has a defined input for it.
+
+**What shows an override again later (revision 11; review, finding 3).** A replay, and the report of a finished run, can call an override verified only when all of these hold:
+
+1. The envelope and the public key are there, `key_id` is the hash of that key, and the signature verifies for the challenge that the host recomputes. The commitment to the words has to be on record for this, because the words and the salt are gone after the limit of the evidence. With the salt gone, nobody can guess the words from it. The ADR says today that the journal holds no hash of the plain text, so its author has to admit this value.
+2. The registry that the host reads now, under its anchor, has an entry for the key (T-8), and `registry_generation` and `issued_at` lie between its enrolment and its revocation or expiry. A key that was never enrolled has no entry. The registry of that time is not needed.
+3. The freshness record (7a) holds "approval spent" for this approval, and no line before it voids the attempt, the run or the key.
+
+What the settle itself says about enrolment proves nothing and is not read. **In force:** when one of the three cannot be shown, the settle is not folded, the run does not go on, and a finished run is not reported as accepted. No override exists yet, so this strands no run. ADR 0053 says that a replay repeats none of the checks 16 to 22; point 2 needs an amendment there (its open points (e) and (f)).
+
+Limit: an operator's real signature for exactly this attempt, which the honest host never honored because it came too late, can be made into a settle by a process of the user that also adds the "spent" line. The approval was a person's, and only its time was not kept. Nothing here shows that.
 
 ### 10.4 Dispatch identity record
 
-Each dispatch records: `{kind, uid, os, arch, backend, backend_version, profile_version, requested, enforced, caveats, contained, shares}`. `kind` is `native`, `command`, `verification`, `delegated` or `remote`. `requested`, `enforced` and `caveats` are those of the path's `Plan` (M17). `contained` is I-5. `shares` lists what the host exposed to a guest. The host takes the record from the journal, never from its configuration at resume (`0053:1331`). The executors' principal is their `uid`; it is never a `key:` principal. The record is written for every run and gates only overrides.
+Each dispatch records: `{kind, routes, uid, os, arch, backend, backend_version, profile_version, requested, enforced, caveats, contained, shares}`. `routes` names every launch route that the dispatch could use (5.1), each with its own backend facts when they differ. `kind` is `native`, `command`, `verification`, `delegated` or `remote`. `requested`, `enforced` and `caveats` are those of the path's `Plan` (M17). `contained` is I-5. `shares` lists what the host exposed to a guest. The host takes the record from the journal, never from its configuration at resume (`0053:1331`). The executors' principal is their `uid`; it is never a `key:` principal. The record is written for every run and gates only overrides.
 
-Corrected in revision 8: this section asked for a new kind revision. An older `omp` cannot read a journal that has one: it is unsupported there, stays untouched and cannot be resumed (ADR 0053 D6-G13 item 9). Since the record is written for every run, that would shut older builds out of every ordinary run. The owner chose the opposite for the file listing: "Add the file listing as an optional field, so older builds can still read ordinary runs" (section 2b). The form of this record is question 3 of section 16. `PhaseDispatch` holds a part of it already, as optional fields: `confinement` and `unconfined_programs` (`crates/journal/src/runlog.rs:208-216`).
+Corrected in revision 8: this section asked for a new kind revision. An older `omp` cannot read a journal that has one: it is unsupported there, stays untouched and cannot be resumed (ADR 0053 D6-G13 item 9). Since the record is written for every run, that would shut older builds out of every ordinary run. The owner chose the opposite for the file listing: "Add the file listing as an optional field, so older builds can still read ordinary runs" (section 2b). The form of this record is question 3 of section 16. In every form a record that is absent, does not parse, has only a part of its fields or names a value that this build does not know fails check 4. `PhaseDispatch` holds a part of it already, as optional fields: `confinement` and `unconfined_programs` (`crates/journal/src/runlog.rs:208-216`).
 
 ### 10.5 The check the host makes
 
@@ -636,14 +713,14 @@ The order, the names and the outcomes of the checks are those of the table in AD
 
 | Check of OV-1 | What this design supplies | Where it is read |
 |---|---|---|
-| 2 `not-honored` | The switch of R4. The rest of this check is the ADR's: a run that is quarantined, purged, unsupported or repaired without a complete recovery; evidence that was shortened or purged; a copy on which the limit cannot be enforced; a legacy record in the journal. | settle sites, crash repair, resume, approve |
+| 2 `not-honored` | The switch of R4. The rest of this check is the ADR's: a run that is quarantined, purged, unsupported or repaired without a complete recovery; evidence that was shortened or purged; a copy on which the limit cannot be enforced; a legacy record in the journal. Also the run-level facts of the freshness record, and that record itself when it is absent or cannot be trusted (7a, F-3). | settle sites, crash repair, resume, approve |
 | 3 `isolation` | The live state of this machine. `<data>/adw` and the registry anchor are in `host_protected_write_paths()` and contain no writable root (`crates/envd/src/exec_sandbox.rs:1469-1475`). `<data>`, `<data>/adw`, `runs`, each per-run store, the files beside it (10.6) and the approvals file are owned by the user, are `0700` or `0600`, and have no symlink component. The store and its key cannot be read from a path (I-9). | the same |
-| 4 `excluded-path` | The dispatch records (10.4), never the configuration at resume. Each names a proven combination, has the profile's required capabilities inside `enforced`, has no caveat on one of them, and is `contained`. The route does not yet request or record the capability of I-8 (5.1a), and until it does this check fails. | the same |
+| 4 `excluded-path` | The dispatch records (10.4), never the configuration at resume. Each names a proven combination for every launch route that it could use, has the profile's required capabilities inside `enforced`, has no caveat on one of them, and is `contained`. The route does not yet request or record the capability of I-8 (5.1a), and until it does this check fails. | the same |
 | 8 `no-envelope` | The envelope of 10.3. | resume |
 | 16 `registry` | The registry loads and its anchor is verified (section 7). | resume, at K2 and K3 |
 | 17 `key-unknown`, 18 `key-revoked`, 19 `key-expired` | The entry of the key. A revocation counts here at once, also before an administrator has confirmed it. | resume, at K2 and K3 |
 | 20 `signature` | C-1 to C-4 and C-7 to C-9 for the recomputed challenge. | resume |
-| 21 `approval-expired` | Both signed times (10.3). It also fails when the start is not later than the last repair of the run (10.7). | resume, at K2 and K3 |
+| 21 `approval-expired` | Both signed times (10.3). It also fails when the start is not later than the last repair of the run (10.7), and when the freshness record says that the approval was revoked or spent (7a). | resume, at K2 and K3 |
 
 The other checks need nothing from this design. The approve verb verifies the envelope with the same code before it stores a row. That is an early refusal; only the readings at resume decide.
 
@@ -658,12 +735,13 @@ The files and the commands are those of ADR 0053 D6-G13 items 8 to 11 and OV-1 t
 
 | Object | May create, append, truncate, replace or remove | Enforced against |
 |---|---|---|
-| Run journal | The `omp adw run` or `resume` host that holds the lock. `omp adw decline` appends one `RunDone` under the lock and writes nothing else. The rewrite command replaces one old journal as a whole, on an act at a terminal. Repair, shorten and purge write no byte of it. It holds references and typed values, and no free text. | Paths of the run (R1, R2). Not against other processes of the user; a forged override settle is refused at replay because no row matches it. |
+| Run journal | The `omp adw run` or `resume` host that holds the lock. `omp adw decline` appends one `RunDone` under the lock and writes nothing else. The rewrite command replaces one old journal as a whole, on an act at a terminal. Repair, shorten and purge write no byte of it. It holds references and typed values, and no free text. | Paths of the run (R1, R2). Not against other processes of the user. (Corrected in revision 11: this row said that a forged override settle "is refused at replay because no row matches it". Such a process can write the row too, and replay check 3 does not look for a signature. What refuses it is the verification of 10.3, which question 6 leaves open; until it is built such a settle is not folded.) |
 | Per-run evidence store | Put: the same host, and the approve verb for the justification, under the lock. Remove: the release step of the host; a pass, which every `omp` process makes at its start and at least once a day while it runs; and the repair, shorten and purge commands. | Paths of the run, for writes (R1, R2) and for reads (I-9). |
 | Retention record, quarantine file, `.purged` file and export file of the run | The host, a pass and the commands of D6-G13 items 9 and 11. The first values of the retention record are written once and never changed. No pass and no command deletes one of these files. | Paths of the run (R1, R2). Their hashes show damage and not forgery (section 15, item 14). |
 | Managed copies outside the per-run store: the stores of verification and other sessions, the session directory of a native judge turn in the system's temporary directory, delegated journals | The host writes a line in the retention record before it writes a copy. A pass removes the copy at the limit. | Not in the protected tree, except delegated journals. No copy is a source for an override: check 14 reads the per-run store. A copy that is not in the list, or that `omp` cannot remove, gives check 2, `not-honored`. |
 | The key of the evidence store | The approved `KeyProvider`, in the credential store of the operating system. Never in `<data>`, a setting or an environment variable. No provider: nothing is stored, and so no override. | Paths of the run (I-3, I-9). Not against other processes of the user. It is no approval key and signs nothing. |
-| Approvals file | `omp adw approve` and its revoke form (`omp adw approve --revoke`, the ADR's provisional spelling), under the lock and then the file lock. The run host only reads it. `decline` does not touch it. | Paths of the run (R1, R2). Any process of the user can write bytes there; only a signed row is honored (R3). |
+| Approvals file | `omp adw approve` and its revoke form (`omp adw approve --revoke`, the ADR's provisional spelling), under the lock and then the file lock. The run host only reads it. `decline` does not touch it. | Paths of the run (R1, R2). Any process of the user can write bytes there; only a signed row is honored (R3). It can also put back a signed row that was revoked; only the freshness record stands against that (7a). |
+| Freshness record | Appended by the verbs and the host at the acts of 7a. Nobody removes a line; an administrator can retire the file. | F-1. Not built, and what holds it is question 11 of section 16. |
 | Authorization of a raw export without a terminal: a row `[[evidence_export]]` in `<data>/ext/grants.toml` | `omp trust`, after an answer at a terminal; revocable there. | Paths of the run (M2 to M5). Not against other processes of the user (M10). It permits an export and is never an approval: no check of an override reads it. |
 | Trust registry | The operator, by a signed change under the anchor | Section 7. |
 | Every file of a run whose journal a newer `omp` wrote | Nobody in the older `omp`. It gives no override and refuses resume, repair, shorten, purge and rewrite. | The typed state `Unsupported` (D6-G13 item 9). |
@@ -674,16 +752,17 @@ An `omp` process that a producer starts inside the boundary cannot write this tr
 ### 10.7 Hand-written rows, revocation, expiry
 
 - A row written by hand is never honored: it has no valid signature.
-- Revocation of unused approvals, which the owner accepted: the revoke form of the approve verb removes an unspent row. It is refused once the override settle exists (OV-2). A key is revoked by a signed registry change together with the administrator's raise of `min_generation` (section 7). Until the raise is made and the anchor is read back, the revocation is **pending**: the current registry gives the key no standing, but an older signed registry put back in its place restores the key, and its unspent rows are honored again. Only a completed revocation holds against that. This file proposes that a settled override stays in the journal and replays, shown as approved by a key that was revoked later (question 7 of section 16).
+- Revocation of unused approvals, which the owner accepted: the revoke form of the approve verb removes an unspent row. It is refused once the override settle exists (OV-2). Removing the row is not enough, because a copy of it can be put back while it has not expired (review, finding 1). A revocation is complete only when "approval revoked" is in the freshness record (7a); before that the verb says what it did and not "revoked". Revoking the key instead is no substitute: it voids every approval of that key. A key is revoked by a signed registry change together with the administrator's raise of `min_generation` (section 7). Until the raise is made and the anchor is read back, the revocation is **pending**: the current registry gives the key no standing, but an older signed registry put back in its place restores the key, and its unspent rows are honored again. Only a completed revocation holds against that. What it means for an override that is already settled is question 7 of section 16, and question 12 when the key was in wrong hands. In force until he answers: such an override is void, and the run is not reported as accepted.
 - An approval that is expired at K2 or K3 is not honored. No approval is older than 24 hours by either of its two times (the owner, fourth form and 2026-12-29).
 - *After a quarantine and a repair* (D6-G13 item 9). While the run is quarantined nothing is honored. An approval from before the repair stays void: it counts only when both signed times are later than the last `repaired` line. An override settle from before the repair is void too. A fresh approval needs a complete and verifiable recovery, a new signing request and a new signature, and it gets the original limit of the evidence.
 - *After a shortening or a purge.* No approval and no override settle of the run counts, also when the new limit has not passed. Whether that holds for a run that has finished already is with the owner (ADR 0053, "For the owner, open after the export and retention answers"; in force: yes).
+- *After a rollback.* The quarantine file, the `shortened` line and the `.purged` file can be put back to an older state together with the journal. Then the two points above hold only through the freshness record (7a). Without it nothing is honored.
 - *In an older `omp`.* A run whose journal a newer `omp` wrote gets no override there. The approval keeps its own terms in the newer one.
 
 ### 10.8 How the host keeps the agent from authorizing itself
 
 1. No execution path of the run could write the row, the settle, the bundle, the retention record, the quarantine file or the registry: each met the profile on a proven combination (R1, R2).
-2. No process of the user can produce a row that is honored: that needs an operator-verified signature from hardware (R3), under a key that only an operator act can enrol (7).
+2. No process of the user can produce a signature that counts: that needs an operator-verified signature from hardware (R3), under a key that only an operator act can enrol (7). It can put back a row that was signed and then revoked or spent, and older files of a run. The freshness record has to refuse those (7a). It does not exist, so nothing is honored. (Corrected in revision 11: this point claimed that no process of the user can produce a row that is honored.)
 3. The approver is a `key:` principal and every executor is a `uid` principal, so `approver_the_run_can_act_as_is_refused` (`0053:1544`) refuses a `uid` approver and passes an enrolled key.
 
 ## 11. Evidence scanners (note 5)
@@ -717,7 +796,7 @@ Proposed adapter shape, for the ADR's author to take or leave:
 
 | Condition (OV-9, first bullet) | What meets it | State |
 |---|---|---|
-| (1) Approved | First an independent review of the corrected design that passes (the owner, 2026-12-29). Then a dated owner approval of this design, or of another, recorded in ADR 0053. | The review has not been made. The approval is not given, and neither the review nor this file can give it. |
+| (1) Approved | First an independent review of the corrected design that passes (the owner, 2026-12-29). Then a dated owner approval of this design, or of another, recorded in ADR 0053. | The first independent review was made on revision 10 and failed it (2026-12-29, section 17). A second one has to pass. The approval is not given, and neither the review nor this file can give it. |
 | (2) Implemented | Slices S1 to S7, on top of Slice C and the D5 and D6 work of ADR 0053. | S0, S1 and S3a are pushed; the rest is not started and has no go-ahead. |
 | (3) Enforced | The 10.5 check, failing closed, on every path that can append a `RunHalt` with `awaiting_override` or an override settle. | Not started. |
 | (4) Tested | The tests below, live, on each combination that is to be proven. A runner that is not available is recorded as not run, never as passed. | Not started. |
@@ -735,6 +814,9 @@ Isolation contract:
 - `unproven_backend_or_architecture_reports_unresolved` (Landlock, Seatbelt, sandbox off, unconstructed)
 - `docker_backend_is_never_counted_as_proven`
 - `path_with_a_process_started_outside_the_boundary_is_not_contained` (`debug`, an MCP stdio server)
+- `combination_proven_on_one_launch_route_does_not_count_for_another` (one case for each route of 5.1; control: the proven route passes)
+- `every_launch_route_seals_undeclared_descriptors` (live, per route: a descriptor that the host left inheritable, and one that another thread opens while the child starts; control: a launch without the seal passes the first one on)
+- `partly_filled_dispatch_record_gives_no_override` (absent, not parsed, each field missing in turn, an unknown value)
 - `sandboxed_child_cannot_inject_terminal_input`, `sandboxed_child_cannot_reach_the_owner_socket_or_the_user_bus`
 - `producer_cannot_trace_signal_or_read_memory_of_a_host_process` (I-8; per combination and per network mode), and the tests named in 5.1a
 - `unconfined_verification_phase_makes_the_run_ineligible`
@@ -753,14 +835,21 @@ Authorization contract and registry:
 - `approval_expires_24_hours_after_its_earlier_start` (ADR; it replaces `approval_valid_for_more_than_24_hours_is_refused` of this file), `approval_issued_in_the_future_is_refused` (one case each for `granted_at` and `issued_at`)
 - `signature_from_before_a_repair_gives_no_override` (one case for each of the two times)
 - `signing_component_shows_the_justification_that_it_signs` (its form follows question 2 of section 16)
+- `substituted_request_gives_no_override` (one case for each value of the signed request changed on the way to the device: the words, the salt, each of the ten fields, the evidence, the policy, the host, the key, each time. The signature is real; the host refuses to store the row. Control: the unchanged request is stored)
+- `substituted_sealed_text_gives_no_override` (after the signature the sealed object behind the row is replaced by another valid one, and `justification_ref` is changed to match it; refused when the row is stored and on resume)
+- `signing_component_takes_no_finished_challenge` (a request that carries one, or an unknown or doubled field, is refused by the component)
+- `approval_for_another_host_gives_no_override`
 - `producer_cannot_read_the_evidence_store_or_its_key` (I-9; live, per combination), `producer_cannot_change_the_retention_files` (the record, the quarantine file, the `.purged` file and the export file)
 - `decline_and_the_run_host_never_write_the_approvals_file`
 - `export_authorization_is_never_an_approval`
 - The tests of the limit, the quarantine, the copies, the unsupported journal, the shortening and the export are the ADR's, in D6-G13 and OV; this file adds none beside them.
-- `security_key_attached_to_the_governed_host_cannot_be_enrolled`, `typed_pin_key_outside_a_separate_device_cannot_be_enrolled`
+- `security_key_attached_to_the_governed_host_cannot_be_enrolled` (also one with verification and a display of its own), `typed_pin_key_outside_a_separate_device_cannot_be_enrolled`
 - `expired_approval_gives_no_override`, `spent_row_gives_no_second_override`, `revoked_key_gives_no_override`
 - `registry_entry_not_signed_under_the_anchor_is_ignored`, `anchor_the_user_can_write_is_ignored`
 - `older_registry_cannot_undo_a_completed_revocation` (negative: after a revocation is complete, the registry file is replaced by the earlier signed one; the host refuses it as below `min_generation`, and the revoked key signs nothing that is honored)
+- `enrolment_that_was_held_back_cannot_undo_a_revocation` (the case of section 7, "Forks": two signed states of one generation; after the revocation is anchored the other one is put in place, and a third state built on it; both are refused. Control: the anchored state gives its keys)
+- `anchor_step_refuses_a_change_with_a_stale_parent` (two changes built side by side; the second administrator step refuses)
+- `crash_in_a_revocation_is_pending_or_complete` (a stop at each step of "Forks"; the next command reports the true state, and no stop leaves a revoked key valid after "complete")
 - `revocation_is_not_reported_complete_until_the_anchor_is_raised` (the administrator step is skipped; the verb fails and names the risk)
 - `older_registry_can_only_remove_an_enrolment`
 - `approval_that_outlives_the_retention_of_its_halt_is_refused`
@@ -777,6 +866,14 @@ Negative tests in which the agent tries to authorize itself:
 - `forged_principal_gives_no_override`, `copied_authorization_with_a_changed_field_gives_no_override` (ADR)
 - `approver_the_run_can_act_as_is_refused` (ADR, `0053:1544`): a `uid` principal is refused
 - `phase_that_appends_an_override_settle_to_its_journal_is_refused`, `phase_that_replaces_a_bundle_blob_is_refused`
+- `restored_row_after_a_revocation_gives_no_override` (a signed row is copied, revoked and put back within its 24 hours; a second case puts in another real signature for the same attempt that was made before the revocation. Control: the same row without the revocation is honored)
+- `restored_old_run_gives_no_override` (the journal, the retention record, the quarantine file, the store and the approvals file are saved while the run waits with a live approval, and put back together after: a quarantine, a repair, a shortening, a purge, a decline, a spend. One case each. Control: the set is put back with none of these acts between, and the approval is honored)
+- `missing_freshness_record_gives_no_override` (absent, not readable, a line that does not parse, not protected, of another host)
+- `line_that_an_agent_adds_can_only_refuse`, `user_cannot_remove_or_change_a_freshness_line` (live, per platform)
+- `freshness_line_stands_before_the_act` (a stop between the two, for each act of 7a; an unwritable record makes no command say "revoked")
+- `override_of_a_key_that_was_never_enrolled_is_not_reported_as_accepted` (the agent writes the row, the settle and a real signature of its own key, with that key and a claimed generation; one case before `RunDone` and one after; also with a "spent" line that it added. Control: the same journal with an enrolled key)
+- `signature_from_outside_the_enrolment_fails_a_replay` (before the enrolment, after the revocation, after the expiry)
+- `first_enrolment_with_a_substituted_part_is_refused` (another key, another host, another class, an old record; its form follows question 9 of section 16)
 - `approve_answer_over_the_owner_socket_is_not_an_approval`
 - `agent_cannot_enable_overrides_through_config`
 
@@ -795,7 +892,7 @@ Slice C of ADR 0053 ("Implementation gate") is not a slice of this design. The o
 | S2 | The isolation profile, the proven table and the dispatch identity record. | `crates/sandbox/src/`, `crates/driver/src/adw/production.rs`, `crates/journal/src/runlog.rs` | S1; the OV-2 text; question 3 of section 16 | medium |
 | S3 | Boundary work for Linux with Bubblewrap, on ARM64 and AMD64: containment of tool-started processes, no operator terminal, host IPC closed, and I-8; each with its live negative test. Its first part is slice S3a of 5.1a, which touches the sandbox crate only: AUTHORIZED by the owner (fourth form), landed as `312a1f23b0`. The rest of S3 has no go-ahead; it includes the request and the record of the two capabilities on the ADW route and the six follow-ups of 5.1a. ARM64 and the whole route were probed on 2026-12-29 (5.1a). | `crates/sandbox/src/backends/`, `crates/driver/src/adw/production.rs`, `crates/tools/src/` | S2 | large |
 | S4 | The authorization contract, the host verifier, the test-only authenticator with its two guards (6.4), and the FIDO2 user-verification backend, with separate-device signing. | not designed in detail | an owner decision (questions 1 to 3) | large |
-| S5 | The protected trust registry: signed registry, the anchor with `min_generation`, enrol and revoke verbs, the administrator step of a revocation. | not designed in detail | S4 | medium |
+| S5 | The protected trust registry: signed registry, the anchor with `min_generation`, enrol and revoke verbs, the administrator step of a revocation. Since revision 11 also the state digest and the chain (section 7) and the freshness record (7a). | not designed in detail | S4; questions 9, 11 and 12 of section 16 | large |
 | S6 | `omp adw approve` with its revoke form, and `decline`; added to the protected touch. The approve verb puts the justification into the per-run store. | `crates/app/src/adw_cmd.rs`, `crates/app/src/cli.rs`, `crates/envd/src/admission.rs` | S4, S5; D5-G3 store release; the OV-2 amendment; Slice C of the ADR; questions 1, 2 and 4 of section 16 | medium |
 | S7 | `adw_override_gate` wired into both settle sites, resume and the approve verb; the switch. | `crates/driver/src/adw/` | S2 to S6; the OV-1 to OV-8 build; D6-G13 items 1 to 11 | small |
 | S8 | The Apple Secure Enclave backend with its signed helper. | not designed | a signing story (ADR 0070 O3) | large |
@@ -816,7 +913,7 @@ Checks: `just lintx`, `just clippy`, `just remote-test-pkg <pkg>`. The live test
 
 ## 15. What stays unsolved
 
-1. **A subverted host.** A process of the user outside the boundary can replace the `omp` binary or drive the host. Then no check runs. Such a process can also fake an ordinary acceptance. A signed row keeps one property: an honest verifier that replays the journal finds no valid row.
+1. **A subverted host.** A process of the user outside the boundary can replace the `omp` binary or drive the host. Then no check runs. Such a process can also fake an ordinary acceptance. A signed approval keeps one property: an honest verifier that checks the signature and the enrolment of the key (10.3) finds no valid override. A replay that only looks for a row does not have it.
 2. **The confirmation class is declared, not proven.** The host cannot verify that a device is separate or that a helper is the only route to a key. A wrong declaration at enrolment weakens C-4 to nothing.
 3. **Verification is not intent.** An operator can verify without reading.
 4. **Secure Enclave signatures carry no verification flag.** The host relies on the enrolment record for C-2.
@@ -829,9 +926,12 @@ Checks: `just lintx`, `just clippy`, `just remote-test-pkg <pkg>`. The live test
 11. **I-8 is open** (5.1a). S3a closed three gaps on Linux: the capability exists, the filter is in every network mode, and undeclared descriptors are sealed. The probes of 2026-12-29 met the behaviour on AMD64 and, with two gaps, on ARM64, also through `omp adw run`. Still open: the two gaps on ARM64; the route does not request or record the capabilities; Seatbelt, which claims neither; the signal rule with an open network, which rests on the process namespace alone; and the six follow-ups listed in 5.1a.
 12. **A revocation is not instant.** Until the anchor is raised, an older registry restores the key (section 7).
 13. Not analysed: Windows; the relation of M8 to M2; the wire details of each authenticator backend; the guest image; remote attestation.
-14. **The retention files are not signed.** A process of the user outside the boundary can forge a retention record, remove a quarantine file or put back an older copy of the journal and the record together. Nothing in the files shows that (D6-G13 item 9). Only the write isolation protects them, and only from the paths of the run. The signed approval still binds one attempt, its evidence and its two times.
+14. **The retention files are not signed.** A process of the user outside the boundary can forge a retention record, remove a quarantine file or put back an older copy of the journal and the record together. Nothing in the files shows that (D6-G13 item 9). Only the write isolation protects them, and only from the paths of the run. The signed approval still binds one attempt, its evidence and its two times. That is not enough: an older copy also takes back a revocation, a repair, a shortening, a purge, a decline and a spend. The freshness record is to close that for overrides (7a) and does not exist.
 15. **The justification leaves the host** when it is signed on a separate device. `omp` cannot delete it there (question 2 of section 16).
 16. **The first key rests on an administrator.** Whoever holds administrator rights at the first enrolment can name the key. Whatever question 9 adds, the host cannot prove which person held it that day.
+17. **What the operator reads on the governed host is not signed.** The signature covers the words and the names of the case that the device showed, and the evidence only as a digest that no person can read. The judge's feedback is shown on the governed host (OV-3), where a process of the user can imitate the output. So a person can be misled about why the attempt was rejected.
+18. **The time of honoring is not provable later** (10.3, the limit under "What shows an override again later").
+19. **Any process of the user can block overrides**, by adding lines to the freshness record or breaking a file. It can only refuse; it can never permit.
 
 ## 16. Questions
 
@@ -863,7 +963,7 @@ Accepted by the owner in the third form, and no longer questions: the default-of
 
 **For the owner only, unanswered.**
 
-1. **The approval of this design, the RF-10 answer and the acceptance of a secret scanner.** The owner's answer of the fourth form: "Not yet: isolation is unproven and no scanner has been run". Recommendation: unchanged, none of the three now. What would change it: the live tests passed on each combination that is to be proven, with the capability requested and recorded on the route (5.1a); a scanner run on real evidence (section 11); and the ten decisions below. S3a is built since then. On RF-10 he answered again on 2026-12-29 (section 2d): it stays disabled until this corrected design has passed an independent review, and he decides after that. The review comes next.
+1. **The approval of this design, the RF-10 answer and the acceptance of a secret scanner.** The owner's answer of the fourth form: "Not yet: isolation is unproven and no scanner has been run". Recommendation: unchanged, none of the three now. What would change it: the live tests passed on each combination that is to be proven, with the capability requested and recorded on the route (5.1a); a scanner run on real evidence (section 11); and the twelve decisions below. S3a is built since then. On RF-10 he answered again on 2026-12-29 (section 2d): it stays disabled until this corrected design has passed an independent review, and he decides after that. The first review failed revision 10 (section 17). A second one comes next, on revision 11.
 
 **Open since the answers of 2026-12-29 (revision 8).** The owner's words do not settle these. Nothing is chosen here. While one is open, the part of the design that needs it is incomplete, and overrides stay off in any case.
 
@@ -872,11 +972,13 @@ Accepted by the owner in the third form, and no longer questions: the default-of
    - B: one call that does the same and waits for the signature without a lock. The same amendment. The terminal must stay open until the device answers.
    - C: as A, but `issued_at` comes from the clock of the signing device. A device clock that is behind makes the approval shorter; one that is ahead gets it refused.
    - Recommendation: A. A separate device needs time, and one clock leaves nothing to compare.
+   - Whatever is chosen (revision 11): the challenge is the identity of the request, so a signature serves one attempt, one text and one pair of times. When the signature comes back, every check of the approve command runs again under both locks. The first signature that is stored wins, and a second one for the attempt fails `rows`. A revocation voids every request for the attempt that was made before it (7a).
 2. **How does a separate device show the justification, and what is signed?** The row holds only the hash of the sealed text. The device must show the words, and the ADR lets no hash of the plain words stand in the journal or in a row.
    - A: the request carries the words. The challenge also covers a hash of the words with a random salt; the salt is sealed with the text in the store. The device shows the words and proves them against that hash. The copy on the device counts as an export that the user made, with the ADR's warning and its export event.
    - B: the operator types the words on the device, and they come back with the signature. The governed host then seals them. The words exist on the device too, and OV-3, which reads them at the terminal of the host, has to be amended.
    - C: no separate device for the first release; only a signed helper on the host (`exclusive-helper`). No words leave the host. That needs a signed build, which omp has only as a plan (ADR 0070 O3), and drops the recommended deployment of 6.2.
-   - Recommendation: A. It keeps the recommended deployment, and the operator sees what he signs.
+   - Recommendation: A. It keeps the recommended deployment, and the operator sees what he signs. Since revision 11 section 10.3 says how the words, the sealed text and the signature are tied, for A and for C. B does not work as one exchange: `justification_ref` is the hash of the sealed bytes and stands inside what is signed, so the host has to seal the words before the device can sign.
+   - In force until he answers: no signing on a separate device.
 3. **What form has the dispatch identity record (10.4)?**
    - A: optional fields on the dispatch record of today, as `confinement` is. Older builds still read ordinary runs. A dispatch without the fields gives no override.
    - B: a new kind revision for every run. An older build then finds each new run unsupported.
@@ -891,33 +993,71 @@ Accepted by the owner in the third form, and no longer questions: the default-of
    - B: choose and build one headless key-management backend before the first override. He called such backends optional, and none is chosen.
    - Recommendation: A for the first release, and B when such a host is needed.
 6. **What does the override settle keep of the signature, and what does a replay verify?** ADR 0053 OV-2, point (e).
-   - A: the settle carries the envelope and the public key. A replay verifies the signature from the journal alone. Whether the key was enrolled at that time stays as recorded. Check 4 of OV-4, the equality of the whole settle, needs a defined input for these fields.
-   - B: the settle keeps only `approval_digest`, and a replay reads the envelope in the approvals file. The audit then rests on that file.
-   - Recommendation: A. The envelope holds typed values only, so it may stand in the journal.
+   - A (rewritten in revision 11): the settle carries the envelope, the public key and the salted commitment to the words. A replay verifies the signature, looks the key up in the registry of today, which keeps every entry (T-8), and needs the "approval spent" line (10.3). When one of them cannot be shown, the run is not reported as accepted. Check 4 of OV-4, the equality of the whole settle, needs a defined input for these fields.
+   - B: as A, but a run for which it cannot be shown is reported as accepted with the mark "override not verified". That helps when the registry was lost or the journal was moved to another host, and it lets a forged override read as an acceptance with a mark.
+   - C: the settle keeps only `approval_digest`, and a replay reads the envelope in the approvals file. The audit then rests on a file that any process of the user can write.
+   - Recommendation: A. The envelope holds typed values only, so it may stand in the journal. Until revision 10 this question recommended a check of the signature alone; the review showed that it proves possession of a key and no authorization.
+   - In force until he answers: an override that a replay cannot verify is not folded, and its run is not reported as accepted.
 7. **What does the later revocation of a key mean for an override that is already in the journal?** ADR 0053 OV-2, point (f).
-   - A: it stays, shown as approved by a key that was revoked later. This is the proposal of 10.7.
+   - A: it stays, shown as approved by a key that was revoked later. It needs the proof of 10.3 that the override was honored before the revocation.
    - B: it becomes void, and the run is no longer reported as accepted.
-   - Recommendation: A for a normal revocation. A key that was misused is another case: the override itself has to be judged then, and no command for that exists.
+   - Recommendation: A for a normal revocation. A key that was in wrong hands is question 12.
+   - In force until he answers: B.
 
 8. **Do the signatures belong to option D, or do they come after it as option C?** The third form requires them; the note of 2026-12-29 calls them "a subsequent strengthening mechanism" to evaluate. In every case no approval is honored without them.
    - A: they stay in this design. One independent review reads isolation and signatures together. The build order is isolation first, signatures after it, and approvals stay disabled until both stand.
    - B: this design is cut down to isolation and reviewed alone. The signatures become a design of option C that is evaluated and reviewed afterwards. A passed first review then still lets nothing be honored, because isolation names only an OS account.
    - Recommendation: A. Only the whole path shows that no approval rests on an OS account, and "subsequent" is kept as the order of building. B is closer to the letter of the note.
 9. **What ties the first key to a person, beside the administrator act?**
-   - A: the new key signs its own enrolment record (the key, its class and the host), with presence and verification, and the operator compares the fingerprint on the signing device with the one that the administrator step shows.
+   - A: the new key signs its own enrolment record (the key, its class and the host), with presence and verification, and the operator compares the fingerprint on the signing device with the one that the administrator step shows. The review calls this not sufficient, and that is right: an agent with a key of its own can start it, and the display on the governed host can be imitated.
    - B: as A, and the authenticator also proves its make with a certificate of its manufacturer. That shows hardware and not a person, and which backends can do it was not checked.
-   - Recommendation: A. It proves that somebody with the key in hand was there. That this was the right person stays a trust in the administrator (section 15, item 16).
+   - C (added in revision 11): the administrator step does not run in the user's session and not through a password prompt there. The administrator logs in with his own account at the console and starts the installed `omp`, which the user cannot write. The step draws a random value and shows `host_id`. The signing device shows the host, its own fingerprint and the class, and signs the record with that random value. The administrator types the fingerprint that he reads on the device in his hand; the step compares it with the key that signed, and writes the anchor in the same act. A key of the agent has another fingerprint, a record for another host has another `host_id`, and an old record has another random value.
+   - D: as C, and the operator and the administrator must be two persons. That does not fit a machine with one owner.
+   - Recommendation: C (until revision 10: A). It takes the comparison off the display that an agent can reach. That the person at the console was the right one stays a trust in the administrator (section 15, item 16). It needs an account for the administrator and an `omp` that the user cannot write; neither was checked on a real host.
+   - In force until he answers: no first key can be enrolled.
 10. **What becomes of claim approvals (`[[adw_claim_approval]]`, ADR 0053 D5-G3)?** Such a row is given before a run, for one text of a workflow. It names no evidence and has no expiry, so it cannot be bound as his note asks.
    - A (in force): none is honored. A phase that relies on one settles `unverified`.
    - B: a row gets a signature with presence, bound to the workflow text and an expiry. It still names no evidence, so the owner has to except it from his rule.
    - C: a claim is approved case by case, after the attempt, when its evidence exists, with the contract of section 6.
    - Recommendation: A now, and C if claim approvals are needed once the override path works.
+11. **What keeps a revocation, a spent approval, a repair, a purge and a decline from being undone by old files?** (Added in revision 11; review, findings 1 and 2; section 7a.) Every file of a run can be put back by another process of the user.
+   - A: a file that can only grow. An administrator creates it once, beside the anchor, and sets the file system's append-only flag, which only an administrator can clear. Every process of the user may add a line. No service runs, and a later act needs no administrator. A file system without the flag gives no override. (External: `chattr +a` on Linux and `chflags sappnd` on macOS; neither was tried here.)
+   - B: a small system service holds the lines. It can also stamp its own time, which closes the limit in 10.3. It is one more program to install and to keep safe on each platform.
+   - C: no new part. For each revocation, repair, shortening and purge the administrator raises a time in the anchor, and every approval that started earlier is void. It voids the other waiting approvals too, and it does not cover a decline, a spent approval or an automatic quarantine.
+   - D: accept it and say so. ADR 0053 names this limit already, and such a process can fake an ordinary acceptance without any override. It goes against "Previous approvals remain void" (section 2c) wherever old files are put back, so only the owner can choose it.
+   - Recommendation: A, after a live test on each platform; B where the time of honoring has to be provable.
+   - In force until he answers: no host has such a record, so no approval is honored.
+12. **What happens to overrides that are already settled when their key turns out to have been in wrong hands?** (Added in revision 11; asked by the review.) A normal revocation is question 7.
+   - A: the overrides from a time that the administrator names are void, the earlier ones stay with a mark. The holder of a stolen key can sign an earlier time, so this needs the order of lines of question 11, and somebody has to know when it began.
+   - B: every override of that key is void, whenever it was made. Its runs are no longer reported as accepted. What was already released on them is not undone; the command lists the runs.
+   - C: all stay with a mark, and a person judges each one. No command for that exists.
+   - Recommendation: B. The day on which a key was lost is seldom known.
+   - In force until he answers: B.
 
 One more question touches 10.7 and is asked in ADR 0053, not here: whether a finished acceptance falls when its evidence is shortened or purged on purpose.
 
 ## 17. Revisions
 
-**Revision 9 to 10: the owner's answer on confinement (2026-12-29).** Section 8 counts only `OmpConfined`. The design is still neither independently reviewed nor approved.
+**Revision 10 to 11: the independent review of 2026-12-29 (verdict FAIL, 6 P1 and 2 P2).**
+
+Provenance. The reader is a model of another provider that wrote no part of this file. It read revision 10 at commit `c02070e713`, lines 1 to 1019, with one quote for each block of 100 lines. It ran nothing and did not repeat the probes. The report is the session record `agent://DesignReview`; it is no file of this repository. The author checked each finding against this file, ADR 0053 at the same commit and the source. This is not a pass. Revision 11 has had no review, and the owner's condition ("has passed independent review") is not met.
+
+| Finding | Verdict | Why, and what changed |
+|---|---|---|
+| 1 (P1): a revoked approval can be put back | CONFIRMED | A revocation only removed a row from a file that any process of the user can write (OV-2; 10.6), and no check read anything else. Open for 24 hours at most. New section 7a; 10.5 to 10.8. What holds the fact: question 11. In force: no approval is honored. |
+| 2 (P1): a rollback undoes quarantine, repair, purge and spend | CONFIRMED | ADR 0053 D6-G13 item 9 says itself that nothing shows it when both files are put back, and section 15, item 14 said so. But 10.7 and 10.8 promised more than that. It also undoes a decline, which the review did not name. Section 7a, 10.7, 10.8, section 15; question 11. |
+| 3 (P1): a replay cannot show that the signer was authorized | CONFIRMED | 10.3 took the enrolment "as recorded". The row of 10.6 on the journal and section 15, item 1 were also wrong: replay check 3 looks up a row and no signature (ADR 0053 OV-2, the envelope, point 4). 10.3 "What shows an override again later", T-8, questions 6 and 7. The review thought that the registry state of that time has to be bound; a registry that drops no entry is enough for the enrolment, and the freshness record gives the order. |
+| 4 (P1): the words on the device are not tied to the sealed text | CONFIRMED, as a gap in the text | No key could sign that way: 10.1 kept a separate device out until question 2 is answered. But option A of that question named a hash and no procedure. 10.3 "The signed request"; question 2. Checking it showed that option B of question 2 cannot work as one exchange. |
+| 5 (P1): two states of one generation | CONFIRMED, and worse than stated | The review left open whether a fork can happen. It can, with no two requests at one moment: a signed enrolment that is held back undoes a later revocation (section 7, "Forks"). The anchor now holds the digest of the state. |
+| 6 (P1): no trust ceremony for the first key | CONFIRMED for the recommendation; REFUTED as an opening | T-6 already kept every first key out. The recommended option A of question 9 was not sufficient. Section 7, "The first key"; question 9 has two new options and another recommendation. |
+| 7 (P2): the rules for a key with a display contradict each other | CONFIRMED | The FIDO2 row of 6.2 and the class `authenticator-display` against reading 1 of section 2b. 6.2 and 6.3 corrected, the class withdrawn, one test case added. |
+| 8 (P2): the isolation proof is incomplete | CONFIRMED in part | True, and the file said so: I-8 stays OPEN and the guest route is not designed. REFUTED: the descriptor race. The seal runs in the forked child, so another thread of the host cannot slip a descriptor in (5.1a). FOUND while checking: "proven" was keyed by system, architecture and backend, so a probe of one launch route would have counted for a route that nobody probed. 5.1, 10.4, 10.5; three tests. |
+
+Its six missing questions: 1 and 2 are question 11; 3 is question 6; 4 is resolved in section 7; 5 is question 12; 6 is resolved in 10.3, apart from question 2. Its view of the open questions: 1 "conditionally sound" and 3 "sound in principle" got the conditions that it asked for (question 1; 10.4); 4, 5, 8 and 10 are "sound" and unchanged; 2, 6, 7 and 9 are changed as above.
+
+What this asks of ADR 0053, for its author. Nothing there was edited: the freshness record in what checks 2 and 21 read and in the revoke command; the salt in the sealed justification and the salted commitment in the settle; a replay that reads the registry (OV-2, points (e) and (f)); the text of the revoke command while no record exists.
+
+**Revision 9 to 10: the owner's answer on confinement (2026-12-29).** Section 8 counts only `OmpConfined`. The design was then neither independently reviewed nor approved.
 
 **Revision 8 to 9: the owner's answer on RF-10 (2026-12-29).** Section 2d is new. The council's principal for option D, the OS user, is named as ruled out. C-2 asks for presence beside verification, C-9 names the OS account, T-6 stops a first key that rests on an administrator alone, and questions 8 to 10 are added. Section 12 puts the independent review before the approval. Three tests are added.
 
