@@ -75,7 +75,7 @@ impl<C: Inference> Kernel<C> {
 	/// has exactly the old arguments and does not construct a hook payload.
 	async fn judge_local(
 		&self,
-		session: &Session,
+		session: &mut Session,
 		run: &LocalRun,
 		control: &RunControl,
 	) -> Result<(Box<RawValue>, LocalRun), KernelError> {

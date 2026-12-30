@@ -354,13 +354,18 @@ impl DynHost {
 		if let Some((effects, server)) = self.mcp.dynamic_effects(name.as_str()) {
 			let tool = name
 				.strip_prefix(server.as_str())
-				.and_then(|name| name.strip_prefix('/'))
+				.and_then(|name| {
+					name
+						.as_str()
+						.strip_prefix('/')
+						.map(|rest| name.slice_ref(rest))
+				})
 				.ok_or_else(|| DynFault::new("MCP target does not belong to its server"))?;
 			args = crate::devices_host::authorize_mcp(
 				&self.hooks,
 				owner.map_or("", Str::as_str),
 				&server,
-				tool,
+				tool.as_str(),
 				args,
 			)
 			.await

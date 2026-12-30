@@ -32,7 +32,7 @@ use crate::{
 	exec_network_diag::is_network_url,
 	exec_settings::{
 		EnvironmentInheritance, ExecSandboxMode, NetworkConfinement, ReadMode, SandboxGrant,
-		SandboxSettings, UnscopedWrites, is_credential_store_path, is_read_protected_path,
+		SandboxSettings, UnscopedWrites, is_read_protected_path,
 	},
 	path_deny::{lies_within, on_disk},
 	sandbox_proxy::{BrokerDenial, BrokerRefusal, EgressGrants, ScopedProxy, domain_matches},

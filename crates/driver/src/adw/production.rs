@@ -581,7 +581,6 @@ impl ProductionAdwHost {
 				// lintx-allow: error-format the refusal is shown as text
 				text:     sf!("it needs git, but {error}"),
 				guidance: None,
-				text:    sf!("it needs git, but {error}"),
 			}))
 	}
 
@@ -1175,6 +1174,7 @@ async fn imported(hold: GitHold, cancel: &CancellationToken) -> Option<RefusedCo
 				 and 			 staged files of the project are as before the phase. The files are as the \
 				 phase left them."
 			),
+		guidance: None,
 	})
 }
 
@@ -1563,6 +1563,7 @@ impl AdwHost for ProductionAdwHost {
 							Ok(answer) => (answer, None),
 							Err(refused) => return Ok(unstarted(refused)),
 							Err(refused) => return Ok(unstarted(refused)),
+						}
 					},
 					// `native` names the same path (ADR 0052 D5).
 					None => {
@@ -1578,7 +1579,7 @@ impl AdwHost for ProductionAdwHost {
 						};
 						let private = hold.as_ref().map(GitHold::directory);
 						let answer =
-							Box::pin(self.run_child(prompt, phase, held, private.as_deref(), cancel))
+							Box::pin(self.run_child(prompt, correction, phase, held, private.as_deref(), cancel))
 								.await;
 						if let Some(hold) = hold
 							&& let Some(refused) = imported(hold, cancel).await
@@ -1832,6 +1833,7 @@ fn judge_with_verification(
 				GateVerdict::Fail | GateVerdict::Inconclusive => {
 					rejected_by_gates(gate_facts(&assessment))
 				},
+			}
 			Err(error) => rejected_by_gates(not_evaluable(&error)),
 		};
 	}
