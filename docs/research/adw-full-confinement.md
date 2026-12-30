@@ -3,7 +3,8 @@
 Status: 2026-12-30. Design only; nothing here is built or released for building. The owner answered four questions on
 2026-12-29, then one on resuming runs, and four follow-ups on 2026-12-30; his words are in section 9 and are carried
 through every section. Signing is not designed here: it is the mechanism of
-`docs/research/adr0053-option-d-design-2026-12-27.md` ("the option D file", read at `b66c504585`). The code was
+`docs/research/adr0053-option-d-design-2026-12-27.md` ("the option D file", read at revision 14, `739bb13c2b`). Its approval
+ledger, on which this file relies, is new in that revision and nobody has reviewed it. The code was
 read on `omp2` at `c02070e713`, the branch `feat/adw-phase-grants` at `ed52095106`, `fix/guard-gaps` at `af123eb63d` and
 `feat/adr0053-retention` at `0eb91ff7da`. Line numbers are those of `omp2` unless a branch is named. No test was run for
 this note. A line marked **(read)** is a conclusion from the source that no test has shown yet. The owner's decision of
@@ -29,8 +30,9 @@ the day, verbatim:
   with a signature from a hardware authenticator.
 - `partial` is a transition: the workflow lists its exceptions, the user permits exactly those with such a signature, for
   24 hours unless he chooses otherwise and for 30 days at most. The list of possible exceptions shrinks with each slice.
-- omp cannot check such signatures yet. Until the option D file's mechanism is built, `partial` and the acceptance of
-  skills and memory do not exist. Full confinement itself, working memory, web reads and the workers do not wait for it.
+- omp cannot check such signatures yet. Until the keys, the registry and the approval ledger of the option D file are
+  built, `partial` and the acceptance of skills and memory do not exist. Full confinement itself, working memory, web reads
+  and the workers do not wait for them.
 - Whether a run may go on is one question and what its record proves is another. A phase that requires full confinement is
   never resumed past without proof, and an old `omp-confined` of an agent phase is no proof.
 - `omp2` records `omp-confined` too often **(read)**. The branch `feat/adr0053-retention` corrects most of it. See "What
@@ -432,7 +434,7 @@ start without it.
 | proposed | One typed request: create, replace or remove one skill by name, or add one memory entry. There is no path. |
 | validated | The host checks name, size, encoding and header, and that no skill written by the user has that name. The header has `name` and `description` and nothing else: `allowed-tools`, hooks, commands and extra files are refused. A proposal that fails is refused at once, with the reason. |
 | accepted | The user sees source, scope, the version that it replaces and the whole new text on a trusted confirmation path, and signs one proposal at a time ("Signed authorization" below). An answer at a terminal is not enough. No model, workflow, project file, setting or approval of the workflow accepts one. |
-| promoted | The process that asked for the signature checks it, and that the version to replace is still the current one, and writes a new version. Only sessions that start later see it. |
+| promoted | omp checks that the version to replace is still the current one. The approval ledger checks the signature, records it as used and says "granted". Only then omp writes the new version. Only sessions that start later see it. After a crash between the two the signature is spent and nothing was promoted; the user signs again. |
 | dropped, expired or rolled back | No session loads it. |
 
 Without the signing mechanism there is no accepted state. Then omp keeps no proposal at all: a text that nobody can accept
@@ -442,9 +444,10 @@ answer.
 
 - **Loading.** The signature and what it covers stay beside each version. A session loads a version only when the signature
   is valid for this text, name, scope and host, and its key was not revoked. Otherwise the session names the skill and
-  goes on without it. This shows that a person accepted this text. It does not show that it is the newest one: a program
-  of the user outside a sandbox can put an older accepted version back. Such a program can also write a skill as the
-  user's own file, which carries no signature.
+  goes on without it. No ledger is asked for this. It shows that a person signed this text, and not that it is the newest
+  one or still wanted: a program of the user outside a sandbox can put back an older version, a removed one, or one whose
+  acceptance he broke off after signing. Such a program can also write a skill as the user's own file, which carries no
+  signature.
 - **Provenance.** Each proposal and each version keeps run, workflow digest, phase, attempt, model, time, digest, the
   version that it replaces, and which key accepted it when. A session that loads the skill can show this.
 - **Versioning.** A replacement names the digest that it is based on. If the current version is another one, the user is
@@ -554,13 +557,14 @@ phase never loses in silence what it depends on.
   that stands before the start makes it invalid. A start, a restart or a resume moves no end. To go on longer takes a new
   request, a new signature and a new end.
 - **Revocable.** `omp trust --revoke --partial WORKFLOW` ends it. So does a material change: when any bound field differs,
-  omp removes the permission, and changing the file back does not bring it back. omp reads the permission, the key and the
-  registry in the preflight, before each dispatch, at a resume and before each use of an exception. When the permission is
-  gone or over during a phase, omp ends the programs of the exceptions and stops the phase. The attempt is then uncertain,
-  and a resume does not repeat it. What holds against a copy of the removed permission is in "Signed authorization".
+  the permission ends, and changing the file back does not bring it back. (A change that is undone before omp asks again is
+  not seen.) omp asks for the permission in the preflight, before each dispatch, at a resume and before each use of an
+  exception. When it is gone or over during a phase, or nobody can confirm it any more, omp ends the programs of the
+  exceptions and stops the phase. The attempt is then uncertain, and a resume does not repeat it. Who keeps the permission
+  is in "Signed authorization".
 - **Refused, and never adapted.** Without a valid permission the run stops in the preflight. The text names the exception,
-  the reason (no signing on this omp, no enrolled key, none, expired, revoked, workflow changed, program changed) and the
-  command. There is no weaker way to say yes.
+  the reason (no signing on this omp, no ledger on this machine, no enrolled key, none, expired, revoked, workflow changed,
+  program changed) and the command. There is no weaker way to say yes.
 - **Counts for nothing.** The record says `partly-confined` with the exceptions, also when no exception was used. It
   satisfies no policy that asks for full confinement. The run keeps no judge feedback and no proposal, and is eligible for
   no override. What earlier phases stored is removed before the dispatch, as ADR 0053 says already.
@@ -571,13 +575,18 @@ phase never loses in silence what it depends on.
   store can never be exceptions.
 
 **Limit.** A program that runs as an exception has the user's rights. It cannot sign, so a row that it writes is worth
-nothing. It can replace the omp binary, and it can put back files that were valid before.
+nothing, and it cannot write the ledger. It can reach the ledger's socket and there only ask, cancel or block. It can also
+start a changed omp that asks nobody. Whether that is acceptable is question 14 of the option D file.
 
 ### Signed authorization
 
-This design has no signing of its own. It uses the contract (C-1 to C-9), the authenticators, the confirmation classes and
-the key registry with its anchor from sections 6 and 7 of the option D file. Its slices S4 (contract, verifier, FIDO2 with a
-separate device) and S5 (registry) build them once for both. Neither is released, and nothing of them exists.
+This design has no signing and no store of permissions of its own. It uses the option D file: the contract (C-1 to C-9),
+the authenticators and the confirmation classes of its section 6, the key registry with its anchor of section 7, and the
+approval ledger of section 7a. Its slices S4 (contract, verifier, FIDO2 with a separate device), S5 (registry) and S13
+(ledger) build them once for both. None is released, and nothing of them exists.
+
+**The ledger is unreviewed.** The independent review that passed read revision 12, before the ledger. So what this section
+and slices 5b and 9b take from it can still change, and neither slice should be released before that review.
 
 **What follows from that file for the user**
 
@@ -586,7 +595,10 @@ separate device) and S5 (registry) build them once for both. Neither is released
   is admitted (it rejects the TPM for this), and Windows is not analysed there.
 - *The trusted confirmation path* is its rule C-4: the signature is made on a separate device, or through a signed helper
   that shows what it signs. By the owner's earlier words a security key plugged into the agent's own machine is not enough.
-- *No device, no key, a registry that cannot be read:* no permission and no promotion. Work under `full` goes on.
+- *The ledger* is a small service with an account of its own. An administrator installs it once on each machine and acts
+  again at each of its updates. It needs no network. On macOS it perhaps needs a signed build, which omp does not have.
+- *No device, no key, no ledger, or a registry that cannot be read:* no permission and no promotion. Work under `full` goes
+  on.
 
 **The kinds of act.** Each kind has its own request with a closed schema and its own name inside the signed bytes, so a
 signature for one act never counts for another. The common part is that file's: `host_id`, `freshness`, `key_id`,
@@ -596,39 +608,43 @@ signature for one act never counts for another. The common part is that file's: 
 |---|---|---|---|
 | override (option D file, 10.3) | unchanged | 24 hours at most | once |
 | `partial` | the table in "Partial confinement", all phases of one workflow in one request | 24 hours by default, 30 days at most | by each start, resume and exception until it ends |
-| `promote` | skill or memory entry, name, scope, whole text, digest of the version that it replaces, run, phase, attempt | with the process that asked, after minutes at most | once |
+| `promote` | skill or memory entry, name, scope, whole text, digest of the version that it replaces, run, phase, attempt | with the session, minutes at most | once |
 | `rollback` | name, scope, whole text that comes back, digests of both versions | the same | once |
 
-**How a used or cancelled signature stays dead.** The option D file (7a) shows that a program of the user can put back any
-file that he can write, a cancelled permission included.
+**How a used or cancelled signature stays dead.** A program of the user can put back any file that he can write. The owner
+answered this for overrides with "a protected, rollback-resistant approval ledger combined with single-use, session-bound
+cryptographic challenges" (section 2e there). The ledger serves the kinds of this file too:
 
-- `promote` and `rollback` fit its proposal, one signature for one process: the command that asked holds a random value in
-  memory and is the only one that can use the answer.
-- `partial` for 30 days does not fit, because it has to outlive the process. Its cancellation needs a place that programs
-  of the user cannot change. The registry is one: its valid state is fixed by an anchor that only an administrator can
-  change. So a cancellation can be a signed change of the registry that lists the digest of the cancelled request. It is
-  complete once the administrator has confirmed it. Until then omp removes its copy at once, says "cancelled here;
-  a copy could be used until TIME", and does not say "revoked". This is question 2 in section 10.
-- **In force until he answers:** a `partial` permission counts only in the process that asked for it. `omp adw run` or
-  `resume` itself makes the request and waits. Ending the process ends the permission. A resume needs a new signature.
+- *`promote` and `rollback`* are one session each: the ledger draws the challenge, the person signs, and the ledger checks
+  and records the use in one step. The challenge is only in its memory, so an old file or an old state of the ledger
+  revives none. The earlier proposal, one signature for one process, is gone there and here.
+- *`partial`* is an entry on the ledger's disk, and the entry is the permission. A file of the user that says the same
+  counts for nothing. The signature serves once, to write the entry. The ledger compares every bound field each time that
+  omp asks. A cancellation holds as soon as the ledger has written it, without an administrator, and only then the command
+  says "revoked".
+- *What this leaves open.* When a whole machine is put back to an older state, a cancelled `partial` permission can come
+  back until its end. An update of the ledger stops a running `partial` phase. The other limits are listed in 7a.
+- *Not chosen for `partial` yet.* The owner chose the ledger for overrides. Whether it also keeps these permissions is
+  question 15 of the option D file, which replaces question 2 of this file. This design is written for its option A.
+  **In force until he answers** is its option C: a permission counts only in the process that asked for it, and each run and
+  each resume needs a new signature.
 
-**What can ship before S4 and S5, and what cannot**
+**What can ship before the signing mechanism, and what cannot**
 
 | | Slices |
 |---|---|
 | Does not need a signature | 1 to 4; 5a, working memory; 6, web reads; 7, MCP over stdio with the approval of the phase-grants branch; 8, extension tools; 9a, the user's own opt-in to `full`; 12, safe replay; resuming ordinary runs before the default changes |
-| Waits for S4 and S5, and for that file's questions 1 (when and by whose clock is signed), 8 (whether signatures belong to that design or to a later one), 9 (the first key) and 13 (enrolment) | 9b, `partial`, also `--run`; the change of the default (10), since `partial` is its transition; from 11 only the removal of exceptions |
-| Waits also for its question 2, whether a text may go to a separate device | 5b: accepting, versions and rollback. A proposal is a sealed text of the run, so its copy on the device is an export under ADR 0053. A request for `partial` holds names, paths and digests and no such text. |
+| Waits for S4, S5 and S13, a review of the ledger, and that file's questions 9 (the first key), 13 (enrolment) and 14 (a replaced `omp`) | 5b, accepting, versions and rollback; 9b, `partial`, also `--run`; the change of the default (10), since `partial` is its transition; from 11 only the removal of exceptions |
+| 5b waits also for its question 2, whether a text may go to a separate device | A proposal is a sealed text of the run, so its copy on the device is an export under ADR 0053. A request for `partial` holds names, paths and digests and no such text. |
+| 9b waits also for its question 15 | With option A as above. With option B or C it needs S4 and S5 and not S13. |
 
 - Neither waits for what only overrides need: the proven isolation of S2 and S3, the approve command and gate of S6 and S7,
   a scanner, or the answer to RF-10. In the other direction, an enrolled key and a valid permission honor no override; its
   switch and RF-10 stay as they are.
 - No interim form ships. A terminal answer, a password, a software key or a test key gives no permission, also behind a flag.
 
-**What S4 and S5 must allow**, for the author of the option D file, which is not edited here: a closed list of kinds of act
-with their own request; the time limit (C-6) and the single use (C-7) as properties of the kind, with those of an override
-unchanged; a request that was signed under an earlier state of the registry stays valid while its key stands in the present
-one, else each new key would end every permission and every accepted skill; and, if question 2 is answered with A, a list of cancelled digests in the signed registry state.
+**What this file asked of that one** is in its revision 14: a closed list of kinds, time limit and single use as
+properties of the kind, and a signature that stays valid under a later state of the registry while its key stands.
 
 ## 4. With the branch `feat/adw-phase-grants`
 
@@ -666,12 +682,12 @@ None is released for building. Each is one pull request, has its tests in sectio
    answer and find dependencies without network?
 5. **The broker contract with `memory` and `skills`**, in two pull requests. **5a:** the contract and working memory; what
    would need an acceptance is refused by name. **5b:** proposals, signed acceptance, versions and rollback. 5b waits for
-   S4 and S5 of the option D file and for its question 2.
+   S4, S5 and S13 of the option D file and for its question 2.
 6. **The broker `web-read`.**
 7. **MCP over stdio** as workers.
 8. **Extension tools** in the phase's sandbox.
 9. **The user's choice.** **9a:** his own setting `sv_adw_confinement full`. **9b:** `partial` with exceptions and its
-   signed permission. 9b waits for S4 and S5.
+   signed permission, kept by the ledger. 9b waits for S4, S5 and S13 and for question 15 of the option D file.
 10. **The default** (section 6). It waits for 9b.
 11. **Fewer exceptions**: each further worker or broker (MCP over HTTP, web search, forge, debug adapters) on its own, each
     broker after the owner's approval, and each takes its name out of the table of exceptions.
@@ -694,12 +710,12 @@ Slice 1 can come first because it withholds what slice 2 learns to place. Two th
 | `confinement = "partial"`, from slice 9b until the table of exceptions is empty | runs with the listed exceptions, while a signed permission is valid | `partly-confined` | no |
 
 **When the default may change.** All of these hold: slices 1 to 9 with both parts are on `omp2`, so the signing mechanism
-too; a person enrolled a key and permitted `partial` on real hardware, on Linux and on macOS; the notice was in at least one
-release; the workflows of this repository and one of each kind the owner names run under `full`, on Linux and on macOS; no
-`outside` entry is untraced. The owner decides it. A date alone does not.
+and the ledger too, reviewed; a person enrolled a key and permitted `partial` on real hardware, on Linux and on macOS; the
+notice was in at least one release; the workflows of this repository and one of each kind the owner names run under `full`,
+on Linux and on macOS; no `outside` entry is untraced. The owner decides it. A date alone does not.
 
-A user without a suitable device can never use `partial`. After the change his workflow runs under `full` or is refused. The
-notice says this from its first release.
+A user without a suitable device, or without an administrator who installs the ledger, can never use `partial`. After the
+change his workflow runs under `full` or is refused. The notice says this from its first release.
 
 **What stays compatible**
 
@@ -776,8 +792,10 @@ is the drafter's.
 > confinement and promotion of agent-generated skills or memory into persistent trusted state. Support platform-native
 > hardware-backed authenticators and external security keys through a common interface. Bind authorization to the exact
 > operation through a trusted confirmation path. Temporary untrusted phase-local memory does not require individual
-> signatures. Fail closed when secure authorization is unavailable." The mechanism is the one for overrides, with a
-> separate kind of act for each. A signature for one kind counts for no other, and no such signature honors an override.
+> signatures. Fail closed when secure authorization is unavailable." The mechanism is the one for overrides, its approval
+> ledger included, with a separate kind of act for each. A signature for one kind counts for no other, and no such
+> signature honors an override. (That the ledger also keeps the permissions for partial confinement is open: question 15 of
+> the option D file.)
 >
 > *Partial confinement.* OWNER-CONFIRMED (2026-12-29, answer 4): "Permit partial confinement only as an explicit,
 > transitional, user-authorized compatibility mode. Bind authorization to the effective workflow digest, phase,
@@ -895,6 +913,7 @@ sandbox into a failure (`OMP_REQUIRE_LIVE_BUBBLEWRAP=1`). Each runs on Linux and
 | 5a | `without_signing_nothing_is_kept` | `uses = ["skills"]` is refused in the preflight, a request to keep a memory entry is refused by name, and no text of it stays in any file | working memory works |
 | 5a | `automatic_learning_leaves_no_trace_of_a_full_phase` | autolearn and periodic retention write nothing persistent | the ordinary phase does |
 | 5b | `only_a_signature_over_this_text_promotes_it` | a terminal answer, a row without a signature, one for another text, name, scope, base version, host or kind of act, a revoked key, and a second use promote nothing, and no session loads the proposal | a valid one loads in the next session |
+| 5b | `a_promotion_writes_only_after_the_ledger_granted_it` | without a ledger, with one that refuses, and after a crash between "used" and the write, no version exists; the same signature does not serve again | a granted one is written |
 | 5b | `an_accepted_skill_grants_nothing` | `allowed-tools`, hooks and extra files are refused; a command from the skill is judged as before | the text itself loads |
 | 5b | `a_session_loads_no_altered_version` | after a change of text, signature or key state the skill is named and not loaded | the unchanged one loads |
 | 5b | `a_rollback_is_a_signed_act_and_restores_only_text` | without its own signature nothing comes back; with it the text, source and scope are right, derived memory is gone, and a permission revoked since stays revoked | removing the skill needs one command and no signature |
@@ -911,18 +930,22 @@ sandbox into a failure (`OMP_REQUIRE_LIVE_BUBBLEWRAP=1`). Each runs on Linux and
 | 9b | `only_a_signature_permits_partial` | a terminal answer, a row without a signature or with one for another act, host or workflow, a missing registry, no enrolled key and no person present each refuse the run in the preflight | a valid signature starts it |
 | 9b | `a_permission_is_bound_to_everything_it_names` | a change of workflow, phase, `uses`, exception, program or its digest refuses the run, and changing it back does not help | the unchanged one runs |
 | 9b | `a_permission_ends_and_is_never_extended` | 24 hours without `--for`; more than 30 days is refused; at the end, after a cancellation and with a clock set back it refuses the start, the next dispatch, a resume and the next use in a running phase; the end is the same after a restart and a resume | a shorter time that the user chose holds; a new signature gives a new end |
-| 9b | `a_cancelled_permission_does_not_come_back` | after the process ended or, with option A of question 2, after the administrator confirmed, a copy that is put back is refused | before that, the command says how long a copy could be used |
+| 9b | `a_cancelled_permission_does_not_come_back` | after "revoked" every file of the user is put back and the ledger is restarted, and the run is still refused; when the ledger cannot be reached the command fails and does not say "revoked" | before the cancellation two runs in a row use one permission |
+| 9b | `without_the_ledger_no_exception_runs` | no ledger, one of an unknown version, and a connection that is lost during a phase: refused in the preflight, or the programs of the exceptions are ended and the phase stops; a file of the user that claims a permission changes nothing | a phase under `full` runs without a ledger |
 | 9b | `only_the_listed_exceptions_act_outside` | another configured server and a new one are withheld and named | the listed one starts |
 | 9b | `partial_counts_for_nothing` | the record is `partly-confined` also with no exception used; no feedback stays, earlier texts are removed, and no override is possible | a full run keeps its feedback |
 | 9b | `a_permitted_partial_run_resumes_as_partial` | it goes on, and record and eligibility stay as they were, also for one old run with `--run` | without a valid permission, with another name in the record, or with a phase that requires full confinement it stops |
 | 9b | `nothing_turns_full_into_partial` | each refusal of section 2 and a stored permission leave a full phase refused | the edited and permitted workflow runs |
-| 5b, 9b | with the verifier of S4: `a_signature_counts_for_one_kind_of_act` | a signature of each kind is refused for each other kind, and an enrolled key with valid permissions honors no override | each is accepted for its own kind; this uses that file's test authenticator, which a shipped omp refuses |
+| 5b, 9b | with S4 and S13: `a_signature_counts_for_one_kind_of_act` | a signature of each kind is refused for each other kind, and an enrolled key with valid permissions honors no override | each is accepted for its own kind; this uses that file's test authenticator, which a shipped omp refuses |
 | 10 | `a_resumed_run_keeps_the_default_it_started_with`, `a_project_cannot_choose_partial_for_the_user` | no change on resume; a refusal without authorization | a new run uses the new default |
 | 11 | `a_retired_exception_is_refused` | an old row does not bring it back, and the text names the `uses` entry | the entry in `uses` works |
 | 12 | `replay_starts_only_when_every_check_holds` | a changed input, artifact, workspace file, dependency or approval, a declared effect without an answer, and an extension host or MCP server in the record each ask for a new run, and the workspace is untouched | with all checks met the first affected phase and all later ones run again as new attempts, and no old verdict counts |
 | all | in `omp-journal`: `old_dispatch_records_read_unchanged` | records without the new fields keep value and digest, and none is promoted | a new record holds them |
 | all | in the retention suite: `a_partly_confined_dispatch_keeps_no_feedback` | also with an empty list | a full phase under slice 2 keeps it |
 | all | overrides | the existing tests that no override is honoured stay as they are | none |
+
+The option D file tests the ledger itself, for example `cancelled_partial_permission_does_not_come_back`. The rows here test
+what omp does with its answers.
 
 `an_agent_phase_is_confined_only_when_nothing_runs_beside_its_sandbox` skips where extension hosts cannot run, and does
 not look for an extension host. Slice 2 adds that check and keeps its other assertions. The retention branch has
@@ -1013,28 +1036,24 @@ the state truthfully, apart from the reads named in section 1.
 
 Releasing a slice for building, and confirming the drafter's ADR text, stay acts of their own and are not listed.
 
-The open questions of the option D file about the device, the first key and the registry are asked there and not again here.
+The open questions of the option D file about the device, the first key, the registry and the ledger are asked there and
+not again here.
 
 1. **Does the signature also cover skills and memory from agents that are not under full confinement?** His words name
    "agent-generated skills or memory"; the form asked about confined phases. Today an ordinary phase and an ordinary chat
    write both directly, also by automatic learning.
    - A: phases under `full` or `partial`. When the default changes, that is every agent phase. Until then ordinary phases
      write as today, and chats stay as they are.
-   - B: every agent phase at once. Until S4 and S5 are built no workflow can save a skill or a lasting memory.
-   - C: as B, and chats too. Then no agent at all can save one until S4 and S5 are built, and the existing ones without a
+   - B: every agent phase at once. Until S4, S5 and S13 are built no workflow can save a skill or a lasting memory.
+   - C: as B, and chats too. Then no agent at all can save one until they are built, and the existing ones without a
      signature need a rule of their own.
    - Recommendation: A. It follows "Preserve existing workflows temporarily", and it leaves the chat, where the user is
      present, for a decision of its own.
    - In force until he answers: nothing changes for ordinary phases and chats.
-2. **How does a cancelled permission for `partial` stay cancelled?** A program of the user can put a copy back until it
-   ends.
-   - A: the cancellation goes into the signed key registry and is complete when an administrator confirmed it, like the
-     revocation of a key. A permission can then be used by many runs for up to 30 days.
-   - B: a permission counts only in the process that asked for it. No administrator is needed, and nothing can be put back.
-     Each run and each resume needs a new signature, and the 30 days matter only for a run that takes that long.
-   - C: the row is removed, and a copy counts until its end. This goes against "Revoke upon ... explicit cancellation".
-   - Recommendation: A, with B first if it is ready earlier.
-   - In force until he answers: B.
+2. **Merged:** how a cancelled permission for `partial` stays cancelled is question 15 of the option D file and is asked only
+   there. The recommendation is the same in both: its option A, the ledger. Options A and B that stood here are its B and
+   C. Option C that stood here, a copy that counts until its end, is dropped, because it goes against "Revoke upon ...
+   explicit cancellation".
 3. **May an ordinary run go on past a phase that is recorded `unconfined`?** The user had turned the sandbox off for it. His
    answer names partial and unverified confinement and not this state.
    - A: yes, while the user's own setting still turns the sandbox off. That setting is then the required authorization. A
