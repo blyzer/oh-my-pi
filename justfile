@@ -603,6 +603,7 @@ e2e-p9:
         --test p9_continuation_grants \
         --test p9_eval_bridge_owner \
         --test p9_unavailable_guard \
+        --test p9_guard_calls \
         --test p9_extension_isolation \
         --test p9_hot_reload_devices \
         --test p9_credential_placement \
