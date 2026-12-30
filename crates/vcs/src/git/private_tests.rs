@@ -532,6 +532,23 @@ fn new_refs_cannot_alias_existing_names_or_their_parents() {
 	private.import().expect("control: distinct tag");
 }
 
+#[test]
+fn staging_commit_and_checkout_between_check_and_publish_are_preserved() {
+	for arguments in [vec!["add", "mine"], vec!["commit", "--allow-empty", "-qm", "mine"], vec!["checkout", "-qb", "mine"]] {
+		let fixture = Fixture::new();
+		let private = fixture.private();
+		fixture.write("file", "phase\n");
+		inside(&private, &["commit", "-qam", "phase"]);
+		let plan = private.check().expect("checked before user's command");
+		fixture.write("mine", "user\n");
+		git(&fixture.root, &arguments);
+		let before = fixture.bytes();
+		let real = private.repo.gix_fresh().expect("repository");
+		assert!(private.publish(&real, plan).is_err());
+		assert_eq!(fixture.bytes(), before);
+	}
+}
+
 /// What the user did in the meantime is not overwritten.
 #[test]
 fn work_of_the_user_in_the_meantime_wins() {

@@ -291,7 +291,8 @@ impl PrivateRepo {
 			.map_err(|_| PrivateError::Unreadable)??;
 		let real = self.repo.gix_fresh()?;
 		let checked = open(&self.top.join("checked"))?;
-		for id in plan.objects {
+		for id in &plan.objects {
+			let id = *id;
 			let object = checked
 				.find_object(id)
 				.map_err(|_| PrivateError::Object { id })?;
@@ -302,14 +303,35 @@ impl PrivateRepo {
 					source: Error::backend("git import", source),
 				})?;
 		}
-		if let Some(mut index) = plan.index {
-			index.write(INDEX_WRITE).map_err(backend)?;
+		self.publish(&real, plan)
+	}
+
+	/// Publish only while Git's index lock excludes staging, commit and checkout.
+	/// Re-read everything after copying objects, not before a potentially long copy.
+	fn publish(&self, real: &gix::Repository, plan: Plan) -> Result<()> {
+		let mut lock = gix::lock::File::acquire_to_update_resource(
+			real.index_path(), gix::lock::acquire::Fail::Immediately, None, 0,
+		).map_err(backend)?;
+		if read_head(&self.repo.info().git_dir)? != self.head {
+			return Err(PrivateError::Changed { what: "HEAD" });
+		}
+		if entries(&load_index_or_empty(real)?)? != self.index {
+			return Err(PrivateError::Changed { what: "the index" });
+		}
+		let (now, _) = direct_refs(real)?;
+		if now != self.refs {
+			return Err(PrivateError::Changed { what: "a branch or tag" });
+		}
+		if let Some(index) = &plan.index {
+			index.write_to(&mut lock, INDEX_WRITE).map_err(backend)?;
 		}
 		if !plan.edits.is_empty() {
-			edit_references(&real, "git import", plan.edits)?;
+			edit_references(real, "git import", plan.edits)?;
 		}
+		if plan.index.is_some() { lock.commit().map_err(backend)?; }
 		Ok(())
 	}
+
 
 	fn check(&self) -> Result<Plan> {
 		let common = &self.repo.info().common_dir;
