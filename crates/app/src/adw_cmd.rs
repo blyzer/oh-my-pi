@@ -13,6 +13,7 @@ use omp_driver::{
 		RunExit, RunStatus,
 		capabilities::{self, Preflight},
 		definition,
+		key_provider::evidence_key_provider,
 		production::{ProductionAdwHost, ProductionError},
 		remote::AdwExecPolicy,
 		resume::{
@@ -129,12 +130,19 @@ async fn execute(
 		}
 	}
 	.into_diagnostic()?;
-	print_exit(workflow, &exit);
+	print_exit(workflow, &journal_path, 0, &exit);
 	Ok((journal_path, exit.code))
 }
 
 /// Prints every attempt with what confined it, and how the run ended.
-fn print_exit(workflow: &str, exit: &RunExit<ProductionError>) {
+///
+/// It prints no text of a judge, a program or an error, with a terminal and
+/// without: `omp adw evidence export` gives those to a person who asks.
+/// `before` is the number of journal records that this process found.
+fn print_exit(workflow: &str, journal: &Path, before: usize, exit: &RunExit<ProductionError>) {
+	for notice in &exit.notices {
+		println!("{notice}");
+	}
 	for record in &exit.records {
 		// Absent for an attempt that never started, and for one from a journal
 		// that does not record it: that one is not known to have been confined.
@@ -157,23 +165,27 @@ fn print_exit(workflow: &str, exit: &RunExit<ProductionError>) {
 			},
 			record.decision
 		);
-		if record.status != omp_driver::adw::PhaseStatus::Accepted && !record.feedback.is_empty() {
-			println!("{}", record.feedback);
-		}
 	}
-	match &exit.status {
-		RunStatus::Accepted => println!("Workflow `{workflow}` accepted every phase."),
-		RunStatus::Halted | RunStatus::Blocked => println!(
-			"Workflow `{workflow}` {}{}.",
-			format!("{:?}", exit.status),
-			exit
-				.reason
-				.as_deref()
-				.map_or_else(String::new, |reason| format!(": {reason}"))
-		),
-		RunStatus::Failed(failure) => println!("Workflow `{workflow}` failed: {failure:?}."),
-		RunStatus::Cancelled => println!("Workflow `{workflow}` cancelled."),
+	for line in failure_lines(journal, before) {
+		println!("{line}");
 	}
+	println!("Workflow `{workflow}` {}.", exit_summary(exit));
+}
+
+/// The diagnostic of what failed after the first `before` records.
+fn failure_lines(journal: &Path, before: usize) -> Vec<String> {
+	let Ok(records) = omp_journal::runlog::RunLog::read(journal) else {
+		return vec!["The run journal cannot be read.".to_owned()];
+	};
+	let run = journal
+		.file_stem()
+		.and_then(|stem| stem.to_str())
+		.unwrap_or_default();
+	let runs = journal.parent().unwrap_or_else(|| Path::new("."));
+	let view = omp_envd::tool_url::evidence_view(runs, run);
+	(before..records.len())
+		.flat_map(|index| omp_journal::diagnostic::failure(&records, index, &view))
+		.collect()
 }
 
 /// Gets the user's one answer for everything that the workflow's phases need
@@ -276,13 +288,15 @@ async fn resume(
 		require_trusted: false,
 		approval_ceiling: None,
 	};
+	// What was there before is not told again.
+	let before = omp_journal::runlog::RunLog::read(journal_path).map_or(0, |records| records.len());
 	let outcome = resume_recorded(request, &data_dir, ctx, exec_policy, &CancellationToken::new())
 		.await
 		.into_diagnostic()?;
 	match outcome {
 		ResumeOutcome::Resumed { workflow, journal, exit, .. } => {
 			println!("Resumed workflow `{workflow}` from `{}`.", journal.display());
-			print_exit(&workflow, &exit);
+			print_exit(&workflow, &journal, before, &exit);
 			exit_status(exit.code)
 		},
 		ResumeOutcome::Finished { workflow, journal, accepted } => {
@@ -321,7 +335,8 @@ pub(crate) async fn resume_recorded(
 				start.model_explicit,
 				Arc::clone(&ctx),
 				evaluate_workspace(data_dir, project),
-			)?;
+			)?
+			.with_evidence_keys(evidence_key_provider());
 			let host = match exec_policy.or_else(|| recorded_exec_policy(start)) {
 				Some(policy) => host.with_exec_policy(policy),
 				None => host,
@@ -385,17 +400,21 @@ pub(crate) fn outcome_line(outcome: &ResumeOutcome<ProductionError>) -> Str {
 	}
 }
 
+/// How a run ended, in words of omp. The reason that the run keeps in memory
+/// can quote a program, so it is not told here.
 fn exit_summary(exit: &RunExit<ProductionError>) -> String {
-	let state = match exit.status {
-		RunStatus::Accepted => "accepted every phase",
-		RunStatus::Halted => "halted",
-		RunStatus::Blocked => "blocked",
-		RunStatus::Failed(_) => "failed",
-		RunStatus::Cancelled => "cancelled",
-	};
-	match exit.reason.as_deref() {
-		Some(reason) => format!("{state} ({reason})"),
-		None => state.to_owned(),
+	match &exit.status {
+		RunStatus::Accepted => "accepted every phase".to_owned(),
+		RunStatus::Halted => "halted".to_owned(),
+		RunStatus::Blocked => "blocked".to_owned(),
+		RunStatus::Failed(failure) => {
+			format!(
+				"failed in phase `{}` attempt {}",
+				omp_journal::diagnostic::name(&failure.phase),
+				failure.attempt
+			)
+		},
+		RunStatus::Cancelled => "cancelled".to_owned(),
 	}
 }
 
@@ -417,7 +436,7 @@ pub fn open_host(
 ) -> miette::Result<ProductionAdwHost> {
 	let ctx = Arc::new(process_ctx_with(project, omp_con::Ctx::builder())?);
 	let workspace_trust = evaluate_workspace(&data_dir, project);
-	ProductionAdwHost::open(
+	Ok(ProductionAdwHost::open(
 		project.to_path_buf(),
 		data_dir,
 		model,
@@ -425,5 +444,6 @@ pub fn open_host(
 		ctx,
 		workspace_trust,
 	)
-	.into_diagnostic()
+	.into_diagnostic()?
+	.with_evidence_keys(evidence_key_provider()))
 }

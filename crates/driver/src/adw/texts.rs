@@ -28,6 +28,7 @@ use super::{
 	evidence::{EvidenceStore, Resolution, TextPlace, wholly_confined},
 	key_provider::KeyProvider,
 	records_to_replay_events,
+	remote::SV_ADW_EVIDENCE_DAYS,
 };
 
 /// How often a host that waits for a phase looks whether the limit has passed.
@@ -61,6 +62,21 @@ impl Default for EvidenceConfig {
 pub fn system_clock() -> Option<u64> {
 	let elapsed = SystemTime::now().duration_since(UNIX_EPOCH).ok()?;
 	u64::try_from(elapsed.as_millis()).ok()
+}
+
+/// How long `sv_adw_evidence_days` lets the evidence of a new run live, or
+/// `None` when it is no whole number from 1 to 30.
+#[must_use]
+pub fn evidence_period(con: &omp_con::Ctx) -> Option<Duration> {
+	let days = SV_ADW_EVIDENCE_DAYS.get(con);
+	if (1..=30).contains(&days) {
+		return Some(Duration::from_hours(24 * u64::from(days)));
+	}
+	tracing::warn!(
+		target: "omp::adw::evidence",
+		"sv_adw_evidence_days must be a whole number from 1 to 30; no feedback is stored"
+	);
+	None
 }
 
 /// A verification phase that has to run again after an attempt whose correction
@@ -415,11 +431,20 @@ fn notice(phase: &str, attempt: u32, cause: Lost) -> Str {
 	)
 }
 
+/// A rejection whose text cannot be read.
+pub(super) struct LostText {
+	/// The phase that was rejected.
+	pub(super) phase:  Str,
+	/// What stands in for the correction.
+	pub(super) notice: Str,
+	pub(super) cause:  Lost,
+}
+
 /// The replay events of a journal with the corrections that they carry.
 pub(super) struct Replayed {
 	pub(super) events: Vec<ReplayEvent>,
-	/// The notices among the corrections, with what a person can do.
-	pub(super) lost:   Vec<(Str, Lost)>,
+	/// The rejections whose text is lost and whose phase was not accepted since.
+	pub(super) lost:   Vec<LostText>,
 }
 
 /// Reads the corrections of the rejections in `records` back.
@@ -429,7 +454,7 @@ pub(super) async fn replayed(
 	records: &[RunRecord],
 ) -> Replayed {
 	let mut events = records_to_replay_events(records);
-	let mut lost = Vec::new();
+	let mut lost: Vec<LostText> = Vec::new();
 	let held = Held::new(log, config);
 	let settles = records.iter().filter_map(|record| match record {
 		RunRecord::Settle(settle) => Some(settle),
@@ -440,7 +465,11 @@ pub(super) async fn replayed(
 		_ => None,
 	});
 	for (settle, correction) in settles.zip(corrections) {
-		if settle.status == SettleStatus::Accepted || settle.reason.is_some() {
+		if settle.status == SettleStatus::Accepted {
+			lost.retain(|lost| lost.phase != settle.phase);
+			continue;
+		}
+		if settle.reason.is_some() {
 			continue;
 		}
 		if let Some(typed) = settle.facts.as_deref().and_then(FailureFacts::correction) {
@@ -455,6 +484,7 @@ pub(super) async fn replayed(
 			continue;
 		};
 		let read = match (&held, text.state) {
+			(_, TextState::NotStored { cause: NotStored::Expired }) => Err(Lost::Expired),
 			(_, TextState::NotStored { .. }) => Err(Lost::NotStored),
 			(None, _) => Err(Lost::Missing),
 			(Some(held), _) => held.read(&settle.phase, settle.attempt, text.clone()).await,
@@ -463,7 +493,7 @@ pub(super) async fn replayed(
 			Ok(text) => *correction = text,
 			Err(cause) => {
 				*correction = notice(&settle.phase, settle.attempt, cause);
-				lost.push((correction.clone(), cause));
+				lost.push(LostText { phase: settle.phase.clone(), notice: correction.clone(), cause });
 			},
 		}
 	}

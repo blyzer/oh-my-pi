@@ -83,6 +83,9 @@ pub enum ResumeOutcome<E: StdError + 'static> {
 /// Why a resume was refused or failed. Every variant except `Run` is returned
 /// before the run log is opened for writing.
 pub enum ResumeError<E: StdError + 'static> {
+	/// A newer omp wrote the retention record or a file beside it.
+	#[error("the run was written by a newer omp; use that omp")]
+	NewerOmp,
 	#[error(transparent)]
 	/// The run id is empty, escapes the runs directory, or holds other
 	/// characters.
@@ -155,6 +158,12 @@ where
 	let Some(RunRecord::Start(start)) = records.first() else {
 		return Err(ResumeError::NoStartRecord { path: journal });
 	};
+	if let Some(runs) = journal.parent()
+		&& let Ok(run) = start.run.parse::<omp_core::Ulid>()
+		&& written_by_newer(runs, run)
+	{
+		return Err(ResumeError::NewerOmp);
+	}
 	if let Some(RunRecord::Done(done)) = records.last() {
 		return Ok(ResumeOutcome::Finished {
 			workflow: start.workflow.clone(),
@@ -190,6 +199,18 @@ where
 		None
 	};
 	Ok(ResumeOutcome::Resumed { workflow: start.workflow.clone(), journal, exit, cancelled })
+}
+
+fn written_by_newer(runs: &std::path::Path, run: omp_core::Ulid) -> bool {
+	use omp_journal::{
+		cleanup::{LineError, standing},
+		retention::{RetentionError, RetentionRecord},
+	};
+	match RetentionRecord::read(runs, run) {
+		Err(RetentionError::Version { .. }) => true,
+		Ok(record) => matches!(standing(runs, &record), Err(LineError::Newer)),
+		Err(_) => false,
+	}
 }
 
 /// Where a cancelled resume stopped, read from what that resume journaled.

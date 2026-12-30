@@ -65,6 +65,27 @@ those requests outside the sandbox. Without the requirement it keeps them and is
 reported as `[partly-confined; not confined: …]` with the names of the programs.
 In both cases its `bash` commands are sandboxed.
 
+A phase with `requires.write` alone keeps web search and reads of addresses, and every phase keeps the extension
+hosts of the user. omp sends or runs those outside the sandbox of the phase, so such a phase is reported as
+`[partly-confined; not confined: ...]` too. It still starts.
+
+The journal of a run holds no text of a judge, of a command or of an error. It holds the values that omp knows, such
+as the gate that failed or the exit code, and a reference to the text. The text itself lies encrypted beside the
+journal. Its key is only in the credential store of the system: the macOS Keychain, the Linux Secret Service or the
+Windows Credential Manager. omp keeps the text only when every phase so far is `[omp-confined]`, a key can be read and
+the run has a limit. Otherwise the text is gone when the run ends, and the output says why and what the workflow can
+declare. `sv_adw_evidence_days` (1 to 30, default 30) sets the limit of new runs. It counts from the first text that
+is stored, and nothing extends it.
+
+`omp adw run`, `omp adw resume` and `adw://` print the same diagnostic with and without a terminal, and never the text.
+`omp adw evidence export <run> --phase <phase> --attempt <n>` shows it, or writes it to a file with `--output`, after
+a warning and the typed run id. It needs a terminal. When a resume cannot read the feedback of the last rejection, the
+next attempt gets a notice in its place, and the verification phases run again after it.
+
+`omp adw evidence rewrite <run>` takes the text that an older omp wrote out of one journal. It moves text within the
+limit to the encrypted store and deletes older text. It needs a terminal and the typed run id, and it changes nothing
+when a text within the limit cannot be stored. No other command and no resume rewrites a journal.
+
 Every start of `omp` deletes the stored evidence of ADW runs whose limit has
 passed, and a process that keeps running does it at least once a day. It prints
 what it deleted, how late, and what it could not delete; the daily pass writes

@@ -14,7 +14,10 @@ use omp_core::Str;
 use crate::{
 	evidence::{NotStored, TextKind, TextRef, TextState},
 	failure::{ExitFact, GateFactResult, Guidance, is_legacy},
-	runlog::{CapabilityRefusal, FailureFactsRef, RunRecord, SettleReason, SettleStatus},
+	runlog::{
+		CapabilityRefusal, Confinement, FailureFactsRef, PhaseDispatch, RunRecord, SettleReason,
+		SettleStatus,
+	},
 };
 
 const MAX_NAME: usize = 120;
@@ -68,6 +71,11 @@ pub fn failure(records: &[RunRecord], index: usize, view: &EvidenceView) -> Vec<
 		_ => 0,
 	};
 	let place = place_of(records, index);
+	// The phase that kept the texts of this record out of the store.
+	let open = records[..=index].iter().find_map(|record| match record {
+		RunRecord::Dispatch(dispatch) if !dispatch.isolated() => Some(dispatch),
+		_ => None,
+	});
 	let mut lines = Vec::new();
 	match record {
 		RunRecord::Settle(settle) if settle.status != SettleStatus::Accepted => {
@@ -116,7 +124,7 @@ pub fn failure(records: &[RunRecord], index: usize, view: &EvidenceView) -> Vec<
 			if !unmet.is_empty() {
 				lines.push(format!("  criteria not met: {}", unmet.join(", ")));
 			}
-			evidence_lines(record, &settle.texts, place, view, &mut lines);
+			evidence_lines(record, &settle.texts, place, view, open, &mut lines);
 		},
 		RunRecord::Halt(halt) => {
 			let cause = halt.cause.map_or("", |cause| cause.sentence());
@@ -138,7 +146,7 @@ pub fn failure(records: &[RunRecord], index: usize, view: &EvidenceView) -> Vec<
 			{
 				lines.push(format!("  what to do: {}", cause.guidance()));
 			}
-			evidence_lines(record, &halt.texts, place, view, &mut lines);
+			evidence_lines(record, &halt.texts, place, view, open, &mut lines);
 		},
 		RunRecord::Uncertain(uncertain) => {
 			lines.push(format!(
@@ -154,7 +162,7 @@ pub fn failure(records: &[RunRecord], index: usize, view: &EvidenceView) -> Vec<
 			if let Some(cause) = uncertain.cause {
 				lines.push(format!("  what to do: {}", cause.guidance()));
 			}
-			evidence_lines(record, &uncertain.texts, place, view, &mut lines);
+			evidence_lines(record, &uncertain.texts, place, view, open, &mut lines);
 		},
 		_ => {},
 	}
@@ -303,6 +311,7 @@ fn evidence_lines(
 	texts: &[TextRef],
 	(phase, attempt): (Str, u32),
 	view: &EvidenceView,
+	open: Option<&PhaseDispatch>,
 	lines: &mut Vec<String>,
 ) {
 	let mut stored = false;
@@ -327,6 +336,13 @@ fn evidence_lines(
 			.map_or_else(String::new, |limit| format!(", limit {limit}"));
 		lines.push(format!("  evidence: {kind}, {state}{limit}, not checked for secrets"));
 	}
+	if let Some(open) = open
+		&& texts
+			.iter()
+			.any(|text| text.state == TextState::NotStored { cause: NotStored::NotConfined })
+	{
+		confinement_lines(open, lines);
+	}
 	if is_legacy(record) {
 		stored = !view.expired;
 		lines.push(
@@ -339,6 +355,54 @@ fn evidence_lines(
 			view.run,
 			shell_word(&name(&phase)),
 		));
+	}
+}
+
+/// Why the run keeps no feedback, and what the workflow can do about it today.
+fn confinement_lines(open: &PhaseDispatch, lines: &mut Vec<String>) {
+	let state = open
+		.confinement
+		.map_or_else(|| "not recorded".to_owned(), |state| state.to_string());
+	let beside: Vec<_> = open
+		.unconfined_programs
+		.iter()
+		.map(|program| name(program))
+		.collect();
+	let beside = if beside.is_empty() {
+		String::new()
+	} else {
+		format!(", beside {}", beside.join(", "))
+	};
+	lines.push(format!(
+		"  not confined: phase `{}`, attempt {}, was {state}{beside}",
+		name(&open.phase),
+		open.attempt
+	));
+	let advice = match open.confinement {
+		Some(Confinement::PartlyConfined) => {
+			"Declare `requires.network` (\"scoped\" or \"disabled\") for that phase in the workflow \
+			 file. `requires.write` alone does not suffice, because web search and reads of addresses \
+			 stay outside the sandbox. The phase then runs without them and without MCP servers, \
+			 language and debug servers, direnv, the browser, subagents and Python cells. An \
+			 extension host stays outside the sandbox with any declaration."
+		},
+		Some(Confinement::UnverifiedExternal | Confinement::IndependentlyConfined) => {
+			"Let omp run that phase on this machine, without `executor` and without a remote runner."
+		},
+		Some(Confinement::Unconfined) => {
+			"Check that the sandbox of this machine is on and starts (sv_sandbox_mode)."
+		},
+		Some(Confinement::OmpConfined) | None => {
+			"Start a new run: the record of an older omp does not show how the phase was confined."
+		},
+	};
+	lines.push(format!("  to keep feedback: {advice}"));
+	if open
+		.unconfined_programs
+		.iter()
+		.any(|program| program.starts_with("extension host "))
+	{
+		lines.push(format!("  to keep feedback: {}", Guidance::DisableExtensions.sentence()));
 	}
 }
 

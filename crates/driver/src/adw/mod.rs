@@ -19,6 +19,7 @@ mod evidence_tests;
 pub mod failpoint;
 pub mod independence;
 pub mod key_provider;
+pub mod legacy;
 pub mod production;
 pub mod reconcile;
 mod recover;
@@ -28,6 +29,8 @@ pub mod remote;
 pub mod resume;
 pub mod review;
 pub mod texts;
+#[cfg(test)]
+mod texts_tests;
 mod verdict;
 
 use std::{error::Error as StdError, future::Future, path::Path};
@@ -226,8 +229,14 @@ pub trait AdwHost: Sync {
 		std::future::ready(Ok(Confinement::UnverifiedExternal))
 	}
 
-	/// The programs that a native agent phase without an isolation requirement
-	/// can start outside omp's sandbox.
+	/// Whether a phase that ran as `state` met a `requires` that bounds it. The
+	/// record of the phase stays what it is, and only
+	/// [`Confinement::OmpConfined`] counts where full confinement is needed.
+	fn holds_requirement(&self, _phase: &Phase, state: Confinement) -> bool {
+		state.isolates()
+	}
+
+	/// What a native agent phase can use to act outside omp's sandbox.
 	fn unconfined_programs<'a>(
 		&'a self,
 		_phase: &'a Phase,
@@ -368,7 +377,7 @@ pub async fn run_with<H: AdwHost>(
 	let run = Run::new(definition.workflow().clone())
 		.with_max_attempts(max_attempts)
 		.with_posture(posture);
-	drive(definition, max_attempts, host, cancel, log, run, failpoints, &[]).await
+	drive(definition, max_attempts, host, cancel, log, run, failpoints, Vec::new()).await
 }
 
 /// Resumes a run from its journal (ADR 0051 D5, D6).
@@ -512,7 +521,9 @@ async fn drive<H: AdwHost>(
 	mut log: Option<&mut RunLog>,
 	mut run: Run,
 	failpoints: Option<&dyn Failpoints>,
-	lost: &[Str],
+	// The phases whose rejection lost its text. Until each is accepted, the
+	// mandatory gates run again after every attempt.
+	mut owed: Vec<Str>,
 ) -> Result<RunExit<H::Error>, Error<H::Error>> {
 	let evidence = host.evidence();
 	let mut records = Vec::new();
@@ -551,13 +562,9 @@ async fn drive<H: AdwHost>(
 						.confinement(phase, spec)
 						.await
 						.map_err(Error::Posture)?;
-					if !confinement.isolates() {
-						return cannot_run(
-							&mut log,
-							records,
-							phase,
-							crate::refusal::isolation(confinement, external),
-						);
+					if !host.holds_requirement(phase, confinement) {
+						let refused = crate::refusal::isolation(confinement, external);
+						return cannot_run(&mut log, records, phase, refused);
 					}
 				}
 			}
@@ -615,26 +622,16 @@ async fn drive<H: AdwHost>(
 					.confinement(&phase, spec)
 					.await
 					.map_err(Error::Posture)?;
-				if needs_isolation(phase.requires) && !confinement.isolates() {
+				let mut unconfined_programs = beside(host, &phase, confinement).await?;
+				if needs_isolation(phase.requires) && !host.holds_requirement(&phase, confinement) {
 					let agent = spec.external_agent().map(Str::as_str);
 					let refused = crate::refusal::isolation(confinement, agent);
 					return cannot_run(&mut log, records, &phase, refused);
 				}
-				let mut unconfined_programs = if confinement == Confinement::PartlyConfined {
-					host
-						.unconfined_programs(&phase)
-						.await
-						.map_err(Error::Posture)?
-				} else {
+				let gates = if owed.is_empty() {
 					Vec::new()
-				};
-				let fresh = correction
-					.as_ref()
-					.is_some_and(|correction| lost.contains(correction));
-				let gates = if fresh {
+				} else {
 					fresh_gates(definition, &run, log.as_deref())
-				} else {
-					Vec::new()
 				};
 				for gate in &gates {
 					let state = host
@@ -744,6 +741,9 @@ async fn drive<H: AdwHost>(
 					failpoint::crash::<H::Error>(failpoints, Failpoint::BeforeSettleAppend)?;
 				}
 				failpoint::crash::<H::Error>(failpoints, Failpoint::AfterSettleAppend)?;
+				if result.accepted {
+					owed.retain(|rejected| rejected != phase.name.as_str());
+				}
 				let feedback = result.feedback.clone();
 				let outcome = if result.accepted {
 					run.accept(&phase.name)?
@@ -810,6 +810,21 @@ async fn drive<H: AdwHost>(
 			},
 		}
 	}
+}
+
+/// What runs beside a phase that is only partly confined.
+async fn beside<H: AdwHost>(
+	host: &H,
+	phase: &Phase,
+	confinement: Confinement,
+) -> Result<Vec<Str>, Error<H::Error>> {
+	if confinement != Confinement::PartlyConfined {
+		return Ok(Vec::new());
+	}
+	host
+		.unconfined_programs(phase)
+		.await
+		.map_err(Error::Posture)
 }
 
 /// Stores the texts of one attempt. There is nothing to store without a
@@ -1105,6 +1120,7 @@ mod tests {
 
 	use omp_adw::{ApprovalScope, NetworkScope, WriteScope, replay};
 	use omp_ext::workspace_trust::{WorkspaceTrust, inventory::WORKFLOWS_DIR};
+	use omp_journal::runlog::PhaseSettle;
 	use omp_review::{
 		DispositionDecided, ReviewBinding, ReviewDecision, ReviewEvent, ReviewSessionId, Revision,
 	};

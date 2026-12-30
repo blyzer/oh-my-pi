@@ -1132,6 +1132,28 @@ pub enum EvidenceCommand {
 		#[arg(long)]
 		dry_run: bool,
 	},
+	/// Take the text that an older omp wrote out of the journal of a run.
+	Rewrite {
+		/// The run id.
+		#[arg(value_name = "RUN")]
+		run: Str,
+	},
+	/// Show or save the raw feedback and output of one attempt. It is not
+	/// checked for secrets.
+	Export {
+		/// The run id.
+		#[arg(value_name = "RUN")]
+		run:     Str,
+		/// The phase.
+		#[arg(long)]
+		phase:   Str,
+		/// The attempt.
+		#[arg(long, default_value_t = 1)]
+		attempt: u32,
+		/// A new file outside omp's data directory, instead of the terminal.
+		#[arg(long, value_name = "FILE")]
+		output:  Option<PathBuf>,
+	},
 	/// Keep the evidence of a run for fewer days, counted from its first
 	/// storage.
 	Shorten {

@@ -20,6 +20,7 @@ use omp_adw::{
 use omp_core::Str;
 use omp_ext::workspace_trust::inventory::WORKFLOWS_DIR;
 use omp_journal::{
+	failure::{FEEDBACK_NOT_KEPT, StopCause},
 	idempotency::IdempotencyKey,
 	runlog::{
 		CapabilityRefusal, Confinement, CriterionRecord, EffectKey, EvidenceRef, PhaseDispatch,
@@ -525,9 +526,13 @@ async fn a_refused_attempt_stops_the_run_and_costs_nothing() {
 	assert_eq!(settles(&records, "review"), []);
 	assert!(
 		matches!(records.last(), Some(RunRecord::Halt(halt))
-			if halt.refusal == refused().refusal && halt.reason.contains("`curl` was refused")),
+			if halt.refusal == refused().refusal
+				&& halt.reason == StopCause::CommandRefused.sentence()
+				&& halt.texts.len() == 1),
 		"{records:?}"
 	);
+	let reason = exit.reason.as_deref().unwrap_or_default();
+	assert!(reason.contains("`curl` was refused"), "{reason}");
 
 	// Resumed before anything changed, it stops at the same place again.
 	for (changed, status) in [(false, RunStatus::Blocked), (true, RunStatus::Accepted)] {
@@ -807,9 +812,10 @@ async fn an_effect_that_happened_is_settled_by_the_hosts_gate_not_by_the_effect(
 	assert_eq!(settles(&records, "build"), [SettleStatus::Rejected], "the gate decided");
 	assert!(
 		records.iter().any(|record| matches!(record,
-			RunRecord::Settle(settle) if settle.feedback.as_str() == "the pull request has no tests")),
-		"the gate's feedback is recorded verbatim"
+			RunRecord::Settle(settle) if settle.feedback == FEEDBACK_NOT_KEPT && settle.texts.len() == 1)),
+		"the journal holds a reference and not the text"
 	);
+	assert_eq!(exit.records[0].feedback, "the pull request has no tests", "the operator gets it");
 	assert_eq!(exit.status, RunStatus::Halted);
 	assert!(exit.reason.is_some(), "the operator is told why");
 	assert_eq!(world.forge.created.lock().len(), 1, "the effect is not repeated");
@@ -845,7 +851,11 @@ async fn a_recovered_settle_keeps_the_gates_reason_criteria_and_scores() {
 	assert_eq!(settle.feedback, gate.feedback);
 	assert_eq!(settle.verdict, gate.verdict);
 	assert_eq!(settle.reason, gate.reason);
-	assert_eq!(settle.criteria, gate.criteria);
+	let met = |criteria: &Option<Vec<CriterionRecord>>| -> Vec<bool> {
+		criteria.iter().flatten().map(|entry| entry.met).collect()
+	};
+	assert_eq!(met(&settle.criteria), met(&gate.criteria));
+	assert_eq!(settle.texts.len(), 2, "the id and the reference of the judge are texts");
 	assert_eq!(settle.confidence, gate.confidence);
 	assert_eq!(settle.probability, gate.probability);
 	// The fixture leaves none of the four absent, so a dropped field cannot
@@ -873,7 +883,9 @@ async fn a_host_with_no_gate_leaves_an_effect_that_happened_to_a_human() {
 	let Some(RunRecord::Uncertain(uncertain)) = records.get(records.len() - 2) else {
 		panic!("the attempt is recorded uncertain: {records:?}");
 	};
-	assert!(uncertain.reason.as_str().contains("evidence: pr/"), "{}", uncertain.reason);
+	assert_eq!(uncertain.cause, Some(StopCause::NotSettledFromEvidence));
+	assert_eq!(uncertain.reason, StopCause::NotSettledFromEvidence.sentence());
+	assert!(exit.reason.expect("a reason").contains("evidence: pr/"));
 	assert!(matches!(records.last(), Some(RunRecord::Halt(_))));
 	assert_eq!(host.seen.lock().len(), 1, "build is not dispatched again");
 	assert_eq!(world.forge.created.lock().len(), 1);

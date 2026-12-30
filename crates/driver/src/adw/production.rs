@@ -63,11 +63,8 @@ use super::{
 	independence,
 	key_provider::KeyProvider,
 	needs_isolation,
-	remote::{
-		AdwExecPolicy, AdwRemoteError, SV_ADW_EVIDENCE_DAYS, SV_EXEC_FALLBACK_LOCAL, SV_EXEC_POLICY,
-		eligible,
-	},
-	texts::{EvidenceConfig, FreshGate},
+	remote::{AdwExecPolicy, AdwRemoteError, SV_EXEC_FALLBACK_LOCAL, SV_EXEC_POLICY, eligible},
+	texts::{EvidenceConfig, FreshGate, evidence_period},
 	verdict,
 };
 use crate::{
@@ -168,44 +165,46 @@ impl From<RemoteError> for ProductionError {
 
 /// Production owner for one workflow run.
 pub struct ProductionAdwHost {
-	pub(super) root:           PathBuf,
-	data_dir:                  PathBuf,
-	model:                     Str,
-	model_override:            bool,
-	pub(super) ctx:            Arc<omp_con::Ctx>,
-	resolver:                  FilesystemResolver,
+	pub(super) root: PathBuf,
+	data_dir: PathBuf,
+	model: Str,
+	model_override: bool,
+	pub(super) ctx: Arc<omp_con::Ctx>,
+	resolver: FilesystemResolver,
 	/// The workspace trust decision the run executes under: code phases run
 	/// only when it trusts, and model phases' child kernels inherit it.
-	workspace_trust:           TrustDecision,
+	workspace_trust: TrustDecision,
 	/// The project Environment, started by the first code phase: a workflow
 	/// of model phases alone never needs one of its own.
-	environment:               OnceCell<omp_envd::ProjectEnvironment>,
-	exec_policy_override:      Option<AdwExecPolicy>,
+	environment: OnceCell<omp_envd::ProjectEnvironment>,
+	exec_policy_override: Option<AdwExecPolicy>,
 	/// Verification observations collected from a prior verification phase,
 	/// carried forward to subsequent phases for evidence-based judging.
 	verification_observations: parking_lot::Mutex<Vec<CheckObservation>>,
 	/// Verification policy from a prior verification phase, retained so
 	/// downstream judges can evaluate observations against gates.
-	verification_policy:       parking_lot::Mutex<Option<VerificationPolicy>>,
+	verification_policy: parking_lot::Mutex<Option<VerificationPolicy>>,
 	/// The model each native phase dispatched, by phase name, so a later
 	/// `Review` can compare itself to the producers it consumes (ADR 0053 Slice
 	/// B amendment, item 3). A delegated phase records nothing.
-	dispatched_models:         parking_lot::Mutex<BTreeMap<Str, Str>>,
+	dispatched_models: parking_lot::Mutex<BTreeMap<Str, Str>>,
 	/// The text of the workflow that the preflight showed to the user's
 	/// authorizations. Without it no external agent starts.
-	workflow:                  parking_lot::Mutex<Option<WorkflowText>>,
+	workflow: parking_lot::Mutex<Option<WorkflowText>>,
 	/// What the user granted the run's phases beyond the sandbox settings, for
 	/// that text of the workflow. The grant file is read again before each of
 	/// them starts.
-	capabilities:              Vec<PhaseCapabilities>,
+	capabilities: Vec<PhaseCapabilities>,
 	/// An inference gateway every model phase's child kernel dials instead of
 	/// composing a production stack. `None` in production; set by tests that
 	/// script the provider.
-	gateway:                   Option<omp_rpc::GatewayConnection>,
+	gateway: Option<omp_rpc::GatewayConnection>,
 	/// The source of the key for the evidence store. `None` stores nothing.
-	evidence_keys:             Option<Arc<dyn KeyProvider>>,
+	evidence_keys: Option<Arc<dyn KeyProvider>>,
+	/// The home directory of the user, when it is not the one of the process.
+	home: Option<PathBuf>,
 	/// The verification that the next dispatch has to run again.
-	fresh_gates:               parking_lot::Mutex<Vec<FreshGate>>,
+	fresh_gates: parking_lot::Mutex<Vec<FreshGate>>,
 }
 
 impl ProductionAdwHost {
@@ -240,6 +239,7 @@ impl ProductionAdwHost {
 			capabilities: Vec::new(),
 			gateway: None,
 			evidence_keys: None,
+			home: None,
 			fresh_gates: parking_lot::Mutex::new(Vec::new()),
 		})
 	}
@@ -388,6 +388,52 @@ impl ProductionAdwHost {
 			}
 		}
 		Ok(None)
+	}
+
+	/// Whether the child session of a model phase is composed without the
+	/// helpers that run outside the sandbox.
+	fn composed_confined(&self, phase: &Phase) -> bool {
+		needs_isolation(phase.requires) || self.granted(phase).is_some()
+	}
+
+	/// What a phase that is composed confined still has beside the sandbox: the
+	/// extension hosts of the user, and the requests that omp itself sends for a
+	/// tool unless the network of the phase is bounded.
+	async fn beside_confined(&self, phase: &Phase) -> Result<Vec<Str>, ProductionError> {
+		let mut beside = self.extension_hosts().await?;
+		if !bounds_network(phase.requires) {
+			beside.push(Str::new_static("web search and reads of addresses"));
+		}
+		Ok(beside)
+	}
+
+	/// The extension hosts that every model phase starts: those of the user, as
+	/// `child_kernel_options` leaves out the ones of the workspace.
+	async fn extension_hosts(&self) -> Result<Vec<Str>, ProductionError> {
+		let (root, home) = (self.root.clone(), self.home.clone());
+		let disabled = crate::discovery::CL_DISABLED_EXTENSIONS.get(&self.ctx);
+		tokio::task::spawn_blocking(move || {
+			let home = home
+				.or_else(omp_core::dirs::home_dir)
+				.ok_or(DataDirError::HomeUnset)?;
+			Ok::<_, DataDirError>(
+				crate::discovery::native::user_extension_ids(&root, &home, &disabled)
+					.into_iter()
+					.map(|id| sf!("extension host {id}"))
+					.collect(),
+			)
+		})
+		.await
+		.map_err(io::Error::other)?
+		.map_err(omp_envd::EnvdError::from)
+		.map_err(ProductionError::from)
+	}
+
+	/// Looks for the extensions of the user under `home`.
+	#[cfg(test)]
+	fn with_home(mut self, home: PathBuf) -> Self {
+		self.home = Some(home);
+		self
 	}
 
 	/// Stores the texts of the run under a key of `keys`. Without this call no
@@ -1202,18 +1248,15 @@ impl AdwHost for ProductionAdwHost {
 		&self.root
 	}
 
+	fn holds_requirement(&self, phase: &Phase, state: Confinement) -> bool {
+		// `requires` bounds what the sandbox allows, and `composed_confined` keeps
+		// the helpers without one away. What is left beside the sandbox makes the
+		// record partly confined and takes no capability from the phase.
+		state.isolates() || (state == Confinement::PartlyConfined && self.composed_confined(phase))
+	}
+
 	fn evidence(&self) -> EvidenceConfig {
-		let days = SV_ADW_EVIDENCE_DAYS.get(&self.ctx);
-		let period = u64::try_from(days)
-			.ok()
-			.filter(|days| (1..=30).contains(days))
-			.map(|days| Duration::from_hours(24 * days));
-		if period.is_none() {
-			tracing::warn!(
-				target: "omp::adw::evidence",
-				"sv_adw_evidence_days must be a whole number from 1 to 30; no feedback is stored"
-			);
-		}
+		let period = evidence_period(&self.ctx);
 		EvidenceConfig { keys: self.evidence_keys.clone(), period, ..EvidenceConfig::default() }
 	}
 
@@ -1271,9 +1314,12 @@ impl AdwHost for ProductionAdwHost {
 					return Ok(Confinement::UnverifiedExternal);
 				}
 				let confined = self.posture()?.write != WriteScope::Unconfined;
-				if confined && !needs_isolation(phase.requires) && self.granted(phase).is_none() {
-					// Such a phase keeps its MCP servers and the like, which run
-					// outside the sandbox (`run_child`).
+				// Without a requirement such a phase keeps its MCP servers and the
+				// like, which run outside the sandbox (`run_child`). With one it
+				// can still have a way past the sandbox (`beside_confined`).
+				if confined
+					&& (!self.composed_confined(phase) || !self.beside_confined(phase).await?.is_empty())
+				{
 					return Ok(Confinement::PartlyConfined);
 				}
 				confined
@@ -1286,7 +1332,11 @@ impl AdwHost for ProductionAdwHost {
 		})
 	}
 
-	async fn unconfined_programs(&self, _phase: &Phase) -> Result<Vec<Str>, Self::Error> {
+	async fn unconfined_programs(&self, phase: &Phase) -> Result<Vec<Str>, Self::Error> {
+		if self.composed_confined(phase) {
+			return self.beside_confined(phase).await;
+		}
+		let hosts = self.extension_hosts().await?;
 		let (data_dir, root) = (self.data_dir.clone(), self.root.clone());
 		let (ctx, trust) = (Arc::clone(&self.ctx), self.workspace_trust.trust());
 		let programs = tokio::task::spawn_blocking(move || {
@@ -1304,22 +1354,12 @@ impl AdwHost for ProductionAdwHost {
 				workspace_trust: trust,
 				..omp_envd::ActiveContentInputs::default()
 			};
-			let mut programs = omp_envd::unconfined::programs(&root, &ctx, &content)?;
-			// As `child_kernel_options`: the extensions of the user, and none of
-			// the workspace.
-			let home = omp_core::dirs::home_dir().ok_or(DataDirError::HomeUnset)?;
-			let disabled = crate::discovery::CL_DISABLED_EXTENSIONS.get(&ctx);
-			programs.extend(
-				crate::discovery::native::user_extension_ids(&root, &home, &disabled)
-					.into_iter()
-					.map(|id| sf!("extension host {id}")),
-			);
-			Ok::<_, DataDirError>(programs)
+			omp_envd::unconfined::programs(&root, &ctx, &content)
 		})
 		.await
 		.map_err(io::Error::other)?
 		.map_err(omp_envd::EnvdError::from)?;
-		Ok(programs)
+		Ok(programs.into_iter().chain(hosts).collect())
 	}
 
 	fn posture(&self) -> Result<Posture, Self::Error> {
@@ -2915,5 +2955,66 @@ requires = { network = "disabled" }
 			.expect("record");
 		assert_eq!(record.value, IndependenceValue::NotIndependent);
 		assert_eq!(record.cause, Some(IndependenceCause::ExplicitModel));
+	}
+
+	/// Installs an extension of the user as `omp` finds it.
+	fn install_extension(home: &Path) {
+		let root = home
+			.join(omp_core::dirs::CONFIG_DIR_NAME)
+			.join("agent/extensions/probe");
+		let module = root.join("src/probe");
+		fs::create_dir_all(&module).expect("module");
+		fs::write(root.join("omp.toml"), "id = \"probe\"\nentry = \"probe\"\n").expect("manifest");
+		fs::write(module.join("__init__.py"), "").expect("source");
+	}
+
+	/// ADR 0053 D6-G13 item 11,
+	/// `confinement_follows_the_effective_capabilities`: each way past the
+	/// sandbox makes the record partly confined and is named. None of them is
+	/// taken away, so the phase still starts.
+	#[tokio::test]
+	async fn confinement_follows_the_effective_capabilities() {
+		use omp_adw::{NetworkScope, WriteScope};
+		const WEB: &str = "web search and reads of addresses";
+		const EXTENSION: &str = "extension host probe";
+		let write = Requirement::default().writing(WriteScope::WorkspaceWrite);
+		let bounded = Requirement { network: Some(NetworkScope::Scoped), ..write };
+		for (requires, extension, beside) in [
+			(bounded, false, vec![]),
+			(write, false, vec![WEB]),
+			(bounded, true, vec![EXTENSION]),
+			(write, true, vec![EXTENSION, WEB]),
+		] {
+			let project = tempfile::tempdir().expect("project");
+			let home = tempfile::tempdir().expect("home");
+			if extension {
+				install_extension(home.path());
+			}
+			let ctx = omp_con::Ctx::builder().build();
+			SV_SANDBOX_MODE
+				.set(&ctx, ExecSandboxMode::WorkspaceWrite)
+				.expect("sandbox");
+			let host = host(project.path(), ctx).with_home(home.path().to_path_buf());
+			if host.posture().expect("posture").write == WriteScope::Unconfined {
+				eprintln!("NOT EXERCISED: this host has no sandbox");
+				return;
+			}
+			let phase = Phase::new(PhaseName::new("agent"), PhaseKind::Agent).requiring(requires);
+			let spec = PhaseSpec::Prompt {
+				text:            Str::new_static("Work."),
+				executor:        None,
+				accept_on_claim: true,
+			};
+			let state = host.confinement(&phase, &spec).await.expect("confinement");
+			assert_eq!(state.isolates(), beside.is_empty(), "{beside:?}: {state}");
+			if !beside.is_empty() {
+				assert_eq!(state, Confinement::PartlyConfined);
+				assert_eq!(host.unconfined_programs(&phase).await.expect("paths"), beside);
+			}
+			assert!(host.holds_requirement(&phase, state), "the phase still starts");
+			assert!(!host.holds_requirement(&phase, Confinement::Unconfined), "control");
+			let ordinary = Phase::new(PhaseName::new("agent"), PhaseKind::Agent);
+			assert!(!host.holds_requirement(&ordinary, Confinement::PartlyConfined), "control");
+		}
 	}
 }

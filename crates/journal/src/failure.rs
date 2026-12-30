@@ -209,6 +209,8 @@ pub enum Guidance {
 	DeclareNeed,
 	/// The phase runs where omp has verified no isolation.
 	RunInOmpSandbox,
+	/// An extension host runs beside a phase that requires isolation.
+	DisableExtensions,
 	/// The external agent has no authorization for this text of the workflow.
 	ReviewExternalAgent,
 	/// The host does not meet a declared requirement.
@@ -265,6 +267,10 @@ impl Guidance {
 			},
 			Self::RunInOmpSandbox => {
 				"Let omp run the phase on this machine, where it can verify the isolation."
+			},
+			Self::DisableExtensions => {
+				"Name the extensions in cl_disabled_extensions for this run: omp does not confine \
+				 their hosts together with the phase."
 			},
 			Self::ReviewExternalAgent => {
 				"Read what the workflow lets the external agent do, or let omp run the phase itself."
@@ -325,7 +331,12 @@ impl FailureFacts {
 				 rejects the phase (ADR 0053 D1)."
 			));
 		}
-		let ids: Vec<&str> = self.gates.iter().map(|gate| gate.id.as_str()).collect();
+		let ids: Vec<&str> = self
+			.gates
+			.iter()
+			.filter(|gate| gate.result == first.result)
+			.map(|gate| gate.id.as_str())
+			.collect();
 		let ids = ids.join(", ");
 		Some(if first.result == GateFactResult::Failed {
 			sf!("Verification failed. Failed checks: {ids}")

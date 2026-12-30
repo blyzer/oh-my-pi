@@ -210,33 +210,27 @@ pub async fn resume_with<H: AdwHost>(
 		};
 		return blocked(&mut Some(&mut log), recovered, unproven.reason, record);
 	}
+	let owed: Vec<Str> = corrections
+		.lost
+		.iter()
+		.map(|lost| lost.phase.clone())
+		.collect();
 	// Only a notice that a phase still waits for says something to a person.
 	let waiting = run.snapshot().phases;
-	let lost: Vec<_> = corrections
+	let notices = corrections
 		.lost
-		.into_iter()
-		.filter(|(notice, _)| {
+		.iter()
+		.filter(|lost| {
 			waiting
 				.iter()
-				.any(|state| state.correction.as_ref() == Some(notice))
+				.any(|state| state.correction.as_ref() == Some(&lost.notice))
 		})
+		.map(|lost| texts::person_notice(&lost.notice, lost.cause))
 		.collect();
-	let notices: Vec<Str> = lost.iter().map(|(notice, _)| notice.clone()).collect();
-	let mut exit = drive(
-		definition,
-		max_attempts,
-		host,
-		cancel,
-		Some(&mut log),
-		run,
-		recovery.failpoints,
-		&notices,
-	)
-	.await?;
-	exit.notices = lost
-		.iter()
-		.map(|(notice, cause)| texts::person_notice(notice, *cause))
-		.collect();
+	let mut exit =
+		drive(definition, max_attempts, host, cancel, Some(&mut log), run, recovery.failpoints, owed)
+			.await?;
+	exit.notices = notices;
 	if let Some(recovered) = recovered {
 		if recovered.halted && exit.reason.is_none() {
 			exit.reason = Some(Str::from(format!(
