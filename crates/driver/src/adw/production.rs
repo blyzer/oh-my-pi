@@ -677,6 +677,7 @@ impl ProductionAdwHost {
 				no_tools: self.gateway.is_some(),
 				confined: needs_isolation(phase.requires) || held.is_some(),
 				offline: bounds_network(phase.requires),
+				withheld: holds_judge_text(phase.kind, correction),
 				sandbox_grant: held
 					.map(|held| self.sandbox_grant(held, hold))
 					.transpose()?
@@ -688,12 +689,6 @@ impl ProductionAdwHost {
 		// this is the model dispatch targets, not a separate resolution
 		// (ADR 0053 Slice B amendment, item 4).
 		let dispatched = kernel.inference().dispatched_model();
-		if phase.kind == PhaseKind::Review {
-			// The answer of a judge and its reasoning reach no session journal.
-			session.withhold_everything();
-		} else if let Some(correction) = correction {
-			withhold_correction(&mut session, correction);
-		}
 		let outcome = kernel
 			.run_turn(
 				&mut session,
@@ -791,13 +786,8 @@ impl ProductionAdwHost {
 			.duration_since(std::time::UNIX_EPOCH)
 			.map_or(0, |elapsed| elapsed.as_millis());
 		let path = journals.join(format!("{stem}-{attempt}-{stamp}.oms"));
-		let mut session = Session::create_private(&path, ComponentRegistry::standard())
+		let mut session = delegated_session(&path, phase.kind, correction)
 			.map_err(ProductionError::DelegatedJournal)?;
-		if phase.kind == PhaseKind::Review {
-			session.withhold_everything();
-		} else if let Some(correction) = correction {
-			withhold_correction(&mut session, correction);
-		}
 		let answer = run_delegated_prompt(
 			&registry,
 			&ExecutorId::new(executor),
@@ -1655,14 +1645,25 @@ fn verification_requirements(
 /// The line before the correction in a prompt.
 const CORRECTION_HEAD: &str = "Correct this rejection:\n";
 
-/// Keeps the correction out of the journal of the session that gets it. The
-/// line before it is part of the match, so that a short correction cannot
-/// equal anything else in the session.
-fn withhold_correction(session: &mut Session, correction: &Str) {
-	session.withhold_text(
-		&format!("{CORRECTION_HEAD}{correction}"),
-		&format!("{CORRECTION_HEAD}[Not kept in this session. The run journal has its reference.]"),
-	);
+/// Whether judge text can be anywhere in the session of an attempt: in the
+/// answer of a judge, or in whatever an agent writes after it got a correction.
+/// An agent can repeat the correction in its own words, so no part of such a
+/// session can be told apart as safe, and none of it is written.
+fn holds_judge_text(kind: PhaseKind, correction: Option<&Str>) -> bool {
+	kind == PhaseKind::Review || correction.is_some()
+}
+
+/// The session of one attempt of an external agent.
+fn delegated_session(
+	path: &Path,
+	kind: PhaseKind,
+	correction: Option<&Str>,
+) -> Result<Session, omp_session::SessionError> {
+	let mut session = Session::create_private(path, ComponentRegistry::standard())?;
+	if holds_judge_text(kind, correction) {
+		session.withhold_everything();
+	}
+	Ok(session)
 }
 
 /// Composes the brief one model phase receives.
@@ -3070,35 +3071,67 @@ requires = { network = "disabled" }
 		}
 	}
 
-	/// ADR 0053 D6-G13 item 11: the session that gets a correction does not keep
-	/// it, and the session of a judge keeps nothing that comes after its start.
-	#[test]
-	fn a_session_keeps_no_judge_text() {
-		const SHORT: &str = "JUDGE-WROTE\n\"quoted\" \\ text";
-		let long = format!("JUDGE-WROTE {}", "x".repeat(300_000));
+	/// ADR 0053 D6-G13 item 11: an external agent that repeats the feedback in
+	/// its own words, and a judge, leave nothing of it in their session files.
+	#[tokio::test]
+	async fn a_session_keeps_no_judge_text() {
+		use omp_agent::delegated::{
+			Capabilities, CliVersion, DelegatedEvent, DelegatedPolicy, Feature, FeatureSet,
+			LifecycleEvent, TurnId, VersionRange,
+			mock::{MockExecutor, Step},
+		};
+
+		const REPEATED: &str = "The reviewer says sk-live-1 is hard-coded.";
 		let dir = tempfile::tempdir().expect("dir");
-		let phase = Phase::new(PhaseName::new("build"), PhaseKind::Agent);
-		for (case, text) in [SHORT, &long].into_iter().enumerate() {
-			for (kind, withheld) in [("correction", true), ("judge", true), ("control", false)] {
-				let home = dir.path().join(format!("{case}-{kind}"));
-				fs::create_dir(&home).expect("home");
-				let mut session =
-					Session::create_private(home.join("session.oms"), ComponentRegistry::standard())
-						.expect("session");
-				let correction = Str::new(text);
-				match kind {
-					"correction" => withhold_correction(&mut session, &correction),
-					"judge" => session.withhold_everything(),
-					_ => {},
-				}
-				let prompt = phase_prompt(&phase, &Str::new_static("Work."), 2, Some(&correction), &[]);
-				assert!(prompt.contains(text), "the model gets it");
-				session.begin_turn().expect("turn");
-				session.user(prompt, Vec::new()).expect("prompt");
-				drop(session);
-				let found = holders(&home, b"JUDGE-WROTE");
-				assert_eq!(found.is_empty(), withheld, "{kind}: {found:?}");
-			}
+		let correction = Str::new_static("token sk-live-1 is hard-coded in config.rs");
+		for (name, kind, correction, kept) in [
+			("retry", PhaseKind::Agent, Some(&correction), false),
+			("judge", PhaseKind::Review, None, false),
+			("control", PhaseKind::Agent, None, true),
+		] {
+			let home = dir.path().join(name);
+			fs::create_dir(&home).expect("home");
+			let mut session =
+				delegated_session(&home.join("session.oms"), kind, correction).expect("session");
+			let executor = MockExecutor::new(Capabilities::new(
+				ExecutorId::new_static("mock"),
+				VersionRange { min_inclusive: CliVersion::new(1, 0, 0), max_exclusive: None },
+				FeatureSet::EMPTY
+					.with(Feature::WorkingDirectoryInheritance)
+					.with(Feature::StreamingText)
+					.with(Feature::UsageReporting),
+				vec![DelegatedPolicy::STRICTEST],
+			));
+			let turn = TurnId::new(Str::new_static("turn-1"));
+			executor.push_turn(vec![
+				Step::Event(DelegatedEvent::Lifecycle(LifecycleEvent::TurnStarted {
+					turn: turn.clone(),
+				})),
+				Step::Event(DelegatedEvent::AgentMessage {
+					turn: turn.clone(),
+					text: Str::new_static(REPEATED),
+				}),
+				Step::Event(DelegatedEvent::Lifecycle(LifecycleEvent::TurnCompleted {
+					turn,
+					outcome: TurnEnd::Completed,
+				})),
+			]);
+			let prompt = correction.map_or("Work.", Str::as_str);
+			let answer = crate::delegated_host::prompt_on(
+				&executor,
+				dir.path(),
+				&Str::new(prompt),
+				DenyAll,
+				&CancellationToken::new(),
+				&mut session,
+			)
+			.await
+			.expect("turn");
+			assert_eq!(answer.text, REPEATED, "the host still gets the answer");
+			session.blobs().put(REPEATED.as_bytes()).expect("blob");
+			drop(session);
+			let found = holders(&home, b"sk-live-1");
+			assert_eq!(found.len(), if kept { 2 } else { 0 }, "{name}: {found:?}");
 		}
 	}
 

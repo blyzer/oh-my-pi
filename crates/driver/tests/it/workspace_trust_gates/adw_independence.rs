@@ -305,7 +305,8 @@ async fn feedback_reaches_no_session_telemetry_log_or_memory() {
 	gateway.answer(
 		r#"{"decision":"reject","feedback":"JUDGE-MARKER-7f3a is unmet.","criteria":[],"confidence":0.8}"#,
 	);
-	gateway.answer("Built again.");
+	// The agent repeats the feedback in its own words.
+	gateway.answer("Built again: JUDGE-MARKER-7f3a is met now.");
 	gateway.answer(r#"{"decision":"accept","feedback":"","criteria":[],"confidence":0.8}"#);
 	let host = ProductionAdwHost::open(
 		workspace.project.clone(),

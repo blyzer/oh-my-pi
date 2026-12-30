@@ -151,23 +151,8 @@ pub struct Journal {
 	entry_count:          usize,
 	recovered_tail_bytes: u64,
 	vocabulary:           Vocabulary,
-	withheld:             Withheld,
-}
-
-/// What a journal keeps from the disk. The caller still gets the whole entry.
-#[derive(Debug, Default)]
-enum Withheld {
-	#[default]
-	Nothing,
-	/// Each first string, as JSON holds it, is written as the second.
-	Texts(Vec<(String, String)>),
-	Everything,
-}
-
-/// The inside of the JSON string of `text`.
-fn json_text(text: &str) -> String {
-	let quoted = serde_json::Value::from(text).to_string();
-	quoted[1..quoted.len() - 1].to_owned()
+	/// Whether the file gets nothing more. The caller still gets each entry.
+	withheld:             bool,
 }
 
 impl Journal {
@@ -261,7 +246,7 @@ impl Journal {
 			entry_count: 0,
 			recovered_tail_bytes: 0,
 			vocabulary,
-			withheld: Withheld::Nothing,
+			withheld: false,
 		})
 	}
 
@@ -358,7 +343,7 @@ impl Journal {
 				entry_count: entries.len(),
 				recovered_tail_bytes: torn_len,
 				vocabulary,
-				withheld: Withheld::Nothing,
+				withheld: false,
 			},
 			entries,
 		))
@@ -455,15 +440,8 @@ impl Journal {
 			data: draft.data,
 		};
 		let mut encoded = Vec::with_capacity(entry.data.len() + 160);
-		if let Withheld::Texts(texts) = &self.withheld
-			&& let Some(data) = withhold_from(entry.data.as_str(), texts)
-		{
-			let written = Entry { data, ..entry.clone() };
-			sse::encode_with(&written, &mut encoded, &self.vocabulary).map_err(map_sse_write_error)?;
-		} else {
-			sse::encode_with(&entry, &mut encoded, &self.vocabulary).map_err(map_sse_write_error)?;
-		}
-		if !matches!(self.withheld, Withheld::Everything) {
+		sse::encode_with(&entry, &mut encoded, &self.vocabulary).map_err(map_sse_write_error)?;
+		if !self.withheld {
 			self.file.write_all(&encoded)?;
 			self.file.sync_data()?;
 		}
@@ -472,21 +450,10 @@ impl Journal {
 		Ok(entry)
 	}
 
-	/// Writes `instead` for `text` from now on, wherever an entry holds it in a
-	/// JSON string. The text must be long enough that nothing else equals it.
-	pub fn withhold_text(&mut self, text: &str, instead: &str) {
-		let pair = (json_text(text), json_text(instead));
-		match &mut self.withheld {
-			Withheld::Nothing => self.withheld = Withheld::Texts(vec![pair]),
-			Withheld::Texts(texts) => texts.push(pair),
-			Withheld::Everything => {},
-		}
-	}
-
 	/// Writes nothing to the file from now on. It stays a valid journal of the
 	/// entries before.
 	pub fn withhold_everything(&mut self) {
-		self.withheld = Withheld::Everything;
+		self.withheld = true;
 	}
 
 	/// Returns the journal file path.
@@ -697,18 +664,6 @@ fn validate_genesis_version(entries: &[Entry]) -> Result<(), JournalError> {
 		return Err(JournalError::NewerGenesisVersion { found, supported: data::GENESIS_VERSION });
 	}
 	Ok(())
-}
-
-/// `data` without the withheld texts, or `None` when it holds none.
-fn withhold_from(data: &str, texts: &[(String, String)]) -> Option<Str> {
-	let mut out: Option<String> = None;
-	for (text, instead) in texts {
-		let from = out.as_deref().unwrap_or(data);
-		if from.contains(text.as_str()) {
-			out = Some(from.replace(text.as_str(), instead));
-		}
-	}
-	out.map(Str::from)
 }
 
 /// Whether the journal at `path` holds a frame of a newer build, also behind a

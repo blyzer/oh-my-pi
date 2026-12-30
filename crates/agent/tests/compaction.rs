@@ -262,6 +262,64 @@ async fn dom_ai_compact_threshold_controls_compaction() {
 	assert_eq!(summarised[1..], ["oldest history"]);
 }
 
+/// The files under `root` that hold `text`.
+fn holders(root: &Path, text: &[u8]) -> Vec<std::path::PathBuf> {
+	let mut found = Vec::new();
+	for entry in std::fs::read_dir(root).expect("directory") {
+		let path = entry.expect("entry").path();
+		if path.is_dir() {
+			found.extend(holders(&path, text));
+		} else if std::fs::read(&path)
+			.is_ok_and(|bytes| bytes.windows(text.len()).any(|part| part == text))
+		{
+			found.push(path);
+		}
+	}
+	found
+}
+
+/// ADR 0053 D6-G13 item 11: the summary of a session that keeps judge text off
+/// the disk stays off it too, and the session goes on with it.
+#[tokio::test]
+async fn the_summary_of_a_withheld_session_is_in_no_file() {
+	for withheld in [true, false] {
+		let directory = tempfile::tempdir().expect("temporary directory");
+		let (mut session, _) = open(directory.path());
+		let blobs = session.blobs().clone();
+		if withheld {
+			session.withhold_everything();
+		}
+		session.begin_turn().expect("history turn");
+		let history = "history ".repeat(100);
+		session.user(history.clone(), Vec::new()).expect("history");
+		session.begin_turn().expect("turn");
+		session.user("what next?", Vec::new()).expect("prompt");
+		let con = keep_nothing();
+		let mut inference = FakeInference::with_reply("JUDGE-WROTE it");
+		let route = route(128);
+		let turn = turn_handle(&session);
+		let mut cx = MutDirectorCx {
+			session: &mut session,
+			inference: &mut inference,
+			blobs: &blobs,
+			route: &route,
+			turn,
+			director: None,
+			events: None,
+			con: Some(&con),
+			hooks: None,
+		};
+		let prepared = CompactionDirector::new()
+			.before_inference(&mut cx, &request(&history))
+			.await
+			.expect("preparation");
+		assert_eq!(prepared, Prepared::Rebuild, "it was compacted");
+		assert_eq!(projected_texts(&session)[0], "JUDGE-WROTE it", "the model gets the summary");
+		let found = holders(directory.path(), b"JUDGE-WROTE");
+		assert_eq!(found.is_empty(), withheld, "{found:?}");
+	}
+}
+
 #[tokio::test]
 async fn automatic_compaction_keeps_the_triggering_prompt_after_the_summary() {
 	let directory = tempfile::tempdir().expect("temporary directory");
