@@ -21,7 +21,8 @@ ROOT = pathlib.Path(__file__).resolve().parent.parent
 TARGETS = ("x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu")
 ALLOWED = frozenset({"atspi", "atspi-common", "atspi-connection", "atspi-proxies"})
 ASKS = ("async-io", "default")
-BANNED = ("async-std", "smol", "async-global-executor")
+# zruntime is the runtime of zbus 6, which the next atspi moves to: an upgrade has to decide about it.
+BANNED = ("async-std", "smol", "async-global-executor", "zruntime")
 # executor crate -> the only crates that may depend on it
 ONLY_THROUGH = {
     "async-io": {"zbus", "async-process", "async-signal"},
