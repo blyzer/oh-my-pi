@@ -1,6 +1,13 @@
 # ADR 0053 option D: write isolation and operator authentication (design)
 
 **Status: PROPOSED design. Not approved. No override is activated and no approval is honored.** Three slices have an owner go-ahead and nothing else: S0 and S1, which are pushed, and S3a, which the owner authorized in the fourth form of 2026-12-27. S0 and S1 landed as `2d2b412828` and S3a as `312a1f23b0`. None of them turns an override on. I-8 stays OPEN.
+
+**PARKED (the owner, 2026-12-30; section 2f).** Work on option D stops with revision 16, after one targeted independent re-check of its fix (7a, L-6 and L-14). That re-check has not been made yet.
+
+- The nine open questions of section 16 stay open: 2, 4, 5, 9, 10, 13, 14, 15 and 16. The rule that each names as in force holds.
+- Before any implementation is authorized or any override is enabled, a complete security review is required. The targeted re-check is not that review.
+- Other OMP2 work does not wait for option D.
+
 The owner asked for this design on 2026-12-27 (second form): "Start the option D architectural design and investigate operator identity, authentication and authorization by reusing existing OMP2 mechanisms. Ensure that the agent cannot authorize its own override. Do not activate overrides or authorize code release." (`docs/adr/0053-independent-verdicts.md`, "Owner form answers of 2026-12-27, second form (override)", ``:2192``). On the same day he answered a third form of six questions; section 2a quotes it. Its last words: "RF-10 option A remains enforced. These decisions authorize design and evaluation, not activation of override functionality or code release." RF-10 itself has no answer. ADR 0053 takes no rule from this file until the owner approves it (`0053:2204`). This file does not change ADR 0053, `STATUS.md` or `TASKS.md`, and it releases no code.
 
 Revision 3 (2026-12-27). Revision 1 recommended the OS user with a terminal confirmation; a fresh-context review rated it NOT-READY. Revision 2 required a FIDO2 key, a root-owned key list and Linux only. Revision 3 applies the owner's third form: a backend-neutral authorization contract, a backend-neutral isolation capability contract, a protected trust registry, and exclusions that end when equivalent isolation is proven. Section 17 lists what changed.
@@ -15,7 +22,9 @@ Revision 5 (2026-12-27). Section 5.1a now holds the evidence on I-8, with I-3 an
 
 Revision 8 (2026-12-29). The owner answered the retention questions of ADR 0053, and this file disagreed with his answers. On his instruction it is brought into line with ADR 0053 at commit `e8fcd76171`. Section 2c quotes his words, section 17 lists each disagreement, and section 16 lists what still needs a decision. This revision chooses nothing that his words leave open. It is not an approval, and no reviewer has read it.
 
-Revision 15 (2026-12-30). A fourth independent review read revision 14 (commit `739bb13c2b`) and gave the verdict **FAIL**: 2 P1 and 2 P2. All four are right. This revision answers them with a stricter and simpler rule: a run that was ever quarantined, repaired, shortened, purged or declined never gets an override. Section 17 has each finding. Nobody has reviewed this revision. The design stays PROPOSED and not approved.
+Revision 16 (2026-12-30). A targeted re-check of revision 15 gave the verdict **FAIL** on one P1: a resume that cannot read the journal opened no check in the ledger, so damage could be seen and a waiting approval still be granted. The owner chose to fix only that and then to park the design. The rule now covers every path that reads a run to act on it. For the confinement file, `partial` also gets the form in which the `omp` process checks the signature itself. Nobody has reviewed this revision.
+
+Revision 15 (2026-12-30). A fourth independent review read revision 14 (commit `739bb13c2b`) and gave the verdict **FAIL**: 2 P1 and 2 P2. All four are right. This revision answers them with a stricter and simpler rule: a run that was ever quarantined, repaired, shortened, purged or declined never gets an override. Section 17 has each finding. A targeted re-check failed this revision too. The design stays PROPOSED and not approved.
 
 Revision 14 (2026-12-30). The owner answered questions 3, 6, 8 and 11 of section 16. Section 2e quotes him. For question 11 he chose a protected approval ledger and not the one-process rule that this file recommended, so section 7a is written anew. The form "approves nothing, enables nothing". No ledger exists on any platform, so no approval is honored anywhere. The pass of the third review was for revision 12, before the ledger, and the fourth review failed revision 14. The design stays PROPOSED and not approved.
 
@@ -186,6 +195,23 @@ Record: `local://owner-answers-2026-12-30-option-d.md`, a session file. Its titl
 3. "After execution terminates" is read as after the process that runs the workflow has ended, for whatever reason.
 4. "The producer" is the first adversary of section 3, code that a phase runs. For the state of the ledger the rule is applied to the second adversary too, any other process of the user. How far "bypass" reaches for that second one is question 14.
 5. "Security-sensitive records" is read as the records of a run that waits for an override or had one. The dispatch record of an ordinary run is not one: an older `omp` that reads such a run as ordinary reads it rightly.
+
+## 2f. Owner answer of 2026-12-30 after the re-check of revision 15
+
+As relayed by the coordinating agent; his choice was to fix only the finding, to have it re-checked, and then to park option D. His words, verbatim:
+
+> Apply the fix by durably registering pending verification in the protected ledger before reading the run record. Serialize verification, approval grants, revocation and consumption to prevent race conditions.
+> Test missing and corrupted records, restored files, concurrent approval requests, process crashes and ledger unavailability. Distinguish unsupported newer journal formats from genuinely damaged records.
+> Perform a targeted independent review, preserve the remaining design questions and park Option D. Require a complete security review before authorizing implementation or enabling overrides.
+> Continue unrelated OMP2 development without waiting for Option D.
+
+| His words | Where |
+|---|---|
+| Register before reading | 7a, L-14 |
+| Serialize | 7a, L-6 |
+| The tests | section 12, "The ledger" |
+| A newer format is not damage | 7a, L-14, the closing "unsupported" |
+| Park, and a complete security review first | the status at the top; section 12, condition (1) |
 
 ## 3. Threat model
 
@@ -671,7 +697,7 @@ A *case* is one rejected attempt: the run, the phase, the attempt and the digest
 | L-3 | *One challenge, one session, one use.* The ledger draws 32 random bytes for each challenge and ties them to one open connection. The challenge ends with the connection, with its time, or with the first request to use it, whether that succeeds or not. |
 | L-4 | *Anybody may refuse, nobody may reopen.* Any process of the operator's account can cancel the challenges of a case or mark the run. No request lowers, removes or replaces a mark. Only a signature that the ledger verified itself lets anything pass. |
 | L-5 | *The mark comes first.* Decline, repair, shorten and purge of a run begin only when its mark is durable. **A mark makes the run void for good.** No attempt of it ever gets an override, whatever its files show later; only a new run can. When the ledger cannot be reached, the command fails and has done nothing. Where no ledger is installed at all, which `omp` sees from its service definition that only `root` can change, the command goes on without a mark: no approval can count there, and a ledger that is installed later refuses every run that is older than itself (L-6). The deletion at the limit of the evidence never waits for the ledger, because no approval outlasts that limit. A revoke is no mark. It only cancels the live challenges: the operator may sign again. |
-| L-6 | *One step.* The ledger decides one request at a time. To use an approval it checks that the session and the challenge are live; that the time has not passed; that the run is not void, that no check of it is open (L-14) and that the case is not used; that the run id, which holds its own time, is neither older than this ledger nor older than 30 days; that the registry state is the one that the anchor names and the key in it is neither revoked nor expired; that the evidence is intact (L-7); and that the signature fits the challenge that it computed itself. Then it writes "used" durably, and only then it answers "granted". Any failure is a refusal. |
+| L-6 | *One step, one order.* The ledger has one queue for everything that it does: register a check, close it, set a mark, cancel, open a challenge, use an approval. It finishes one and makes it durable before it answers and before it starts the next. So a refusal that was confirmed before a use wins, and one that comes after "used" is too late. Of two sessions for one case, the first use wins and the other is refused. A key revocation holds from the first use that is decided after the anchor was replaced, because the ledger reads the anchor in this step. To use an approval it checks that the session and the challenge are live; that the time has not passed; that the run is not void, that no check of it is open (L-14) and that the case is not used; that the run id, which holds its own time, is neither older than this ledger nor older than 30 days; that the registry state is the one that the anchor names and the key in it is neither revoked nor expired; that the evidence is intact (L-7); and that the signature fits the challenge that it computed itself. Then it writes "used" durably, and only then it answers "granted". Any failure is a refusal. |
 | L-7 | *The evidence is checked by its bytes.* The host sends the rejected settle, the bundle and each retained item through the connection. The ledger computes each digest and compares it with the signed ones. It keeps none of the bytes. It opens no path that a request names, and a request has a size limit. This shows that the signed evidence is whole. It does not show that it is true (section 15, item 21). |
 | L-8 | *Both ends know each other from the kernel.* The host checks the account of the ledger, and the ledger that of the host. The path of the socket is fixed; its directories belong to `root` or the ledger, and no setting or environment variable changes it. On Linux the ledger opens the socket itself: `SO_PEERCRED` names the account that called `listen`, so with a socket that systemd opened it would name another one (read from the manual page, not tried). |
 | L-9 | *Time.* The life of a challenge is measured with a clock that counts through sleep and that nobody can set. The date is used for `issued_at` and for the expiry of a key. Setting the date needs the administrator (macOS: `settimeofday(2)`; Linux: not checked). |
@@ -679,8 +705,28 @@ A *case* is one rejected attempt: the run, the phase, the attempt and the digest
 | L-11 | *Fail closed.* A ledger that is absent, damaged, full, or of a version that one side does not know gives no override. It drops no mark to make room, and it does not repair itself. |
 | L-12 | *Out of reach of the run.* For a run that may be overridden, no execution path reaches the socket (part of I-3, section 5.1). A program that runs as an exception under `partial` has the user's rights and can reach it. It cannot sign, so it can only ask and refuse; and such a run gets no override. |
 | L-13 | *Restore.* The state directory is excluded from backups. After a restore, and when the ledger is installed again, the administrator makes a new `host_id`, as section 7 asks already; then no old registry state counts, and the ledger counts as installed at that moment, so it refuses every earlier run. Permissions that last name the old `host_id` and end with it. |
-| L-14 | *Ask before looking.* Damage is found and not begun, so its mark cannot come after the finding. Therefore whoever may quarantine a run first opens a *check* of it in the ledger, which the ledger writes to its disk, and only then reads the run. That is every pass, and the session itself. While a check is open, no approval of the run is used; the ledger waits, at most until the challenge ends. The one who opened the check closes it with "whole". A check that ends in any other way (a report of damage, a lost connection, a crash on either side) becomes a mark, and the run is void. Nobody can close the check of another connection. When the ledger is installed and cannot be reached, a pass does not look for damage in a run that is younger than 30 days. It reports the check as late and tries again. So a deletion that needs this reading can also be late, and is reported. An older run can get no override (L-6) and is checked without the ledger. |
+| L-14 | *Register before reading.* Every path that reads the record of a run in order to act on it first registers a *check* of that run in the ledger. The ledger writes it to its disk and confirms it. Only then does the path open the first file of the run. How a check closes, and what holds without a ledger, stands below ("The check before reading"). |
 | L-15 | *The same bytes.* At the last reading, in step 4 of the session, the host reads each file that the approval rests on a single time into its memory: the settle, the bundle, the retained items and the row. It checks these bytes, sends these bytes, and after "granted" builds the override settle and goes on from these bytes. It opens none of the files again for that. It appends through the handle that it has held since it took the lock. A file that is changed after this reading changes nothing in this process. The work tree is not one of these files: check 22 of ADR 0053 compares it at the resume, and a later phase reads it as in every run. |
+
+### The check before reading
+
+(Rewritten in revision 16; L-14.)
+
+**Who registers.** Every pass; every resume, also of an ordinary run and also one that then fails to read; the crash repair; and the session of an override at each of its readings. Decline, repair, shorten, purge and the rewrite command set a mark first (L-5; the rewrite too), which is stronger than a check, and read afterwards. The run is named by its file name, so nothing has to be read to register it. A file whose name is not a run id cannot be registered; it can be resumed as an ordinary run and never gets an override.
+
+**What the open check does.** While a check of a run is open, the ledger opens no challenge and uses no approval for it. A use that arrives waits, at most until its challenge ends, and is then decided from the start (L-6).
+
+**How it closes.** Only the connection that registered it can close it, and only in one of these ways:
+
+| Closing | When | Effect |
+|---|---|---|
+| "whole" | Every file of the run that the path needs was read and is sound, and the run id inside is the one of the file name. | The check is gone. Live challenges stay, and a waiting use is decided. |
+| "unsupported" | The state is `Unsupported` (ADR 0053 D6-G13 item 9): the first thing that this `omp` cannot accept is a well-formed record, or a retention, quarantine or export file, of a kind or version that it does not know. | No mark: the run is not void. But all live challenges of the run are cancelled, a waiting use is refused, and this `omp` asks for no approval. It changes no file of the run. An `omp` that knows the format registers a check of its own, reads the run as whole, and can then ask for a new signature. |
+| anything else | The record is missing, cannot be read, is damaged, or carries another run id; the path reports nothing; the connection is lost; the path or the ledger stops. | A mark: the run is void for good. When the ledger starts, it turns every check that it finds open into a mark before it answers anybody. |
+
+*Damaged or newer.* The first record that cannot be accepted decides. When it is not well-formed, or is of a known kind and version and does not decode, the run is damaged. When it is well-formed and only its kind or version is unknown, the run is unsupported, and nothing after it is judged. The `omp` that knows the format judges the rest when it reads.
+
+**When the ledger cannot be reached.** Where it is installed, a path that has no confirmation reads nothing. A resume fails with "the approval ledger cannot be reached" and has changed nothing. A pass reports the check as late and tries again, so a deletion that needs this reading can also be late, and is reported. A run that is older than 30 days can get no override (L-6) and is read without the ledger. Where no ledger is installed, everything goes on as today and no approval counts.
 
 ### The kinds of act
 
@@ -689,11 +735,14 @@ The ledger serves more than overrides. `docs/research/adw-full-confinement.md` (
 | Kind | Bound to | Ends at the latest | Used | Kept by the ledger |
 |---|---|---|---|---|
 | `override` | 10.3 | 24 hours, and never after the limit of the evidence | once | in memory until it is used; then "used" |
-| `partial` | the table in "Partial confinement" of the confinement file; with `--run` the one run too | 24 hours by default, 30 days at most | by each start, resume and exception until it ends | on its disk, until it ends |
+| `partial`, for one process | the table in "Partial confinement" of the confinement file; with `--run` the one run too | with the process that asked; 24 hours by default, 30 days at most | by each dispatch and exception of that process | nothing: see below |
+| `partial`, lasting (only with option A of question 15) | the same | 24 hours by default, 30 days at most | by each start, resume and exception until it ends | on its disk, until it ends |
 | `promote` | the text and its place, as listed there | with the session, minutes at most | once | in memory until it is used; then "used" |
 | `rollback` | the text that comes back and both versions, as listed there | with the session, minutes at most | once | the same |
 
-The rules L-1 to L-15 hold for every kind, with two differences. The marks, the checks and the age of a run (L-5, L-6, L-14) are for overrides only. And the content that L-7 checks is the one that the kind binds; for `partial` that is the current value of each bound field.
+The rules L-1 to L-15 hold for every kind that the ledger serves, with two differences. The marks, the checks and the age of a run (L-5, L-6, L-14) are for overrides only. And the content that L-7 checks is the one that the kind binds; for a lasting `partial` that is the current value of each bound field.
+
+*`partial` for one process does not use the ledger* (added in revision 16, for slice 9b of the confinement file, read at `0f1c232bb7`). The `omp` process that runs the workflow draws the 32 random bytes itself, keeps them in its memory and in no file, sends the request, and checks the signature itself with the verifier of S4 against the anchored registry (section 7). Before each dispatch and each use of an exception it checks again the time, the bound fields and that the key's entry stands. The permission is in that process and ends with it. A resume is a new process and needs a new signature. The request says which of the two forms it is, and that stands in the signed bytes, so a signature for one form does not serve the other. This holds for `partial` only. An `override`, a `promote` and a `rollback` always need the ledger.
 
 *The registry.* An `override`, a `promote` and a `rollback` need the present registry state, as they are signed and used in one session. A `partial` is recorded under the state of that day and stays valid while the same entry of its key stands in the present state. Otherwise each new key would end every permission. The same holds for the signature on an accepted skill, which a session reads later without the ledger.
 
@@ -715,7 +764,7 @@ This would answer question 2 of the confinement file with a fourth option, besid
 ### The session of an override
 
 1. The operator starts the resume of the waiting run at a terminal and types his words. The process connects to the ledger, takes the journal lock and keeps both. It opens a check (L-14) and only then reads the run. It makes every check that needs no approval, seals the words, and finishes its writes.
-2. It reports the run as whole, names the case, and names the latest end that the approval may have (the limit of the evidence, 10.3). A void run and a used case are refused. The ledger answers with the nonce, `issued_at` and `expires_at`. `granted_at` is `issued_at`, so the ten fields of the row are fixed now, in memory.
+2. It closes the check with "whole", names the case, and names the latest end that the approval may have (the limit of the evidence, 10.3). A void run and a used case are refused. The ledger answers with the nonce, `issued_at` and `expires_at`. `granted_at` is `issued_at`, so the ten fields of the row are fixed now, in memory.
 3. It sends the signing request to the signing component and waits with the connection open.
 4. With the signature it makes its own checks again (K2 and K3 of ADR 0053 OV-1), from one new reading of the files (L-15) and inside a new check (L-14), which it closes with "whole". Then it sends the ledger the row, the signature, the salt and the words, the registry state and the evidence.
 5. The ledger decides (L-6).
@@ -728,7 +777,7 @@ The approvals file is then a record of what was honored and never a source.
 |---|---|
 | Old files are put back after the process ended | The challenge was only in the ledger's memory and ended with the connection (L-2, L-3). |
 | The run is declined, repaired, shortened or purged while a process waits, also an agent's process with a copy of the run | The mark is in the ledger before the act begins, and a copy has the same run id (L-5). |
-| Damage is found while a process waits, and the ledger cannot be told | The check was open before anybody looked. It blocks the use, and it ends in a mark when nobody reports the run as whole (L-14). |
+| Damage is found while a process waits, and the ledger cannot be told | The check was on the ledger's disk before anybody read the run, in a resume as in a pass. It blocks the use, and only "whole" or "unsupported" ends it without a mark (L-14). |
 | A crash, a lost answer or a full disk | "Used" is durable before "granted" is sent. In between the approval is lost and not doubled. |
 | A second use, or a signature from another session | L-3 |
 | Old files after a decline, a shortening or a purge, and a new request to sign | The run is void. The operator is not asked. |
@@ -740,8 +789,9 @@ The approvals file is then a record of what was honored and never a source.
 
 - **The program that asks.** The ledger protects the approval state. It does not protect the `omp` process that asks, which runs under the user's account. A process of the user can start a changed `omp` that asks nobody and prints "accepted". That changes nothing in the ledger, and no honest process believes it (10.3). The same process can fake an ordinary acceptance today. Whether that is enough for "unable to bypass" is question 14.
 - **An agent's own session.** A process of the user can open a session for a copy of the run and put its request before the operator in place of the real one. If he signs, his genuine approval for this attempt is used once, by that process, and his own process is refused.
-- **Damage that a reader meets.** Commands that only show a run, and a resume that cannot read the journal, open no check. They report a read error and quarantine nothing. The run becomes void when a pass has looked at it.
-- **Blocking.** Any process of the user can mark a run, cancel its challenges, hold a check open or fill the ledger. A pass that is killed in the middle of a check, and a read error that goes away again, also void the run. Then there is no override, and the run has to be started again. It never gets one more.
+- **Damage that is only shown.** `omp adw list` and `adw://` show a run and never act on it. They register no check, report a read error and quarantine nothing. The run becomes void when a path that acts has read it.
+- **Damage that looks like a newer format.** The journal crate reports every kind name that it does not know as "newer" (`JournalError::NewerRevision`). A broken record whose kind name was hit therefore closes as "unsupported" and not as damage. While it stands there is no approval, and the live challenges are gone. After good files are put back the operator can be asked again.
+- **Blocking.** Any process of the user can mark a run, cancel its challenges, hold a check open or fill the ledger. A process that is killed in the middle of a check, a connection that is lost there, and a read error that goes away again also void the run. Then there is no override, and the run has to be started again. It never gets one more.
 - **The administrator.** Whoever has administrator rights can change the ledger. That includes a user who becomes `root` without a password, for example through `sudo` rules or membership in a container group. On this Mac the user is in the group `admin` and `sudo` asks for the password.
 - **A restored machine.** An older ledger revives no approval (L-2), but it forgets marks made since. The operator could then be asked to sign for a run that he had declined. A TPM counter can show it on Linux with a real TPM. On macOS nothing was found that can. A permission that lasts is on the ledger's disk, so there an older ledger can bring a cancelled one back until its end (question 15). L-13 is an instruction to a person. A service account by itself does not notice a restore.
 - **Forged facts.** A process of the user can forge what the operator then signs (section 15, item 21). That includes the files of a void run under a new run id: to the ledger and to the operator that is a new run, and it needs a new signature.
@@ -918,7 +968,7 @@ An `omp` process that a producer starts inside the boundary cannot write this tr
 - *After a quarantine and a repair* (D6-G13 item 9). **Such a run never gets an override again** (revision 15; in force). Its old approvals and its old override settle stay void, and no fresh approval is possible. After a repair the run can be read, resumed and declined as before; for an override a new run is needed. The owner's words are: "Permit fresh approval only after complete and verifiable recovery." The ADR shows a complete recovery by lines in files that a process of the user can write. Against such a process that is not verifiable, so his condition is never met today. This is narrower than what he allowed, so it is question 16.
 - *After a shortening or a purge.* No approval and no override settle of the run counts, also when the new limit has not passed. Whether that holds for a run that has finished already is with the owner (ADR 0053, "For the owner, open after the export and retention answers"; in force: yes).
 - *After a rollback.* The quarantine file, the `shortened` line and the `.purged` file can be put back to an older state together with the journal. Then nothing in the files shows that the two points above apply. The ledger shows it: a run that was declined, quarantined, repaired, shortened or purged is void there, and it refuses every run that is older than itself (7a).
-- *In an older `omp`.* A run whose journal a newer `omp` wrote gets no override there. The approval keeps its own terms in the newer one.
+- *In an older `omp`.* A run whose journal a newer `omp` wrote gets no override there. The run is not void for it, so the newer one can still ask for an approval. Where a ledger is installed, the older one's reading cancels live challenges of the run, and the operator then signs again (7a).
 
 ### 10.8 How the host keeps the agent from authorizing itself
 
@@ -957,7 +1007,7 @@ Proposed adapter shape, for the ADR's author to take or leave:
 
 | Condition (OV-9, first bullet) | What meets it | State |
 |---|---|---|
-| (1) Approved | First an independent review of the corrected design that passes (the owner, 2026-12-29). Then a dated owner approval of this design, or of another, recorded in ADR 0053. | Independent reviews of revisions 10 and 11 failed. A third one passed revision 12 "as a basis for owner decisions", with 2 P2 that revision 13 corrects (section 17). A fourth one failed revision 14 (2 P1, 2 P2). Revision 15 answers it and has had no review. The approval is not given, and neither the review nor this file can give it. |
+| (1) Approved | First an independent review of the corrected design that passes (the owner, 2026-12-29). Then a dated owner approval of this design, or of another, recorded in ADR 0053. | Independent reviews of revisions 10 and 11 failed. A third one passed revision 12 "as a basis for owner decisions", with 2 P2 that revision 13 corrects (section 17). A fourth one failed revision 14 (2 P1, 2 P2). A targeted re-check failed revision 15 (1 P1). Revision 16 answers it and has had no review. Before an implementation is authorized or an override is enabled, the owner requires a complete security review (section 2f). The approval is not given, and neither the review nor this file can give it. |
 | (2) Implemented | Slices S1 to S7, on top of Slice C and the D5 and D6 work of ADR 0053. | S0, S1 and S3a are pushed; the rest is not started and has no go-ahead. |
 | (3) Enforced | The 10.5 check, failing closed, on every path that can append a `RunHalt` with `awaiting_override` or an override settle. | Not started. |
 | (4) Tested | The tests below, live, on each combination that is to be proven. A runner that is not available is recorded as not run, never as passed. | Not started. The owner, 2026-12-30: overrides stay disabled until isolation and signing "are implemented, independently reviewed and tested". So what was built needs an independent review of its own, beside the review of this text. |
@@ -1041,11 +1091,20 @@ Negative tests in which the agent tries to authorize itself:
   - `ledger_restart_kills_every_live_challenge` (also with the state directory put back to an older copy by the administrator)
   - `old_files_put_back_revive_no_approval` (every file of the run is saved while it waits with a signature that was made, and put back after each act: revoke, decline, quarantine, repair, shorten, purge, an honored override. Also with a new request to sign, and with as many made-up `repaired` lines as the agent likes: after every act but a revoke the ledger refuses the run)
   - `damage_found_without_a_report_blocks_the_grant` (a session waits with a real signature; a pass finds damage, and then the ledger is busy, the ledger is restarted, or the pass is killed; the good files are put back and the quarantine file is removed; the signature is refused, and so is every later session. Control: a check that ends with "whole" lets the same signature pass)
-  - `pass_without_a_ledger_does_not_look` (no journal is read, the check is reported as late; a run older than 30 days is checked)
+  - `every_acting_path_registers_before_it_reads` (each pass, resume, crash repair and reading of the session; the ledger's answer is held back, and no file of the run is opened before it comes)
+  - `resume_that_cannot_read_blocks_a_waiting_grant` (a session waits with a real signature; another resume meets a journal that is missing, unreadable, cut in the middle, corrupted, or has another run id; the good files are put back before the waiting session reads. The signature is refused, and so is every later session. Control: the same resume with good files lets the signature pass)
+  - `crash_at_each_step_of_a_check_leaves_a_mark` (the path is killed, and in a second case the ledger, between registering, confirming, reading and closing; after the restart the run is void)
+  - `without_a_reachable_ledger_nothing_is_read` (resume and pass; no file of the run is opened or changed, the resume fails with its reason, the check is reported as late; a run older than 30 days is read, and a new run starts)
+  - `newer_format_is_not_damage` (a newer kind version, an unknown kind, and a newer retention, quarantine and export file; the waiting signature is refused, no byte of the run changes, the run has no mark, and an `omp` that knows the format gets an approval with a new signature. Controls: a known kind that does not decode, and damage before the first newer record, each leave a mark)
+  - `unsupported_never_leads_to_an_approval_in_that_omp`
+- `partial` for one process (S4, with slice 9b of the confinement file):
+  - `process_checks_its_own_partial_signature` (without a ledger; a signature for another process, for the lasting form or for another kind, a revoked key and an ended time are refused; a resume needs a new one)
+- The ledger, continued:
   - `check_of_another_connection_cannot_be_closed`
+  - `two_sessions_for_one_case_give_one_grant` (two real signatures, sent at the same moment, many times)
   - `act_without_an_installed_ledger_goes_on` (and a ledger that is installed afterwards honors nothing from before), `deletion_at_the_limit_needs_no_ledger`
   - `act_begins_only_after_its_mark` (decline, repair, shorten and purge with the ledger stopped, with its disk full, and with a stop at each step; the act has not begun or the mark is there)
-  - `use_and_refusal_have_one_order` (a revoke, a decline, a key revocation and the end of the time, each racing the use many times; never "granted" after a refusal was confirmed)
+  - `use_and_refusal_have_one_order` (a check that is registered, a mark, a revoke, a decline, a key revocation and the end of the time, each racing the use many times; never "granted" after a refusal was confirmed)
   - `granted_is_sent_only_after_the_use_is_durable` (the ledger is killed at each step; at most one "granted" for one approval, and none after a restart)
   - `changed_evidence_is_refused_by_the_ledger` (one bit in the settle, the bundle and each retained item)
   - `files_changed_after_the_grant_change_nothing` (each file that the approval rests on is replaced between the answer of the ledger and the settle; the settle and the next phase follow from the bytes that were checked)
@@ -1082,7 +1141,7 @@ Slice C of ADR 0053 ("Implementation gate") is not a slice of this design. The o
 | S1 | Add `<data>/adw` to the protected set; create the tree `0700` and files `0600`. | `crates/envd/src/exec_settings/sandbox.rs`, `crates/app/src/adw_cmd.rs`, `crates/journal/src/lib.rs` | S0 | small; pushed. The owner, fourth form: "The journal protection already pushed stays for ordinary runs". |
 | S2 | The isolation profile, the proven table and the dispatch identity record. | `crates/sandbox/src/`, `crates/driver/src/adw/production.rs`, `crates/journal/src/runlog.rs` | S1; the OV-2 text; the form of 10.4 | medium |
 | S3 | Boundary work for Linux with Bubblewrap, on ARM64 and AMD64: containment of tool-started processes, no operator terminal, host IPC closed, and I-8; each with its live negative test. Its first part is slice S3a of 5.1a, which touches the sandbox crate only: AUTHORIZED by the owner (fourth form), landed as `312a1f23b0`. The rest of S3 has no go-ahead; it includes the request and the record of the two capabilities on the ADW route and the six follow-ups of 5.1a. ARM64 and the whole route were probed on 2026-12-29 (5.1a). | `crates/sandbox/src/backends/`, `crates/driver/src/adw/production.rs`, `crates/tools/src/` | S2 | large |
-| S4 | The authorization contract, the host verifier, the test-only authenticator with its two guards (6.4), and the FIDO2 user-verification backend, with separate-device signing and its enrolment verifier (T-9). | not designed in detail | an owner decision (question 2) | large |
+| S4 | The authorization contract, the host verifier, the test-only authenticator with its two guards (6.4), and the FIDO2 user-verification backend, with separate-device signing and its enrolment verifier (T-9). The verifier is a library that the ledger uses, and the `omp` process uses for `partial` (7a). | not designed in detail | an owner decision (question 2) | large |
 | S5 | The protected trust registry: signed registry, the anchor with `min_generation`, enrol and revoke verbs, the administrator step of a revocation. Since revision 11 also the state digest (section 7). | not designed in detail | S4; questions 9 and 13 of section 16 | medium |
 | S6 | `omp adw approve` with its revoke form, and `decline`; added to the protected touch. The approve verb puts the justification into the per-run store. | `crates/app/src/adw_cmd.rs`, `crates/app/src/cli.rs`, `crates/envd/src/admission.rs` | S4, S5, S13; D5-G3 store release; the OV-2 amendment; Slice C of the ADR; questions 2 and 4 of section 16. The approve step becomes a part of resume (7a). | medium |
 | S7 | `adw_override_gate` wired into both settle sites, resume and the approve verb; the switch. | `crates/driver/src/adw/` | S2 to S6 and S13; the OV-1 to OV-8 build; D6-G13 items 1 to 11 | small |
@@ -1105,7 +1164,7 @@ Checks: `just lintx`, `just clippy`, `just remote-test-pkg <pkg>`. The live test
 - S3a, for all sandboxed commands (the owner, fourth form: "Yes, build it for all sandboxed commands"): the system-call filter is on in every Bubblewrap network mode, so in every mode a sandboxed command can no longer trace a process or read its memory, also inside the sandbox, "for example debuggers with the network open". With an open network the kill-family signals stay allowed, so `timeout`, `kill` and job control work; in the other modes they were already denied. A sandboxed child no longer inherits a descriptor that its launch did not declare, and the shell refuses to pass a directory or a process file to a sandboxed command.
 - Every dispatch gains an identity record. It changes no outcome of a run without an override. Older builds can still read and resume ordinary runs (10.4).
 - I-9: a sandboxed command and a tool of an agent can no longer read the per-run evidence store. This comes with Slice C of the ADR and not with this design.
-- A machine on which overrides or `partial` permissions are to work runs one more service, which an administrator installs and updates. There, while the service cannot be reached, decline, repair, shorten and purge fail, and a pass looks for damage later (7a, L-5 and L-14). Running a workflow does not need it. Everywhere else nothing changes.
+- A machine on which overrides or `partial` permissions are to work runs one more service, which an administrator installs and updates. There, while the service cannot be reached, decline, repair, shorten and purge fail, a run younger than 30 days cannot be resumed, and a pass looks for damage later (7a, L-5 and L-14). To start a new run does not need the service. Everywhere else nothing changes.
 - Overrides exist only for runs whose every path was proven, with a ledger, a registry and an admitted authenticator, and only with the switch on.
 
 ## 15. What stays unsolved
@@ -1129,7 +1188,7 @@ Checks: `just lintx`, `just clippy`, `just remote-test-pkg <pkg>`. The live test
 17. **What the operator reads on the governed host is not signed.** The signature covers the words and the names of the case that the device showed, and the evidence only as a digest that no person can read. The judge's feedback is shown on the governed host (OV-3), where a process of the user can imitate the output. So a person can be misled about why the attempt was rejected.
 18. **An override cannot be proven later** from the journal, so no later process counts it (10.3). The owner chose this on 2026-12-30.
 19. **Any process of the user can block overrides**, by touching or breaking a file of the run.
-20. **What the ledger of 7a leaves open**, listed there: the `omp` program that asks (question 14); a session that an agent opens itself; damage that only a reader has met; files that are presented as a new run; an administrator; and a restored machine.
+20. **What the ledger of 7a leaves open**, listed there: the `omp` program that asks (question 14); a session that an agent opens itself; damage that is only shown, and damage that looks like a newer format; files that are presented as a new run; an administrator; and a restored machine.
 21. **The facts that the checks read are written by the user's account.** The dispatch records, the gate result, the retention record and the settle lie in files that a process of the user outside the boundary can forge before the operator signs. The signature binds the settle, the evidence and the policy by digest, and shows none of them to be true. The isolation of R1 and R2 keeps the paths of the run out, and nothing here keeps the second adversary of section 3 out. The ADR says the same of "a rejection that was forged before a real approval" (OV-4).
 22. **A restored machine.** A backup of the whole machine brings back an older anchor and a key that was revoked since. Only the rule of section 7 for whoever restores it stands against that.
 
@@ -1232,6 +1291,18 @@ Accepted by the owner in the third form, and no longer questions: the default-of
 One more question touches 10.7 and is asked in ADR 0053, not here: whether a finished acceptance falls when its evidence is shortened or purged on purpose.
 
 ## 17. Revisions
+
+**Revision 15 to 16: a targeted re-check of 2026-12-30 (verdict FAIL, 1 P1), and the owner's answer to it.**
+
+Provenance. The reader looked at the fixes of revision 15, the ledger rules and questions 15 and 16, and not at the whole file. It could not verify that its provider differs from the author's. The report is the session record `agent://LedgerRecheck`; it is no file of this repository. It found the five points of the table below addressed, and one new one.
+
+| Finding | Verdict | Why, and what changed |
+|---|---|---|
+| P1: an unreadable journal can be met without blocking a waiting grant | CONFIRMED | 7a exempted a resume that cannot read the journal. Now every path that acts registers first, a missing or unreadable record leaves a mark, and only a newer format closes without one. 7a, L-6, L-14 and "The check before reading"; section 12. |
+
+The owner's answer is in section 2f. Added for the confinement file, and no part of the finding: `partial` for one process, with the check of the signature in that process (7a; S4).
+
+*What this asks of ADR 0053, for its author, on top of the lists below.* Where a ledger is installed, every resume registers a check before it reads, and fails when the ledger cannot be reached. An older `omp` that meets a newer journal cancels the live challenges of the run; the ADR says that earlier approvals "keep their own terms". Nothing there was edited.
 
 **Revision 14 to 15: the fourth independent review, of 2026-12-30 (verdict FAIL, 2 P1 and 2 P2).**
 
