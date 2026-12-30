@@ -450,9 +450,6 @@ impl ProductionAdwHost {
 				omp_agent::RunControl::new(cancel.clone(), None),
 			)
 			.await;
-		if private.is_some() {
-			kernel.inference().environment().exec_host().end_all().await;
-		}
 		Ok((outcome?.assistant_text, dispatched))
 	}
 
