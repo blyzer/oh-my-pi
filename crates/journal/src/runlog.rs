@@ -218,6 +218,18 @@ impl Confinement {
 	}
 }
 
+/// What a recorded confinement was derived from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ConfinementBasis {
+	/// Everything by which the phase could act, its extension hosts and web
+	/// tools included.
+	EffectiveCapabilities,
+	/// A basis that this build does not know. It proves nothing.
+	#[serde(other)]
+	Unknown,
+}
+
 /// Payload of `adw.phase.dispatch@1`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PhaseDispatch {
@@ -242,13 +254,32 @@ pub struct PhaseDispatch {
 	/// [`Confinement::PartlyConfined`].
 	#[serde(default, skip_serializing_if = "Vec::is_empty")]
 	pub unconfined_programs: Vec<Str>,
+	/// What [`Self::confinement`] was derived from. Absent on the records of an
+	/// older omp, which looked only at the sandbox setting for a model phase and
+	/// not at what the phase could start or send beside it.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub confinement_basis:   Option<ConfinementBasis>,
 }
 
 impl PhaseDispatch {
-	/// Whether the record shows that omp's isolation guarantees held.
+	/// Whether the record shows that omp's isolation guarantees held, whatever
+	/// kind of phase it is.
 	#[must_use]
 	pub fn isolated(&self) -> bool {
+		self.isolated_in(true)
+	}
+
+	/// Whether the record shows that omp's isolation guarantees held for a phase
+	/// that a model ran, or for one that omp ran without a model.
+	///
+	/// An older omp verified the second kind: it asked the host that ran the
+	/// command. Its record of a model phase was never verified and counts for
+	/// nothing.
+	#[must_use]
+	pub fn isolated_in(&self, model_phase: bool) -> bool {
 		self.confinement.is_some_and(Confinement::isolates)
+			&& (!model_phase
+				|| self.confinement_basis == Some(ConfinementBasis::EffectiveCapabilities))
 	}
 }
 

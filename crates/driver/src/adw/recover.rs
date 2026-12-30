@@ -18,6 +18,7 @@ use std::error::Error as StdError;
 use omp_adw::{Outcome, Phase, PhaseName, Run, replay};
 use omp_core::{Str, sf};
 use omp_journal::{
+	diagnostic::name as name_of,
 	failure::StopCause,
 	runlog::{
 		CapabilityRefusal, EffectKey, PhaseDispatch, PhaseUncertain, RunHalt, RunLog, RunRecord,
@@ -29,7 +30,7 @@ use super::{
 	AdwHost, Error, PhaseRecord, PhaseResult, PhaseStatus, RunExit, RunStatus, WorkflowDefinition,
 	blocked, describe, drive,
 	failpoint::{self, Failpoint, Failpoints},
-	had_no_effect, halt, halted, needs_isolation, open_dispatch,
+	had_no_effect, halt, halted, is_model_phase, needs_isolation, open_dispatch,
 	reconcile::{
 		EffectContext, EffectSettlement, ReconcilerRegistry, Reconciliation, settle_effects,
 	},
@@ -119,8 +120,8 @@ pub async fn resume_with<H: AdwHost>(
 				code:    1,
 				status:  RunStatus::Blocked,
 				records: Vec::new(),
+				notices: vec![unproven.reason.clone()],
 				reason:  Some(unproven.reason),
-				notices: Vec::new(),
 			});
 		}
 		return Ok(if done.accepted {
@@ -208,7 +209,9 @@ pub async fn resume_with<H: AdwHost>(
 			refusal: Some(unproven.refusal),
 			..halt(StopCause::PassNotProven, &unproven.phase, None)
 		};
-		return blocked(&mut Some(&mut log), recovered, unproven.reason, record);
+		let mut exit = blocked(&mut Some(&mut log), recovered, unproven.reason.clone(), record)?;
+		exit.notices.push(unproven.reason);
+		return Ok(exit);
 	}
 	let owed: Vec<Str> = corrections
 		.lost
@@ -269,18 +272,37 @@ fn unproven_pass<'a>(
 				RunRecord::Dispatch(dispatch) if dispatch.phase == name => Some(dispatch),
 				_ => None,
 			});
-			if attempt.is_some_and(PhaseDispatch::isolated) {
+			if attempt.is_some_and(|attempt| attempt.isolated_in(is_model_phase(phase))) {
 				return None;
 			}
-			let recorded = attempt
-				.and_then(|attempt| attempt.confinement)
-				.map_or_else(|| Str::new_static("no confinement"), |state| sf!("{state}"));
+			let recorded = match attempt {
+				Some(PhaseDispatch {
+					confinement: Some(state),
+					confinement_basis,
+					unconfined_programs,
+					..
+				}) => {
+					if state.isolates() && confinement_basis.is_none() {
+						sf!("{state}, which an older omp recorded without verifying it,")
+					} else if unconfined_programs.is_empty() {
+						sf!("{state}")
+					} else {
+						let beside: Vec<_> = unconfined_programs
+							.iter()
+							.map(|program| name_of(program))
+							.collect();
+						sf!("{state} (beside the sandbox: {})", beside.join(", "))
+					}
+				},
+				_ => Str::new_static("no confinement"),
+			};
 			Some(UnprovenPass {
 				phase:   Str::new(name),
 				reason:  sf!(
-					"phase `{name}` requires isolation, but the journal records {recorded} for the \
-					 attempt that passed, so omp does not count it. omp does not run the phase again \
-					 either, because that attempt may have changed something. Start a new run."
+					"phase `{}` requires isolation, but the journal records {recorded} for the attempt \
+					 that passed, so omp does not count it. omp does not run the phase again either, \
+					 because that attempt may have changed something. Start a new run.",
+					name_of(name)
 				),
 				refusal: CapabilityRefusal {
 					capability:  Str::new_static("isolation"),
@@ -340,7 +362,12 @@ async fn decide<H: AdwHost>(
 	let Some(dispatch) = dispatch else {
 		return unknown("");
 	};
-	if had_no_effect(dispatch) {
+	let model_phase = definition
+		.workflow()
+		.phases()
+		.iter()
+		.any(|declared| declared.name == *phase && is_model_phase(declared));
+	if had_no_effect(dispatch, model_phase) {
 		return Decision::Redispatch;
 	}
 	if dispatch.effects.is_empty() {

@@ -189,6 +189,7 @@ mod tests {
 			effects: Vec::new(),
 			confinement: None,
 			unconfined_programs: Vec::new(),
+			confinement_basis: Some(omp_journal::runlog::ConfinementBasis::EffectiveCapabilities),
 		})
 	}
 

@@ -216,11 +216,16 @@ pub enum ExportEvent {
 }
 
 /// How an export was authorized.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum ExportAuthorization {
 	/// A person confirmed it at a terminal.
 	Terminal,
+	/// The user had authorized it before.
+	Row {
+		/// Digest of the row in the grant file.
+		digest: Str,
+	},
 }
 
 /// Who controls how long an exported text is kept.

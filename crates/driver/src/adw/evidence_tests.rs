@@ -98,6 +98,7 @@ fn dispatch(confinement: Option<Confinement>, programs: &[&'static str]) -> RunR
 		effects: Vec::new(),
 		confinement,
 		unconfined_programs: programs.iter().map(|name| Str::new_static(name)).collect(),
+		confinement_basis: Some(omp_journal::runlog::ConfinementBasis::EffectiveCapabilities),
 	})
 }
 

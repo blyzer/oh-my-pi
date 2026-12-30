@@ -34,6 +34,7 @@ use super::{
 };
 use crate::{
 	credential_grant::{CredentialGrant, CredentialGrantError, CredentialGrants},
+	evidence_export::EvidenceExportGrant,
 	external_agent::ExternalAgentGrant,
 	scope::{is_scoped_atom, split_atom},
 	workflow_capability::WorkflowCapabilityGrant,
@@ -267,6 +268,10 @@ pub struct GrantsFile {
 	/// settings ([`crate::workflow_capability`]).
 	#[serde(rename = "workflow_capability", default, skip_serializing_if = "Vec::is_empty")]
 	pub workflow_grants:   Vec<WorkflowCapabilityGrant>,
+	/// Workflows whose raw evidence may be exported without a terminal
+	/// ([`crate::evidence_export`]).
+	#[serde(rename = "evidence_export", default, skip_serializing_if = "Vec::is_empty")]
+	pub evidence_exports:  Vec<EvidenceExportGrant>,
 }
 
 /// Failure reading the local grant file.
@@ -618,6 +623,7 @@ impl GrantsFile {
 			credential_grants: self.credential_grants.clone(),
 			external_agents:   self.external_agents.clone(),
 			workflow_grants:   self.workflow_grants.clone(),
+			evidence_exports:  self.evidence_exports.clone(),
 		};
 		atomic_toml(path, &durable)
 	}
@@ -1879,6 +1885,7 @@ mod tests {
 			credential_grants: Vec::new(),
 			external_agents:   Vec::new(),
 			workflow_grants:   Vec::new(),
+			evidence_exports:  Vec::new(),
 		};
 		grants.write(&first).expect("write grants");
 		let text = fs::read_to_string(&first).expect("written grants");

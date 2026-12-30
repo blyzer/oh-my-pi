@@ -7,24 +7,32 @@
 use std::{
 	fs,
 	io::{self, BufRead, IsTerminal as _, Write},
-	path::Path,
+	path::{Path, PathBuf},
 	time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use miette::{IntoDiagnostic as _, miette};
 use omp_core::{Str, Ulid, sf};
 use omp_driver::adw::{
+	capabilities::Places,
 	key_provider::evidence_key_provider,
 	legacy,
-	texts::{EvidenceConfig, evidence_period},
+	texts::{EvidenceConfig, RunText, TextCollector, evidence_period},
+};
+use omp_ext::{
+	evidence_export::{EvidenceExportGrant, ExportBinding},
+	external_agent::WorkflowText,
+	trust::{GrantsFile, grants_path},
 };
 use omp_journal::{
 	cleanup::{
 		Action, ActionReport, Cleaner, ExportAuthorization, ExportEvent, ExternalRetention, Finding,
 		RunReport,
 	},
+	diagnostic::name,
 	evidence::TextKind,
 	retention::{LimitSource, ReleaseLimit},
+	runlog::{RunLog, RunRecord, RunStart},
 };
 
 use crate::cli::EvidenceCommand;
@@ -276,9 +284,11 @@ fn evidence_config() -> miette::Result<EvidenceConfig> {
 	let project = std::env::current_dir().into_diagnostic()?;
 	let con = crate::process_ctx_with(&project, omp_con::Ctx::builder())?;
 	Ok(EvidenceConfig {
-		keys:   evidence_key_provider(),
-		period: evidence_period(&con),
-		clock:  std::sync::Arc::new(clock),
+		keys:    evidence_key_provider(),
+		period:  evidence_period(&con),
+		clock:   std::sync::Arc::new(clock),
+		judged:  None,
+		exposed: false,
 	})
 }
 
@@ -290,10 +300,7 @@ fn confirm(
 	out: &mut impl Write,
 ) -> miette::Result<()> {
 	if !terminal {
-		return Err(miette!(
-			"this needs your own answer: run the command in a terminal. omp has no authorization \
-			 that could replace it yet"
-		));
+		return Err(miette!("this needs your own answer: run the command in a terminal"));
 	}
 	write!(out, "Type the run id to continue: ").into_diagnostic()?;
 	out.flush().into_diagnostic()?;
@@ -336,9 +343,10 @@ fn rewrite(
 	writeln!(out, "Rewritten: {} moved, {} deleted.", done.moved, done.dropped).into_diagnostic()
 }
 
-const WARNING: &str = "WARNING: This text is not checked for secrets. Outside its own store omp \
-                       cannot limit or delete it. A CI system keeps logs and artifacts under its \
-                       own rules, which OMP2 does not control.";
+/// What a person has to know before a raw text leaves.
+pub const WARNING: &str = "WARNING: This text is not checked for secrets. Outside its own store \
+                           omp cannot limit or delete it. A CI system keeps logs and artifacts \
+                           under its own rules, which OMP2 does not control.";
 
 /// Which texts leave and where they go.
 struct Export<'a> {
@@ -346,6 +354,84 @@ struct Export<'a> {
 	phase:   &'a str,
 	attempt: u32,
 	output:  Option<&'a Path>,
+}
+
+/// The destination as an authorization and the export record name it.
+pub fn destination(output: Option<&Path>) -> io::Result<Str> {
+	let Some(path) = output else {
+		return Ok(Str::new_static("output"));
+	};
+	let name = path.file_name().ok_or_else(|| {
+		io::Error::new(io::ErrorKind::InvalidInput, "the destination names no file")
+	})?;
+	let parent = match path.parent() {
+		Some(parent) if !parent.as_os_str().is_empty() => parent,
+		_ => Path::new("."),
+	};
+	let path = fs::canonicalize(parent)?.join(name);
+	Ok(sf!("file {}", path.display()))
+}
+
+/// The kinds of text that `row` lets out.
+fn permitted(row: &EvidenceExportGrant) -> Vec<TextKind> {
+	row.kinds
+		.iter()
+		.filter_map(|kind| text_kind(kind))
+		.collect()
+}
+
+/// The kind of text that is called `name`.
+pub fn text_kind(name: &str) -> Option<TextKind> {
+	serde_json::from_value(serde_json::Value::from(name)).ok()
+}
+
+/// The row in `data_dir` that lets `run` export to `destination`. It is read
+/// again for each export, so a revoked one does not count.
+fn authorized(
+	data_dir: &Path,
+	places: &Places,
+	run: &ExportBinding,
+	destination: &str,
+) -> miette::Result<EvidenceExportGrant> {
+	places.check_store().into_diagnostic()?;
+	let grants = GrantsFile::read(&grants_path(data_dir)).into_diagnostic()?;
+	grants
+		.evidence_export(run, destination)
+		.cloned()
+		.map_err(|refusal| miette!("no raw text was exported: {refusal}"))
+}
+
+/// What the journal of a finished run holds of its effective definition.
+fn on_record(start: &RunStart) -> ExportBinding {
+	ExportBinding {
+		text:           WorkflowText {
+			workspace:       PathBuf::from(start.workspace_root.as_str()),
+			workflow:        start.workflow.clone(),
+			workflow_digest: start.workflow_digest.clone(),
+		},
+		model:          start.model.clone(),
+		model_explicit: start.model_explicit,
+		exec_policy:    start.exec_policy.clone(),
+		dependencies:   None,
+	}
+}
+
+/// Looks for the authorization of a finished run.
+fn authorized_by_row(
+	runs: &Path,
+	run: Ulid,
+	destination: &str,
+) -> miette::Result<EvidenceExportGrant> {
+	let path = runs.join(format!("{run}.{}", omp_journal::FILE_EXTENSION));
+	let records = RunLog::read(&path).into_diagnostic()?;
+	let Some(RunRecord::Start(start)) = records.first() else {
+		return Err(miette!("the run journal has no start record"));
+	};
+	let binding = on_record(start);
+	let data_dir = runs.parent().and_then(Path::parent).unwrap_or(runs);
+	let project = &binding.text.workspace;
+	let con = crate::process_ctx_with(project, omp_con::Ctx::builder())?;
+	authorized(data_dir, &Places::new(project, data_dir, &con), &binding, destination)
 }
 
 /// Gives the raw texts of one attempt to the person who asks for them.
@@ -363,12 +449,12 @@ fn export(
 		return Err(miette!("attempt {attempt} of that phase has no text"));
 	}
 	let mut texts = Vec::new();
-	for text in &found {
+	for text in found {
 		let kind: &str = text.kind.into();
-		match &text.text {
+		match text.text {
 			Ok(body) => {
 				writeln!(out, "{kind}: {} bytes", body.len()).into_diagnostic()?;
-				texts.push((text.kind, kind, body.as_str()));
+				texts.push(RunText { phase: Str::new(phase), attempt, kind: text.kind, text: body });
 			},
 			Err(state) => writeln!(out, "{kind}: {state}").into_diagnostic()?,
 		}
@@ -376,40 +462,168 @@ fn export(
 	if texts.is_empty() {
 		return Err(miette!("none of these texts can be read"));
 	}
-	if let Some(path) = output {
-		outside_data_dir(path, runs)?;
+	let to = destination(output).into_diagnostic()?;
+	let mut leaving = Leaving::new(run, runs, config, output, to, terminal)?;
+	if terminal {
+		writeln!(out, "{WARNING}").into_diagnostic()?;
+		confirm(run, terminal, input, out)?;
+	} else {
+		leaving.row = Some(authorized_by_row(runs, run, &leaving.to)?);
 	}
-	writeln!(out, "{WARNING}").into_diagnostic()?;
-	confirm(run, terminal, input, out)?;
+	leaving.send(texts, out)
+}
 
-	let cleaner = Cleaner::new(runs, (config.clock)());
-	let at_ms = || (config.clock)().unwrap_or(0);
-	// On the disk before the first byte leaves, or nothing leaves.
-	cleaner
-		.exported(run, &ExportEvent::Begin {
-			at_ms: at_ms(),
-			phase: Str::new(phase),
-			attempt,
-			kinds: texts.iter().map(|(kind, ..)| *kind).collect(),
-			texts: texts.len(),
-			bytes: texts.iter().map(|(.., text)| text.len() as u64).sum(),
-			destination: output
-				.map_or_else(|| Str::new_static("terminal"), |path| sf!("file {}", path.display())),
-			authorization: ExportAuthorization::Terminal,
-			retention: ExternalRetention::ManagedByDestination,
-		})
-		.into_diagnostic()?;
-	let written = match output {
-		None => write_texts(&texts, true, out),
-		Some(path) => create_private(path).and_then(|mut file| {
-			write_texts(&texts, false, &mut file)?;
-			file.sync_all()
-		}),
-	};
-	cleaner
-		.exported(run, &ExportEvent::End { at_ms: at_ms(), complete: written.is_ok() })
-		.into_diagnostic()?;
-	written.into_diagnostic()
+/// An export that was authorized, by a person or by `row`.
+struct Leaving<'a> {
+	run:      Ulid,
+	runs:     &'a Path,
+	config:   &'a EvidenceConfig,
+	output:   Option<&'a Path>,
+	to:       Str,
+	terminal: bool,
+	row:      Option<EvidenceExportGrant>,
+}
+
+impl<'a> Leaving<'a> {
+	fn new(
+		run: Ulid,
+		runs: &'a Path,
+		config: &'a EvidenceConfig,
+		output: Option<&'a Path>,
+		to: Str,
+		terminal: bool,
+	) -> miette::Result<Self> {
+		if let Some(path) = output {
+			outside_data_dir(path, runs)?;
+		}
+		Ok(Self { run, runs, config, output, to, terminal, row: None })
+	}
+
+	/// Lets the permitted ones of `texts` out, one attempt after the other, and
+	/// names each kind that stays.
+	fn send(&self, mut texts: Vec<RunText>, out: &mut impl Write) -> miette::Result<()> {
+		if let Some(row) = &self.row {
+			let permitted = permitted(row);
+			let mut kept = Vec::new();
+			texts.retain(|text| {
+				let leaves = permitted.contains(&text.kind);
+				if !leaves && !kept.contains(&text.kind) {
+					kept.push(text.kind);
+				}
+				leaves
+			});
+			for kind in kept {
+				let kind: &str = kind.into();
+				writeln!(out, "Not exported, because you did not permit this kind: {kind}")
+					.into_diagnostic()?;
+			}
+		}
+		if texts.is_empty() {
+			return Err(miette!("no raw text was exported: there is none that may leave"));
+		}
+		let mut file = None;
+		for attempt in texts.chunk_by(|a, b| a.phase == b.phase && a.attempt == b.attempt) {
+			self.send_attempt(attempt, &mut file, out)?;
+		}
+		Ok(())
+	}
+
+	fn send_attempt(
+		&self,
+		texts: &[RunText],
+		file: &mut Option<fs::File>,
+		out: &mut impl Write,
+	) -> miette::Result<()> {
+		let cleaner = Cleaner::new(self.runs, (self.config.clock)());
+		let at_ms = || (self.config.clock)().unwrap_or(0);
+		// On the disk before the first byte leaves, or nothing leaves.
+		cleaner
+			.exported(self.run, &ExportEvent::Begin {
+				at_ms:         at_ms(),
+				phase:         texts[0].phase.clone(),
+				attempt:       texts[0].attempt,
+				kinds:         texts.iter().map(|text| text.kind).collect(),
+				texts:         texts.len(),
+				bytes:         texts.iter().map(|text| text.text.len() as u64).sum(),
+				destination:   self.to.clone(),
+				authorization: self
+					.row
+					.as_ref()
+					.map_or(ExportAuthorization::Terminal, |row| ExportAuthorization::Row {
+						digest: sf!("{}", row.digest()),
+					}),
+				retention:     ExternalRetention::ManagedByDestination,
+			})
+			.into_diagnostic()?;
+		let written = match self.output {
+			None => write_texts(texts, self.terminal, out),
+			Some(path) => (|| {
+				if file.is_none() {
+					*file = Some(create_private(path)?);
+				}
+				let Some(file) = file else { return Ok(()) };
+				write_texts(texts, false, file)?;
+				file.sync_all()
+			})(),
+		};
+		cleaner
+			.exported(self.run, &ExportEvent::End { at_ms: at_ms(), complete: written.is_ok() })
+			.into_diagnostic()?;
+		written.into_diagnostic()
+	}
+}
+
+/// An export that `--export-evidence` asks for at the end of a run. It never
+/// asks a person, and nothing that it says or fails at changes the run.
+pub struct AtEnd {
+	output:    Option<PathBuf>,
+	/// The texts of the attempts that this process judges.
+	pub texts: TextCollector,
+	/// What the run started with.
+	bound:     miette::Result<ExportBinding>,
+}
+
+impl AtEnd {
+	/// `asked` is `-` for the output of the command, or a file.
+	pub fn new(asked: &Path, bound: miette::Result<ExportBinding>) -> Self {
+		let output = (asked != Path::new("-")).then(|| asked.to_path_buf());
+		Self { output, texts: TextCollector::default(), bound }
+	}
+
+	/// Exports the texts when a row lets `now`, the definition in force at the
+	/// end, do it.
+	pub fn finish(
+		self,
+		journal: &Path,
+		data_dir: &Path,
+		places: &Places,
+		now: miette::Result<ExportBinding>,
+		out: &mut impl Write,
+	) -> miette::Result<()> {
+		let texts = std::mem::take(&mut *self.texts.lock());
+		if texts.is_empty() {
+			return Err(miette!("no raw text was exported: this process judged no attempt with one"));
+		}
+		let bound = self.bound?;
+		if bound != now? {
+			return Err(miette!(
+				"no raw text was exported: the workflow or what it depends on changed during the run"
+			));
+		}
+		let run = journal
+			.file_stem()
+			.and_then(|stem| stem.to_str())
+			.and_then(|stem| stem.parse().ok())
+			.ok_or_else(|| miette!("the run journal has no run id"))?;
+		let runs = journal.parent().unwrap_or(journal);
+		let to = destination(self.output.as_deref()).into_diagnostic()?;
+		let row = authorized(data_dir, places, &bound, &to)?;
+		let config = EvidenceConfig::default();
+		let terminal = self.output.is_none() && io::stdout().is_terminal();
+		let mut leaving = Leaving::new(run, runs, &config, self.output.as_deref(), to, terminal)?;
+		leaving.row = Some(row);
+		leaving.send(texts, out)
+	}
 }
 
 fn create_private(path: &Path) -> io::Result<fs::File> {
@@ -425,14 +639,11 @@ fn create_private(path: &Path) -> io::Result<fs::File> {
 
 /// Writes the warning and the texts. A terminal gets no control character of a
 /// text, because it would obey it.
-fn write_texts(
-	texts: &[(TextKind, &str, &str)],
-	terminal: bool,
-	out: &mut impl Write,
-) -> io::Result<()> {
+fn write_texts(texts: &[RunText], terminal: bool, out: &mut impl Write) -> io::Result<()> {
 	writeln!(out, "{WARNING}")?;
-	for (_, kind, text) in texts {
-		writeln!(out, "\n--- {kind} ---")?;
+	for RunText { phase, attempt, kind, text } in texts {
+		let kind: &str = (*kind).into();
+		writeln!(out, "\n--- phase `{}`, attempt {attempt}, {kind} ---", name(phase))?;
 		if terminal {
 			for char in text.chars() {
 				if char.is_control() && !matches!(char, '\n' | '\t') {
@@ -451,7 +662,7 @@ fn write_texts(
 }
 
 /// Refuses a file in omp's own data, where no limit would cover it.
-fn outside_data_dir(path: &Path, runs: &Path) -> miette::Result<()> {
+pub fn outside_data_dir(path: &Path, runs: &Path) -> miette::Result<()> {
 	let parent = match path.parent() {
 		Some(parent) if !parent.as_os_str().is_empty() => parent,
 		_ => Path::new("."),
@@ -479,13 +690,12 @@ fn legacy_line(runs: &Path, now_ms: Option<u64>) -> Option<Str> {
 
 #[cfg(test)]
 mod tests {
-	use std::{cell::RefCell, fs, path::PathBuf, rc::Rc, sync::Arc};
+	use std::{cell::RefCell, rc::Rc, sync::Arc};
 
 	use omp_ai::auth::{KeyError, KeyId, key::EncryptionKey};
 	use omp_driver::adw::key_provider::{KeyProvider, KeyProviderKind};
-	use omp_journal::runlog::{
-		Confinement, PhaseDispatch, PhaseSettle, RunLog, RunRecord, RunStart, SettleStatus,
-	};
+	use omp_ext::{evidence_export::ExportDependencies, workspace_trust::TrustChannel};
+	use omp_journal::runlog::{Confinement, PhaseDispatch, PhaseSettle, SettleStatus};
 
 	use super::*;
 
@@ -600,14 +810,20 @@ mod tests {
 	/// Keys and a clock that is `days` ahead.
 	fn config(days: u64) -> EvidenceConfig {
 		EvidenceConfig {
-			keys:   Some(Arc::new(Keys)),
-			period: Some(DAY * 30),
-			clock:  Arc::new(move || clock().map(|now| now + days * DAY_MS)),
+			keys:    Some(Arc::new(Keys)),
+			period:  Some(DAY * 30),
+			clock:   Arc::new(move || clock().map(|now| now + days * DAY_MS)),
+			judged:  None,
+			exposed: false,
 		}
 	}
 
 	/// A run of an older omp with the judge's text in its journal.
 	fn old_run(runs: &Path) -> (Ulid, PathBuf) {
+		old_run_in(runs, "/project")
+	}
+
+	fn old_run_in(runs: &Path, project: &str) -> (Ulid, PathBuf) {
 		fs::create_dir_all(runs).expect("runs");
 		let run = Ulid::generate();
 		let path = runs.join(format!("{run}.{}", omp_journal::FILE_EXTENSION));
@@ -622,7 +838,7 @@ mod tests {
 			exec_policy:         Str::new_static("local-only"),
 			exec_fallback_local: false,
 			workspace_trusted:   true,
-			workspace_root:      Str::new_static("/project"),
+			workspace_root:      Str::new(project),
 			workspace_head:      None,
 			created:             Str::new_static("2026-12-29T00:00:00Z"),
 			capabilities:        Vec::new(),
@@ -637,6 +853,7 @@ mod tests {
 			effects:             Vec::new(),
 			confinement:         Some(Confinement::OmpConfined),
 			unconfined_programs: Vec::new(),
+			confinement_basis:   Some(omp_journal::runlog::ConfinementBasis::EffectiveCapabilities),
 		}))
 		.expect("dispatch");
 		log.append(&RunRecord::Settle(PhaseSettle {
@@ -703,7 +920,7 @@ mod tests {
 	}
 
 	#[test]
-	fn raw_text_leaves_only_after_the_answer_of_a_person() {
+	fn raw_export_needs_a_trusted_user_and_warns() {
 		let dir = tempfile::tempdir().expect("dir");
 		let runs = dir.path().join("data/adw/runs");
 		let (run, _) = old_run(&runs);
@@ -752,5 +969,214 @@ mod tests {
 		assert!(!ask(Some(&outside), 1, true, &id).0, "it replaces no file");
 		let all = events().join("\n");
 		assert!(!all.contains("JUDGE") && all.contains("\"complete\":false"), "{all}");
+	}
+
+	/// A data directory where a grant counts, a project and a finished run in
+	/// it. Temporary directories are open to commands, so it is in the home.
+	struct Granted {
+		_dir:    tempfile::TempDir,
+		data:    PathBuf,
+		runs:    PathBuf,
+		run:     Ulid,
+		journal: PathBuf,
+		binding: ExportBinding,
+	}
+
+	const DETAIL: &str = "PROGRAM-PRINTED token=2";
+
+	impl Granted {
+		fn new() -> Self {
+			let home = std::env::var_os("HOME").expect("test home");
+			let dir = tempfile::tempdir_in(home).expect("dir");
+			let root = dir.path().canonicalize().expect("root");
+			let (data, project) = (root.join("data"), root.join("project"));
+			fs::create_dir_all(data.join("ext")).expect("data");
+			fs::create_dir_all(&project).expect("project");
+			let runs = data.join("adw/runs");
+			let (run, journal) = old_run_in(&runs, project.to_str().expect("utf-8"));
+			let binding = ExportBinding {
+				text:           WorkflowText {
+					workspace:       project,
+					workflow:        Str::new_static("ship"),
+					workflow_digest: Str::new_static("digest"),
+				},
+				model:          Str::new_static("default"),
+				model_explicit: false,
+				exec_policy:    Str::new_static("local-only"),
+				dependencies:   Some(ExportDependencies::default()),
+			};
+			Self { _dir: dir, data, runs, run, journal, binding }
+		}
+
+		fn grant(&self, binding: &ExportBinding, kinds: &[&'static str]) {
+			GrantsFile::persist_evidence_export(
+				&grants_path(&self.data),
+				binding.clone(),
+				kinds.iter().copied().map(Str::new_static).collect(),
+				Str::new_static("output"),
+				TrustChannel::Cli,
+			)
+			.expect("grant");
+		}
+
+		/// What `--export-evidence` does at the end of a run under `bound`.
+		fn at_end(&self, to: &Path, bound: &ExportBinding, now: &ExportBinding) -> (String, String) {
+			let at_end = AtEnd::new(to, Ok(bound.clone()));
+			at_end
+				.texts
+				.lock()
+				.extend([(TextKind::Feedback, TEXT), (TextKind::Detail, DETAIL)].map(
+					|(kind, text)| RunText {
+						phase: Str::new_static("review"),
+						attempt: 1,
+						kind,
+						text: Str::new_static(text),
+					},
+				));
+			let places =
+				Places::new(&bound.text.workspace, &self.data, &omp_con::Ctx::builder().build());
+			let mut out = Vec::new();
+			let done = at_end.finish(&self.journal, &self.data, &places, Ok(now.clone()), &mut out);
+			let refused = done
+				.err()
+				.map(|error| error.to_string())
+				.unwrap_or_default();
+			(refused, String::from_utf8(out).expect("text"))
+		}
+
+		fn events(&self) -> String {
+			fs::read_to_string(self.runs.join(format!("{}.exports", self.run))).unwrap_or_default()
+		}
+	}
+
+	/// ADR 0053 D6-G13 item 11, the authorization where there is no terminal.
+	#[test]
+	fn export_without_a_terminal_is_bound_to_its_authorization() {
+		let w = Granted::new();
+		let output = Path::new("-");
+		let refuses = |to: &Path, bound: &ExportBinding, now: &ExportBinding, named: &str| {
+			let before = w.events();
+			let (refused, shown) = w.at_end(to, bound, now);
+			assert!(refused.contains(named), "{named:?} in {refused:?}");
+			assert!(!format!("{refused}{shown}").contains("JUDGE"), "{shown}");
+			assert_eq!(w.events(), before, "nothing left");
+		};
+		refuses(output, &w.binding, &w.binding, "not authorized");
+
+		w.grant(&w.binding, &["feedback"]);
+		for _ in 0..2 {
+			let (refused, shown) = w.at_end(output, &w.binding, &w.binding);
+			assert!(refused.is_empty() && shown.contains("JUDGE-WROTE"), "control: {refused}");
+			assert!(shown.starts_with("Not exported") && shown.contains("kind: detail"), "{shown}");
+			assert!(shown.contains(WARNING) && !shown.contains(DETAIL), "{shown}");
+		}
+		let changed = |change: fn(&mut ExportBinding)| {
+			let mut binding = w.binding.clone();
+			change(&mut binding);
+			binding
+		};
+		for (change, named) in [
+			((|run| run.text.workflow_digest = Str::new_static("new")) as fn(&mut ExportBinding), "text"),
+			(|run| run.model = Str::new_static("new"), "model"),
+			(|run| run.exec_policy = Str::new_static("remote-only"), "execution policy"),
+			(
+				|run| {
+					run.dependencies
+						.as_mut()
+						.expect("known")
+						.verification_policy = Some(omp_core::Hash32::sum(b"rules"));
+				},
+				"verification policy",
+			),
+		] {
+			let other = changed(change);
+			refuses(output, &other, &other, named);
+			refuses(output, &w.binding, &other, "changed during the run");
+		}
+		refuses(&w.data.with_file_name("copy.txt"), &w.binding, &w.binding, "destination");
+
+		// The command takes the values from the journal of the run.
+		let command = || {
+			let asked = Export { run: w.run, phase: "review", attempt: 1, output: None };
+			let mut out = Vec::new();
+			let done = export(&asked, &w.runs, &config(1), false, &mut io::empty(), &mut out);
+			let refused = done
+				.err()
+				.map(|error| error.to_string())
+				.unwrap_or_default();
+			(refused, String::from_utf8(out).expect("text"))
+		};
+		let (refused, shown) = command();
+		assert!(refused.is_empty() && shown.contains("JUDGE-WROTE"), "control: {refused}");
+		w.grant(
+			&changed(|run| {
+				run.dependencies
+					.as_mut()
+					.expect("known")
+					.verification_policy = Some(omp_core::Hash32::sum(b"rules"));
+			}),
+			&["feedback"],
+		);
+		let (refused, shown) = command();
+		assert!(refused.contains("not on record") && !shown.contains("JUDGE"), "{refused}");
+
+		w.grant(&w.binding, &["feedback"]);
+		let workspace = &w.binding.text.workspace;
+		GrantsFile::revoke_evidence_exports(&grants_path(&w.data), workspace, Some("ship"))
+			.expect("revoke");
+		refuses(output, &w.binding, &w.binding, "not authorized");
+		assert!(command().0.contains("not authorized"));
+	}
+
+	/// ADR 0053 D6-G13 item 11, the export event.
+	#[test]
+	fn export_event_is_recorded_without_the_payload() {
+		let w = Granted::new();
+		w.grant(&w.binding, &["feedback", "detail"]);
+		assert!(
+			w.at_end(Path::new("-"), &w.binding, &w.binding)
+				.0
+				.is_empty()
+		);
+		let row = GrantsFile::read(&grants_path(&w.data))
+			.expect("grants")
+			.evidence_exports[0]
+			.digest()
+			.to_string();
+		let events = w.events();
+		let lines: Vec<_> = events.lines().collect();
+		assert_eq!(lines.len(), 2, "a begin and an end: {events}");
+		let bytes = format!("\"bytes\":{}", TEXT.len() + DETAIL.len());
+		for part in [
+			"\"event\":\"begin\"",
+			"\"phase\":\"review\"",
+			"\"attempt\":1",
+			"\"feedback\",\"detail\"",
+			"\"texts\":2",
+			&bytes,
+			"\"destination\":\"output\"",
+			&row,
+			"managed-by-destination",
+		] {
+			assert!(lines[0].contains(part), "{part} in {}", lines[0]);
+		}
+		assert!(lines[1].contains("\"complete\":true"), "{}", lines[1]);
+		for text in [TEXT, DETAIL] {
+			let digest = omp_core::Hash32::sum(text).to_string();
+			let hex = digest.trim_start_matches("sha256:");
+			assert!(!events.contains(hex), "no hash of a text: {events}");
+		}
+		assert!(!events.contains("JUDGE") && !events.contains("PROGRAM"), "{events}");
+
+		let purged = Cleaner::new(&w.runs, clock()).act(w.run, Action::Purge, true);
+		assert!(purged.is_ok(), "{purged:?}");
+		assert_eq!(w.events(), events, "a purge keeps it");
+
+		// Without a record nothing leaves.
+		let path = w.runs.join(format!("{}.exports", w.run));
+		fs::remove_file(&path).expect("remove");
+		fs::create_dir(&path).expect("a directory in its place");
+		let (refused, shown) = w.at_end(Path::new("-"), &w.binding, &w.binding);
+		assert!(!refused.is_empty() && !shown.contains("JUDGE"), "{shown}");
 	}
 }

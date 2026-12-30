@@ -10,6 +10,7 @@ pub mod claude_plugin;
 pub mod config;
 pub mod credential_grant;
 pub mod doctor;
+pub mod evidence_export;
 pub mod external_agent;
 pub mod index;
 pub mod lock;

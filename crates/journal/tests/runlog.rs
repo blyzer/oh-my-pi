@@ -6,10 +6,10 @@ use omp_journal::{
 	Journal, JournalError,
 	idempotency::IdempotencyKey,
 	runlog::{
-		Confinement, CriterionRecord, EffectKey, EvidenceRef, INDEPENDENCE_RULE, IndependenceCause,
-		IndependenceReason, IndependenceRecord, IndependenceValue, InputVersion, PHASE_SETTLE,
-		PhaseDispatch, PhaseSettle, RunDone, RunHalt, RunLog, RunLogError, RunRecord, RunStart,
-		SettleReason, SettleStatus, vocabulary,
+		Confinement, ConfinementBasis, CriterionRecord, EffectKey, EvidenceRef, INDEPENDENCE_RULE,
+		IndependenceCause, IndependenceReason, IndependenceRecord, IndependenceValue, InputVersion,
+		PHASE_SETTLE, PhaseDispatch, PhaseSettle, RunDone, RunHalt, RunLog, RunLogError, RunRecord,
+		RunStart, SettleReason, SettleStatus, vocabulary,
 	},
 };
 use omp_review::{
@@ -106,6 +106,7 @@ fn dispatch(attempt: u32) -> RunRecord {
 		}],
 		confinement: Some(Confinement::OmpConfined),
 		unconfined_programs: vec![Str::new_static("direnv")],
+		confinement_basis: Some(ConfinementBasis::EffectiveCapabilities),
 	})
 }
 
@@ -117,6 +118,12 @@ fn only_a_recorded_omp_confinement_counts_as_isolated() {
 		panic!("a dispatch");
 	};
 	assert!(confined.isolated());
+	// An older omp wrote no basis, and a newer one can write another.
+	for basis in [None, Some(ConfinementBasis::Unknown)] {
+		let unverified = PhaseDispatch { confinement_basis: basis, ..confined.clone() };
+		assert!(!unverified.isolated() && !unverified.isolated_in(true), "{basis:?}");
+		assert!(unverified.isolated_in(false), "control: a command was verified");
+	}
 	let mut json = serde_json::to_value(&confined).expect("encode");
 	for (state, read) in [
 		(Some("omp-confined"), Some(Confinement::OmpConfined)),
@@ -637,6 +644,7 @@ fn a_record_is_kept_by_the_log_only_after_its_write_succeeds() {
 		effects:             Vec::new(),
 		confinement:         None,
 		unconfined_programs: Vec::new(),
+		confinement_basis:   Some(ConfinementBasis::EffectiveCapabilities),
 	});
 	log.append(&dispatch).expect("append a dispatch");
 	// A write the journal refuses: data over its hard cap. The crate has no
@@ -665,4 +673,38 @@ fn a_record_is_kept_by_the_log_only_after_its_write_succeeds() {
 	assert_eq!(records.len(), 3);
 	assert_eq!(reopened.records(), records.as_slice());
 	assert_eq!(kept, records);
+}
+
+/// ADR 0053 D6-G13 item 11: an omp that does not know the references still
+/// reads the settle and corrects with its fixed sentence, and a settle without
+/// a text has the bytes that it always had.
+#[test]
+fn older_build_reads_a_settle_with_text_references() {
+	#[derive(serde::Deserialize)]
+	struct OldSettle {
+		phase:    Str,
+		status:   SettleStatus,
+		feedback: Str,
+	}
+	let RunRecord::Settle(mut settle) = settle(1, SettleStatus::Rejected) else {
+		unreachable!("settle() builds a Settle");
+	};
+	let bare = serde_json::to_value(&settle).expect("encode");
+	for added in ["texts", "facts"] {
+		assert!(bare.get(added).is_none(), "control: `{added}` is not written: {bare}");
+	}
+	settle.feedback = Str::new_static(omp_journal::failure::FEEDBACK_NOT_KEPT);
+	settle.texts = vec![omp_journal::evidence::TextRef {
+		kind:      omp_journal::evidence::TextKind::Feedback,
+		criterion: None,
+		index:     0,
+		check:     omp_journal::evidence::TextCheck::Unchecked,
+		state:     omp_journal::evidence::TextState::NotStored {
+			cause: omp_journal::evidence::NotStored::NoKey,
+		},
+	}];
+	let bytes = serde_json::to_vec(&settle).expect("encode");
+	let old: OldSettle = serde_json::from_slice(&bytes).expect("an older omp reads it");
+	assert_eq!((old.phase, old.status), (settle.phase, SettleStatus::Rejected));
+	assert_eq!(old.feedback, omp_journal::failure::FEEDBACK_NOT_KEPT);
 }

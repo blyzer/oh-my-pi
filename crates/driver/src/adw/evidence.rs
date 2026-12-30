@@ -199,8 +199,9 @@ pub enum Resolution {
 ///
 /// Only [`Confinement::OmpConfined`] says that. A partly confined phase does
 /// not count, also when its record names no program: an empty list shows that
-/// none was found, and not that nothing could act outside the sandbox. So no
-/// record of an older omp counts for more than it says.
+/// none was found, and not that nothing could act outside the sandbox. A record
+/// of an older omp does not count either: it does not say whether a model ran
+/// the phase, and for such a phase the state was never verified.
 ///
 /// A command that was sent to a remote runner cannot reach the store, but it
 /// counts as not confined for now: its record does not say whether it fell back
@@ -210,7 +211,7 @@ pub enum Resolution {
 pub fn wholly_confined(records: &[RunRecord]) -> bool {
 	records.iter().all(|record| match record {
 		RunRecord::Dispatch(dispatch) => match dispatch.confinement {
-			Some(Confinement::OmpConfined) => true,
+			Some(Confinement::OmpConfined) => dispatch.isolated(),
 			Some(
 				Confinement::PartlyConfined
 				| Confinement::IndependentlyConfined

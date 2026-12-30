@@ -336,12 +336,18 @@ fn evidence_lines(
 			.map_or_else(String::new, |limit| format!(", limit {limit}"));
 		lines.push(format!("  evidence: {kind}, {state}{limit}, not checked for secrets"));
 	}
-	if let Some(open) = open
-		&& texts
-			.iter()
-			.any(|text| text.state == TextState::NotStored { cause: NotStored::NotConfined })
+	if texts
+		.iter()
+		.any(|text| text.state == TextState::NotStored { cause: NotStored::NotConfined })
 	{
-		confinement_lines(open, lines);
+		if let Some(open) = open {
+			confinement_lines(open, lines);
+		} else {
+			lines.push(
+				"  not confined: something outside the sandbox became available while the attempt ran"
+					.to_owned(),
+			);
+		}
 	}
 	if is_legacy(record) {
 		stored = !view.expired;
@@ -360,9 +366,11 @@ fn evidence_lines(
 
 /// Why the run keeps no feedback, and what the workflow can do about it today.
 fn confinement_lines(open: &PhaseDispatch, lines: &mut Vec<String>) {
-	let state = open
-		.confinement
-		.map_or_else(|| "not recorded".to_owned(), |state| state.to_string());
+	let state = match open.confinement {
+		None => "not recorded".to_owned(),
+		Some(state) if state.isolates() => format!("{state}, recorded without verifying it"),
+		Some(state) => state.to_string(),
+	};
 	let beside: Vec<_> = open
 		.unconfined_programs
 		.iter()

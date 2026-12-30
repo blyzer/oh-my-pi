@@ -494,7 +494,7 @@ fn isolation(phases: &[PhaseView]) -> String {
 	if open.is_empty() {
 		"omp confined every phase".to_owned()
 	} else {
-		format!("not confined by omp: {}", open.join(", "))
+		format!("not shown to be confined by omp: {}", open.join(", "))
 	}
 }
 
@@ -509,6 +509,9 @@ fn attempt_line(attempt: &Attempt) -> String {
 			match dispatch.confinement {
 				Some(confinement) => {
 					let _ = write!(line, "; {confinement}");
+					if confinement.isolates() && !dispatch.isolated() {
+						line.push_str(" (recorded by an older omp, which did not verify model phases)");
+					}
 					if !dispatch.unconfined_programs.is_empty() {
 						let programs = dispatch.unconfined_programs.join(", ");
 						let _ = write!(line, " (not confined: {programs})");
@@ -672,6 +675,7 @@ mod tests {
 			effects: Vec::<EffectKey>::new(),
 			confinement: Some(Confinement::OmpConfined),
 			unconfined_programs: Vec::new(),
+			confinement_basis: Some(omp_journal::runlog::ConfinementBasis::EffectiveCapabilities),
 		})
 	}
 
@@ -730,6 +734,12 @@ mod tests {
 		};
 		let temp = tempfile::tempdir().unwrap();
 		let confined = under("build", Some(Confinement::OmpConfined));
+		let unmarked = match dispatch("older", 1) {
+			RunRecord::Dispatch(record) => {
+				RunRecord::Dispatch(PhaseDispatch { confinement_basis: None, ..record })
+			},
+			other => other,
+		};
 		for (run, records, isolation) in [
 			("01AAAAAAAAAAAAAAAAAAAAAAAA", vec![], "no phase has run"),
 			("01BBBBBBBBBBBBBBBBBBBBBBBB", vec![confined.clone()], "omp confined every phase"),
@@ -740,8 +750,9 @@ mod tests {
 					under("agent", Some(Confinement::UnverifiedExternal)),
 					under("open", Some(Confinement::Unconfined)),
 					under("old", None),
+					unmarked,
 				],
-				"not confined by omp: agent, open, old",
+				"not shown to be confined by omp: agent, open, old, older",
 			),
 		] {
 			write_run(temp.path(), run, "ship", "2026-01-01T00:00:00Z", &records);

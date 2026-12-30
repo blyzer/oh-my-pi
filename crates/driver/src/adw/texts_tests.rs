@@ -229,9 +229,11 @@ impl World {
 	fn config(&self) -> EvidenceConfig {
 		let clock = Arc::clone(&self.clock);
 		EvidenceConfig {
-			keys:   Some(Arc::new(Keys)),
-			period: Some(Duration::from_hours(24 * 30)),
-			clock:  Arc::new(move || Some(clock.load(Ordering::SeqCst))),
+			keys:    Some(Arc::new(Keys)),
+			period:  Some(Duration::from_hours(24 * 30)),
+			clock:   Arc::new(move || Some(clock.load(Ordering::SeqCst))),
+			judged:  None,
+			exposed: false,
 		}
 	}
 
@@ -515,18 +517,61 @@ async fn a_partly_confined_phase_is_told_how_to_keep_its_feedback() {
 	}
 }
 
-/// A program outside the sandbox could read the store and ask for the key.
+/// A program outside the sandbox could read the store and ask for the key. The
+/// host is asked before each attempt and again after it.
 #[tokio::test]
-async fn stored_texts_go_before_a_phase_that_is_not_confined() {
-	for (state, left) in [(Confinement::PartlyConfined, 0), (Confinement::OmpConfined, 5)] {
+async fn confinement_is_derived_again_when_capabilities_change() {
+	use Confinement::{OmpConfined, PartlyConfined};
+	for (states, left, stored) in [
+		// Before and after the first attempt, then before and after the second.
+		([OmpConfined, OmpConfined, OmpConfined, OmpConfined], 5, true),
+		([OmpConfined, OmpConfined, PartlyConfined, OmpConfined], 0, true),
+		([OmpConfined, PartlyConfined, OmpConfined, OmpConfined], 0, false),
+	] {
 		let world = World::one_phase();
 		let host = world.host([rejected(), accepted()]);
-		host
-			.confinement
-			.lock()
-			.extend([Confinement::OmpConfined, state]);
+		host.confinement.lock().extend(states);
 		world.start(&host, None).await.expect("an end");
-		assert_eq!(world.sealed(), left, "{state}");
+		assert_eq!(world.sealed(), left, "{states:?}");
+		assert_eq!(world.leaks(), Vec::<PathBuf>::new(), "{states:?}");
+		let records = world.records();
+		let first = records
+			.iter()
+			.find_map(|record| match record {
+				RunRecord::Dispatch(dispatch) => Some(dispatch),
+				_ => None,
+			})
+			.expect("a dispatch");
+		assert!(first.isolated(), "{states:?}: the record of the dispatch stays");
+		let settle = &world.settles()[0];
+		assert_eq!(settle.feedback == FEEDBACK_STORED, stored, "{states:?}");
+		let shown = world.diagnostic();
+		assert_eq!(shown.contains("while the attempt ran"), !stored, "{shown}");
+	}
+}
+
+/// An attempt that starts before the limit and ends after it goes the way it
+/// would without a limit, and leaves nothing behind.
+#[tokio::test(start_paused = true)]
+async fn attempt_that_spans_the_limit_settles_as_without_it() {
+	for script in [vec![accepted()], vec![rejected(), accepted()], vec![rejected(), rejected()]] {
+		let mut ends = Vec::new();
+		for days in [1, 31] {
+			let world = World::one_phase();
+			world.rejected_once(&world.host([rejected()])).await;
+			let mut host = world.host(script.clone());
+			let to = world.clock.load(Ordering::SeqCst) + days * DAY_MS;
+			host.jump = Some((Arc::clone(&world.clock), to));
+			let exit = world.resume(&host).await;
+			let settled: Vec<_> = world
+				.settles()
+				.into_iter()
+				.map(|settle| (settle.attempt, settle.status, settle.verdict, settle.confidence))
+				.collect();
+			ends.push((exit.code, settled, host.corrections.lock().clone()));
+			assert_eq!(world.sealed() == 0, days == 31, "after {days} days");
+		}
+		assert_eq!(ends[0], ends[1]);
 	}
 }
 
@@ -632,6 +677,7 @@ fn legacy_world(confinement: Confinement) -> World {
 		effects:             Vec::new(),
 		confinement:         Some(confinement),
 		unconfined_programs: Vec::new(),
+		confinement_basis:   Some(omp_journal::runlog::ConfinementBasis::EffectiveCapabilities),
 	}))
 	.expect("dispatch");
 	log.append(&RunRecord::Settle(PhaseSettle {
@@ -660,7 +706,7 @@ fn legacy_world(confinement: Confinement) -> World {
 }
 
 #[tokio::test]
-async fn legacy_journal_is_read_and_its_period_starts_at_its_dispatch() {
+async fn legacy_journal_is_read_and_never_overridden() {
 	let world = legacy_world(Confinement::OmpConfined);
 	assert!(world.records().iter().any(is_legacy));
 	let before = fs::read(world.journal()).expect("journal");

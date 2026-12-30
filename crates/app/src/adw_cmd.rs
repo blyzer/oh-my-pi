@@ -19,34 +19,44 @@ use omp_driver::{
 		resume::{
 			OpenedHost, ResumeError, ResumeOutcome, ResumeRequest, RunRef, resume as shared_resume,
 		},
+		texts::TextCollector,
 	},
 	workspace_trust::evaluate_workspace,
 };
 use omp_ext::{
+	evidence_export::ExportBinding,
 	workflow_capability::PhaseCapabilities,
 	workspace_trust::{WorkspaceTrust, inventory::WORKFLOWS_DIR},
 };
 use tokio_util::sync::CancellationToken;
 
-use crate::{cli::AdwCommand, process_ctx_with};
+use crate::{cli::AdwCommand, evidence_cmd::AtEnd, process_ctx_with};
 
 /// Runs one workflow verb.
 pub async fn run(command: AdwCommand) -> miette::Result<()> {
 	match command {
 		AdwCommand::List { project } => list(&project),
-		AdwCommand::Run { workflow, project, model, max_attempts, exec_policy } => {
+		AdwCommand::Run { workflow, project, model, max_attempts, exec_policy, export_evidence } => {
 			let data_dir = omp_core::dirs::data_dir(None).into_diagnostic()?;
-			let (_, code) =
-				execute(&workflow, &project, data_dir, model, max_attempts, exec_policy).await?;
+			let (_, code) = execute(
+				&workflow,
+				&project,
+				data_dir,
+				model,
+				max_attempts,
+				exec_policy,
+				export_evidence.as_deref(),
+			)
+			.await?;
 			if code == 0 {
 				Ok(())
 			} else {
 				Err(miette::miette!("workflow exited with status {code}"))
 			}
 		},
-		AdwCommand::Resume { journal, project, exec_policy } => {
+		AdwCommand::Resume { journal, project, exec_policy, export_evidence } => {
 			let data_dir = omp_core::dirs::data_dir(None).into_diagnostic()?;
-			resume(&journal, &project, data_dir, exec_policy).await
+			resume(&journal, &project, data_dir, exec_policy, export_evidence.as_deref()).await
 		},
 		AdwCommand::Evidence { command } => crate::evidence_cmd::run(&command),
 	}
@@ -83,6 +93,7 @@ async fn execute(
 	model: Option<Str>,
 	max_attempts: u32,
 	exec_policy: Option<AdwExecPolicy>,
+	export_evidence: Option<&Path>,
 ) -> miette::Result<(PathBuf, u8)> {
 	let definition = definition::load(project, workflow).into_diagnostic()?;
 	// A run whose definition declares an effect with no reconciler is refused
@@ -91,6 +102,7 @@ async fn execute(
 	let reconcilers = omp_driver::adw::reconcile::ReconcilerRegistry::default();
 	omp_driver::adw::reconcile::check_declared(&definition.declared_effects(), &reconcilers)
 		.into_diagnostic()?;
+	let evidence_data_dir = data_dir.clone();
 	let explicit = model.is_some();
 	let model = model.unwrap_or_else(|| Str::new_static("default"));
 	let host = open_host(project, data_dir.clone(), model.clone(), explicit)?;
@@ -98,6 +110,9 @@ async fn execute(
 		Some(policy) => host.with_exec_policy(policy),
 		None => host,
 	};
+	let at_end = export_evidence
+		.map(|asked| AtEnd::new(asked, host.export_binding(&definition).into_diagnostic()));
+	let host = host.with_text_collector(at_end.as_ref().map(|at_end| Arc::clone(&at_end.texts)));
 	let capabilities = authorize(&definition, &host)?;
 	let host = host.with_capabilities(capabilities.clone());
 
@@ -131,6 +146,12 @@ async fn execute(
 	}
 	.into_diagnostic()?;
 	print_exit(workflow, &journal_path, 0, &exit);
+	if let Some(at_end) = at_end {
+		let now = definition::load(project, workflow)
+			.into_diagnostic()
+			.and_then(|definition| host.export_binding(&definition).into_diagnostic());
+		finish_export(at_end, &journal_path, &evidence_data_dir, &host.places(), now);
+	}
 	Ok((journal_path, exit.code))
 }
 
@@ -280,6 +301,7 @@ async fn resume(
 	project: &Path,
 	data_dir: PathBuf,
 	exec_policy: Option<AdwExecPolicy>,
+	export_evidence: Option<&Path>,
 ) -> miette::Result<()> {
 	let ctx = Arc::new(process_ctx_with(project, omp_con::Ctx::builder())?);
 	let request = ResumeRequest {
@@ -290,13 +312,25 @@ async fn resume(
 	};
 	// What was there before is not told again.
 	let before = omp_journal::runlog::RunLog::read(journal_path).map_or(0, |records| records.len());
-	let outcome = resume_recorded(request, &data_dir, ctx, exec_policy, &CancellationToken::new())
-		.await
-		.into_diagnostic()?;
+	let at_end = export_evidence.map(|asked| {
+		AtEnd::new(asked, resumed_binding(journal_path, project, &data_dir, exec_policy))
+	});
+	let texts = at_end.as_ref().map(|at_end| Arc::clone(&at_end.texts));
+	let outcome =
+		resume_recorded(request, &data_dir, ctx, exec_policy, texts, &CancellationToken::new())
+			.await
+			.into_diagnostic()?;
 	match outcome {
 		ResumeOutcome::Resumed { workflow, journal, exit, .. } => {
 			println!("Resumed workflow `{workflow}` from `{}`.", journal.display());
 			print_exit(&workflow, &journal, before, &exit);
+			if let Some(at_end) = at_end {
+				let now = resumed_binding(journal_path, project, &data_dir, exec_policy);
+				let con = process_ctx_with(project, omp_con::Ctx::builder())?;
+				let root = std::fs::canonicalize(project).unwrap_or_else(|_| project.to_path_buf());
+				let places = capabilities::Places::new(&root, &data_dir, &con);
+				finish_export(at_end, &journal, &data_dir, &places, now);
+			}
 			exit_status(exit.code)
 		},
 		ResumeOutcome::Finished { workflow, journal, accepted } => {
@@ -306,6 +340,42 @@ async fn resume(
 			);
 			exit_status(u8::from(!accepted))
 		},
+	}
+}
+
+/// The effective definition of a run that is resumed: the values on its record
+/// with the current text and programs.
+fn resumed_binding(
+	journal: &Path,
+	project: &Path,
+	data_dir: &Path,
+	exec_policy: Option<AdwExecPolicy>,
+) -> miette::Result<ExportBinding> {
+	let records = omp_journal::runlog::RunLog::read(journal).into_diagnostic()?;
+	let Some(omp_journal::runlog::RunRecord::Start(start)) = records.first() else {
+		return Err(miette::miette!("the run journal has no start record"));
+	};
+	let definition = definition::load(project, &start.workflow).into_diagnostic()?;
+	let host =
+		open_host(project, data_dir.to_path_buf(), start.model.clone(), start.model_explicit)?;
+	let host = match exec_policy.or_else(|| recorded_exec_policy(start)) {
+		Some(policy) => host.with_exec_policy(policy),
+		None => host,
+	};
+	host.export_binding(&definition).into_diagnostic()
+}
+
+/// Exports what `--export-evidence` asked for. The run has ended, so a failure
+/// is told and changes neither its result nor the exit status.
+fn finish_export(
+	at_end: AtEnd,
+	journal: &Path,
+	data_dir: &Path,
+	places: &capabilities::Places,
+	now: miette::Result<ExportBinding>,
+) {
+	if let Err(error) = at_end.finish(journal, data_dir, places, now, &mut io::stdout().lock()) {
+		eprintln!("{error}");
 	}
 }
 
@@ -322,6 +392,7 @@ pub(crate) async fn resume_recorded(
 	data_dir: &Path,
 	ctx: Arc<omp_con::Ctx>,
 	exec_policy: Option<AdwExecPolicy>,
+	texts: Option<TextCollector>,
 	cancel: &CancellationToken,
 ) -> Result<ResumeOutcome<ProductionError>, ResumeError<ProductionError>> {
 	let project = request.project;
@@ -336,7 +407,8 @@ pub(crate) async fn resume_recorded(
 				Arc::clone(&ctx),
 				evaluate_workspace(data_dir, project),
 			)?
-			.with_evidence_keys(evidence_key_provider());
+			.with_evidence_keys(evidence_key_provider())
+			.with_text_collector(texts);
 			let host = match exec_policy.or_else(|| recorded_exec_policy(start)) {
 				Some(policy) => host.with_exec_policy(policy),
 				None => host,
@@ -391,7 +463,16 @@ pub(crate) fn outcome_line(outcome: &ResumeOutcome<ProductionError>) -> Str {
 			cancelled_line(workflow, journal, at)
 		},
 		ResumeOutcome::Resumed { workflow, journal, exit, .. } => {
-			sf!("Resumed workflow `{workflow}` from `{}`: {}.", journal.display(), exit_summary(exit))
+			let mut line = format!(
+				"Resumed workflow `{workflow}` from `{}`: {}.",
+				journal.display(),
+				exit_summary(exit)
+			);
+			for notice in &exit.notices {
+				line.push(' ');
+				line.push_str(notice);
+			}
+			Str::from(line)
 		},
 		ResumeOutcome::Finished { workflow, accepted, .. } => sf!(
 			"Workflow `{workflow}` already finished ({}); nothing to resume.",

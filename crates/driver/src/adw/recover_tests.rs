@@ -23,8 +23,8 @@ use omp_journal::{
 	failure::{FEEDBACK_NOT_KEPT, StopCause},
 	idempotency::IdempotencyKey,
 	runlog::{
-		CapabilityRefusal, Confinement, CriterionRecord, EffectKey, EvidenceRef, PhaseDispatch,
-		PhaseSettle, RunDone, RunHalt, RunLog, RunRecord, RunStart, SettleStatus,
+		CapabilityRefusal, Confinement, ConfinementBasis, CriterionRecord, EffectKey, EvidenceRef,
+		PhaseDispatch, PhaseSettle, RunDone, RunHalt, RunLog, RunRecord, RunStart, SettleStatus,
 	},
 };
 use parking_lot::Mutex;
@@ -495,6 +495,7 @@ fn open_attempt(world: &World, effects: &[&str]) {
 			.collect(),
 		confinement:         Some(Confinement::Unconfined),
 		unconfined_programs: Vec::new(),
+		confinement_basis:   Some(ConfinementBasis::EffectiveCapabilities),
 	}))
 	.expect("open dispatch");
 }
@@ -618,6 +619,7 @@ async fn a_pass_without_the_required_isolation_does_not_count_on_resume() {
 				effects: Vec::new(),
 				confinement,
 				unconfined_programs: Vec::new(),
+				confinement_basis: Some(ConfinementBasis::EffectiveCapabilities),
 			}))
 			.expect("dispatch");
 			log.append(&RunRecord::Settle(PhaseSettle {
@@ -657,6 +659,89 @@ async fn a_pass_without_the_required_isolation_does_not_count_on_resume() {
 		assert!(ran.is_empty(), "{case}: ran {ran:?}");
 		let reason = exit.reason.as_deref().unwrap_or_default();
 		assert!(reason.contains("phase `build` requires isolation"), "{case}");
+	}
+}
+
+/// ADR 0053 D6-G13 item 11, and the owner's decision on resume of 2026-12-29:
+/// a journal of an older omp keeps its bytes, and what it says about a model
+/// phase counts for no more than it was worth.
+#[tokio::test]
+async fn old_confinement_records_are_never_promoted() {
+	const MARKED: Option<ConfinementBasis> = Some(ConfinementBasis::EffectiveCapabilities);
+	let agent = "kind = \"agent\"\nprompt = \"b\"";
+	let command = "kind = \"code\"\ncommand = [\"true\"]";
+	for (kind, confinement, basis, programs, counts) in [
+		(agent, Some(Confinement::OmpConfined), MARKED, vec![], true),
+		(agent, Some(Confinement::OmpConfined), None, vec![], false),
+		(agent, Some(Confinement::OmpConfined), Some(ConfinementBasis::Unknown), vec![], false),
+		(agent, Some(Confinement::PartlyConfined), None, vec![], false),
+		(agent, Some(Confinement::PartlyConfined), MARKED, vec!["extension host probe"], false),
+		(agent, None, None, vec![], false),
+		(command, Some(Confinement::OmpConfined), None, vec![], true),
+		(command, Some(Confinement::Unconfined), None, vec![], false),
+	] {
+		let mut world = World::new(&[]);
+		let root = world.project.path().to_path_buf();
+		fs::write(
+			root.join(WORKFLOWS_DIR).join("ship.toml"),
+			format!(
+				"[[phase]]\nname = \"first\"\n{kind}\nrequires = {{ write = \"read-only\" \
+				 }}\n\n[[phase]]\nname = \"review\"\nkind = \"agent\"\nprompt = \"r\"\ndepends_on = \
+				 [\"first\"]\n"
+			),
+		)
+		.expect("workflow file");
+		world.definition = definition::load(&root, "ship").expect("definition");
+		let mut log = world.create();
+		log.append(&RunRecord::Dispatch(PhaseDispatch {
+			phase: Str::new_static("first"),
+			attempt: 1,
+			inputs: Vec::new(),
+			executor: Str::new_static("native"),
+			posture: encode_posture(CONFINED),
+			effects: Vec::new(),
+			confinement,
+			unconfined_programs: programs.iter().copied().map(Str::new_static).collect(),
+			confinement_basis: basis,
+		}))
+		.expect("dispatch");
+		log.append(&RunRecord::Settle(PhaseSettle {
+			phase:        Str::new_static("first"),
+			attempt:      1,
+			status:       SettleStatus::Accepted,
+			feedback:     Str::default(),
+			verdict:      None,
+			independent:  None,
+			independence: None,
+			reason:       None,
+			criteria:     None,
+			confidence:   None,
+			probability:  None,
+			texts:        Vec::new(),
+			facts:        None,
+		}))
+		.expect("settle");
+		drop(log);
+		let before = fs::read(&world.journal).expect("journal");
+
+		let host = world.host(Gate::None);
+		let exit = world.resume(&host, None, None).await.expect("resume");
+		let case = format!("{kind}, {confinement:?}, {basis:?}: {exit:?}");
+		let after = fs::read(&world.journal).expect("journal");
+		assert!(after.starts_with(&before), "{case}: the old records keep their bytes");
+		let ran = host.seen.lock().len();
+		if counts {
+			assert_eq!((exit.status, ran), (RunStatus::Accepted, 1), "{case}");
+			continue;
+		}
+		assert_eq!((&exit.status, ran), (&RunStatus::Blocked, 0), "{case}");
+		let told = exit.notices.join("\n");
+		for part in ["phase `first` requires isolation", "Start a new run"]
+			.into_iter()
+			.chain(programs)
+		{
+			assert!(told.contains(part), "{part} in {told}");
+		}
 	}
 }
 

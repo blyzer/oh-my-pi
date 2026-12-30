@@ -266,7 +266,7 @@ fn classify_cancel(appended: &[RunRecord]) -> CancelledAt {
 	CancelledAt::Interrupted {
 		phase:            dispatch.phase.clone(),
 		attempt:          dispatch.attempt,
-		may_have_effects: !had_no_effect(dispatch),
+		may_have_effects: !had_no_effect(dispatch, true),
 	}
 }
 
@@ -317,6 +317,7 @@ mod tests {
 			effects:             Vec::new(),
 			confinement:         None,
 			unconfined_programs: Vec::new(),
+			confinement_basis:   Some(omp_journal::runlog::ConfinementBasis::EffectiveCapabilities),
 		})
 	}
 

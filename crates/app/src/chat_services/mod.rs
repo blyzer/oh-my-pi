@@ -627,10 +627,16 @@ async fn resume_adw_run(
 		require_trusted:  true,
 		approval_ceiling: Some(misc::adw_approval_ceiling(state)),
 	};
-	let outcome =
-		crate::adw_cmd::resume_recorded(request, &data_dir, Arc::clone(&state.con), None, cancel)
-			.await
-			.map_err(ServiceError::failed)?;
+	let outcome = crate::adw_cmd::resume_recorded(
+		request,
+		&data_dir,
+		Arc::clone(&state.con),
+		None,
+		None,
+		cancel,
+	)
+	.await
+	.map_err(ServiceError::failed)?;
 	Ok(crate::adw_cmd::outcome_line(&outcome))
 }
 

@@ -22,6 +22,7 @@ use omp_journal::{
 	retention::{RetentionError, RetentionRecord, RetentionStart},
 	runlog::{CriterionRecord, PhaseSettle, RunLog, RunRecord, SettleStatus},
 };
+use parking_lot::Mutex;
 
 use super::{
 	PhaseResult, PhaseSpec,
@@ -38,22 +39,50 @@ const TICK: Duration = Duration::from_mins(10);
 /// The clock in Unix milliseconds, or `None` when it cannot be read.
 pub type Clock = Arc<dyn Fn() -> Option<u64> + Send + Sync>;
 
+/// A text of one attempt, in the memory of the process that judged it.
+#[derive(Clone)]
+pub struct RunText {
+	/// The phase.
+	pub phase:   Str,
+	/// The attempt.
+	pub attempt: u32,
+	/// What the text is.
+	pub kind:    TextKind,
+	/// The text. It is not checked for secrets.
+	pub text:    Str,
+}
+
+/// The texts that a run has judged so far.
+pub type TextCollector = Arc<Mutex<Vec<RunText>>>;
+
 /// What a host offers for the evidence of its runs.
 #[derive(Clone)]
 pub struct EvidenceConfig {
 	/// The approved source of the key. Without one no text is stored.
-	pub keys:   Option<Arc<dyn KeyProvider>>,
+	pub keys:    Option<Arc<dyn KeyProvider>>,
 	/// How long the evidence of a new run is kept. `None` when the setting has
 	/// no valid value: then no text is stored.
-	pub period: Option<Duration>,
+	pub period:  Option<Duration>,
 	/// The clock.
-	pub clock:  Clock,
+	pub clock:   Clock,
+	/// Gets a copy of each text that this process judges, for an export at the
+	/// end of the run. `None` unless the person asked for one.
+	pub judged:  Option<TextCollector>,
+	/// Whether something outside the sandbox appeared while the attempt ran
+	/// that its dispatch calls confined. Nothing of it is stored then.
+	pub exposed: bool,
 }
 
 impl Default for EvidenceConfig {
 	/// Stores nothing.
 	fn default() -> Self {
-		Self { keys: None, period: None, clock: Arc::new(system_clock) }
+		Self {
+			keys:    None,
+			period:  None,
+			clock:   Arc::new(system_clock),
+			judged:  None,
+			exposed: false,
+		}
 	}
 }
 
@@ -131,6 +160,14 @@ impl Job {
 		attempt: u32,
 		drafts: Vec<Draft>,
 	) -> Self {
+		if let Some(judged) = &config.judged {
+			judged.lock().extend(drafts.iter().map(|draft| RunText {
+				phase: Str::new(phase),
+				attempt,
+				kind: draft.kind,
+				text: Str::new(&draft.text),
+			}));
+		}
 		let texts: Vec<_> = drafts
 			.into_iter()
 			.map(|draft| {
@@ -197,7 +234,7 @@ impl Job {
 impl Private {
 	/// The store, with the retention record on the disk before the first text.
 	fn open(&self) -> Result<EvidenceStore, NotStored> {
-		if !wholly_confined(&self.records) {
+		if self.config.exposed || !wholly_confined(&self.records) {
 			return Err(NotStored::NotConfined);
 		}
 		let keys = self.config.keys.clone().ok_or(NotStored::NoKey)?;

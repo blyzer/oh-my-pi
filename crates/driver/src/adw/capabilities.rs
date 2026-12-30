@@ -260,7 +260,11 @@ impl Places {
 	/// Refuses a grant file that a command could have written: one inside the
 	/// project, a temporary directory or another writable root, behind a link,
 	/// or open to other users. Moving the data directory there forges nothing.
-	fn check_store(&self) -> Result<(), ProtectedLocationError> {
+	///
+	/// # Errors
+	///
+	/// [`ProtectedLocationError`] names what is wrong with the place.
+	pub fn check_store(&self) -> Result<(), ProtectedLocationError> {
 		let store = self.data_dir.join("ext");
 		check_not_group_or_other_writable(&store)?;
 		for location in [store, grants_path(&self.data_dir)] {

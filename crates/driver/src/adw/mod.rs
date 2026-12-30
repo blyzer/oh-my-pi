@@ -38,8 +38,8 @@ use std::{error::Error as StdError, future::Future, path::Path};
 pub use definition::{DefinitionError, PhaseSpec, WorkflowDefinition};
 pub use failpoint::{Failpoint, Failpoints};
 use omp_adw::{
-	NetworkScope, OnReject, Outcome, Phase, PhaseName, Posture, PostureError, ReplayError,
-	ReplayEvent, Run, RunError, SelectedInput, Step, WriteScope,
+	NetworkScope, OnReject, Outcome, Phase, PhaseKind, PhaseName, Posture, PostureError,
+	ReplayError, ReplayEvent, Run, RunError, SelectedInput, Step, WriteScope,
 };
 use omp_core::{Str, sf};
 use omp_journal::{
@@ -497,12 +497,17 @@ fn effect_keys(
 /// Whether the attempt cannot have changed anything. Its posture proves that
 /// only where omp enforced it: a journal without the confinement, or a claim by
 /// an external sandbox, proves nothing.
-fn had_no_effect(dispatch: &PhaseDispatch) -> bool {
+fn had_no_effect(dispatch: &PhaseDispatch, model_phase: bool) -> bool {
 	dispatch.effects.is_empty()
-		&& dispatch.isolated()
+		&& dispatch.isolated_in(model_phase)
 		&& parse_posture(&dispatch.posture).is_some_and(|posture| {
 			posture.write == WriteScope::ReadOnly && posture.network == NetworkScope::Disabled
 		})
+}
+
+/// Whether a model runs `phase`.
+const fn is_model_phase(phase: &Phase) -> bool {
+	matches!(phase.kind, PhaseKind::Agent | PhaseKind::Review)
 }
 
 fn recorded_uncertain(records: &[RunRecord], phase: &PhaseName, attempt: u32) -> bool {
@@ -679,6 +684,9 @@ async fn drive<H: AdwHost>(
 						effects,
 						confinement: Some(confinement),
 						unconfined_programs: unconfined_programs.clone(),
+						confinement_basis: Some(
+							omp_journal::runlog::ConfinementBasis::EffectiveCapabilities,
+						),
 					})
 				})?;
 				failpoint::crash::<H::Error>(failpoints, Failpoint::AfterDispatchAppend)?;
@@ -687,6 +695,18 @@ async fn drive<H: AdwHost>(
 					Some(held) => held.during(work).await,
 					None => work.await,
 				};
+				// What the phase could use can have changed while it ran. Its record
+				// stays, and what it left behind is not stored.
+				let mut evidence = evidence.clone();
+				if confinement.isolates() && log.is_some() {
+					let after = host.confinement(&phase, spec).await;
+					evidence.exposed = !after.is_ok_and(Confinement::isolates);
+					if evidence.exposed
+						&& let Some(held) = log.as_deref().and_then(|log| Held::new(log, &evidence))
+					{
+						held.remove();
+					}
+				}
 				let stopped =
 					|| RunRecord::Halt(halt(StopCause::Cancelled, phase.name.as_str(), Some(attempt)));
 				let mut result = match outcome {
@@ -1674,6 +1694,7 @@ mod tests {
 			effects:             Vec::new(),
 			confinement:         Some(Confinement::OmpConfined),
 			unconfined_programs: Vec::new(),
+			confinement_basis:   Some(omp_journal::runlog::ConfinementBasis::EffectiveCapabilities),
 		})
 	}
 
@@ -1685,7 +1706,11 @@ mod tests {
 		let RunRecord::Dispatch(confined) = dispatch("plan", CONFINED) else {
 			panic!("a dispatch");
 		};
-		assert!(had_no_effect(&confined));
+		assert!(had_no_effect(&confined, true));
+		// An older omp did not verify the state of a model phase.
+		let unmarked = PhaseDispatch { confinement_basis: None, ..confined.clone() };
+		assert!(!had_no_effect(&unmarked, true));
+		assert!(had_no_effect(&unmarked, false), "control: a command");
 		for confinement in [
 			None,
 			Some(Confinement::Unconfined),
@@ -1694,7 +1719,7 @@ mod tests {
 			Some(Confinement::UnverifiedExternal),
 		] {
 			let attempt = PhaseDispatch { confinement, ..confined.clone() };
-			assert!(!had_no_effect(&attempt), "{confinement:?}");
+			assert!(!had_no_effect(&attempt, true), "{confinement:?}");
 		}
 	}
 

@@ -79,7 +79,17 @@ is stored, and nothing extends it.
 
 `omp adw run`, `omp adw resume` and `adw://` print the same diagnostic with and without a terminal, and never the text.
 `omp adw evidence export <run> --phase <phase> --attempt <n>` shows it, or writes it to a file with `--output`, after
-a warning and the typed run id. It needs a terminal. When a resume cannot read the feedback of the last rejection, the
+a warning and the typed run id.
+
+Where there is no terminal, omp exports nothing unless you allowed it before with `omp trust --evidence-export
+<workflow> --kind <kind> --to <destination>` at a terminal. The answer holds for the text of the workflow, the model,
+the execution policy, omp's verification rules, the programs of external agents, the kinds of text and the destination.
+A run then exports with `--export-evidence <destination>` on `omp adw run` or `omp adw resume`. Any difference exports
+nothing and is named, and the run ends as it would without the flag. `omp trust --revoke --evidence-export <workflow>`
+takes the answer back. omp records each export beside the journal without its text, and cannot limit or delete what has
+left.
+
+When a resume cannot read the feedback of the last rejection, the
 next attempt gets a notice in its place, and the verification phases run again after it.
 
 `omp adw evidence rewrite <run>` takes the text that an older omp wrote out of one journal. It moves text within the
@@ -96,8 +106,13 @@ keeps it for fewer days. The last two need a terminal and the typed run id;
 `--dry-run` shows the effect and changes nothing.
 
 `omp adw resume` does not count a phase with such a requirement as passed unless
-its journal says `omp-confined`. The run then stops with the reason and has to be
-started again.
+its journal shows that omp confined it fully. A partly confined phase does not
+count, and neither does an agent or review phase of a run that an older omp
+recorded: that omp wrote `omp-confined` without checking what such a phase could
+start or send beside the sandbox. Its command and verification phases were
+checked and still count. The journal is not changed. The run stops, says which
+phase and why, and has to be started again as a new run. omp cannot replay such a
+phase, and there is no way yet to allow partial confinement for a workflow.
 
 A write that the sandbox denies to an ordinary program, such as `git commit` or
 a write to the home directory, fails like any other command. With

@@ -794,29 +794,48 @@ pub struct RulesArgs {
 pub struct TrustArgs {
 	/// Workspace root; the current directory when omitted.
 	#[arg(value_name = "PATH", default_value = ".")]
-	pub path:     PathBuf,
+	pub path:            PathBuf,
 	/// Grant trust over every workspace below `PATH`; each one still asks
 	/// once. The home directory, `/`, and their ancestors are refused.
 	#[arg(long, conflicts_with_all = ["revoke", "deny", "show"])]
-	pub subtree:  bool,
+	pub subtree:         bool,
 	/// Remove the workspace's own trust rows (and its subtree grant), every
 	/// authorization of its external agents, and every grant of what its
 	/// workflows need. With `--external`, only the external agents of that
-	/// workflow.
+	/// workflow; with `--evidence-export`, only its export of raw evidence.
 	#[arg(long, conflicts_with_all = ["subtree", "deny", "show"])]
-	pub revoke:   bool,
+	pub revoke:          bool,
 	/// Record that the workspace is never trusted, whatever subtree covers it.
 	#[arg(long, conflicts_with_all = ["subtree", "revoke", "show"])]
-	pub deny:     bool,
+	pub deny:            bool,
 	/// Print the current decision, the authorized external agents and what
 	/// workflows were granted, without changing anything.
 	#[arg(long, conflicts_with_all = ["subtree", "revoke", "deny"])]
-	pub show:     bool,
+	pub show:            bool,
 	/// Let this workflow start its external agents, which omp does not confine.
 	/// Asks at a terminal. The answer holds for the current text of the workflow
 	/// and the current program behind each agent.
 	#[arg(long, value_name = "WORKFLOW", conflicts_with_all = ["subtree", "deny", "show"])]
-	pub external: Option<Str>,
+	pub external:        Option<Str>,
+	/// Let runs of this workflow export their raw feedback and output where
+	/// there is no terminal. Asks at a terminal. The answer holds for the
+	/// current text of the workflow, this model, execution policy and
+	/// destination, and the programs behind its external agents.
+	#[arg(long, value_name = "WORKFLOW", conflicts_with_all = ["subtree", "deny", "show", "external"])]
+	pub evidence_export: Option<Str>,
+	/// A kind of text that may leave: `feedback`, `detail`, `reference` or
+	/// `criterion_id`. Repeat it for more.
+	#[arg(long = "kind", value_name = "KIND", requires = "evidence_export")]
+	pub kinds:           Vec<Str>,
+	/// The file that the text may go to, or `-` for the output of the command.
+	#[arg(long, value_name = "DESTINATION", default_value = "-", requires = "evidence_export")]
+	pub to:              PathBuf,
+	/// The model that the runs name with `--model`.
+	#[arg(long, short = 'm', requires = "evidence_export")]
+	pub model:           Option<Str>,
+	/// The execution policy that the runs name with `--exec-policy`.
+	#[arg(long, value_name = "POLICY", requires = "evidence_export")]
+	pub exec_policy:     Option<AdwExecPolicy>,
 }
 
 /// Stream-rule operations.
@@ -1079,31 +1098,41 @@ pub enum AdwCommand {
 	Run {
 		/// Declared workflow name.
 		#[arg(value_name = "WORKFLOW")]
-		workflow:     Str,
+		workflow:        Str,
 		/// Project root whose workflow declarations are read.
 		#[arg(long, value_name = "PATH", default_value = ".")]
-		project:      PathBuf,
+		project:         PathBuf,
 		/// Explicit model selector for agent and review phases.
 		#[arg(long, short = 'm')]
-		model:        Option<Str>,
+		model:           Option<Str>,
 		/// Attempts one phase may consume before the run halts.
 		#[arg(long, default_value_t = omp_adw::DEFAULT_MAX_ATTEMPTS)]
-		max_attempts: u32,
+		max_attempts:    u32,
 		/// Placement for this process only, overriding `sv_exec_policy`.
 		#[arg(long, value_name = "POLICY")]
-		exec_policy:  Option<AdwExecPolicy>,
+		exec_policy:     Option<AdwExecPolicy>,
+		/// Give the raw feedback and output of this run to a file, or to the
+		/// output with `-`, when `omp trust --evidence-export` allows it. It is
+		/// not checked for secrets.
+		#[arg(long, value_name = "DESTINATION")]
+		export_evidence: Option<PathBuf>,
 	},
 	/// Resume an interrupted workflow execution from a run log.
 	Resume {
 		/// Path to the run log journal file (`.oms`).
 		#[arg(value_name = "JOURNAL")]
-		journal:     PathBuf,
+		journal:         PathBuf,
 		/// Project root whose workflow declarations are read.
 		#[arg(long, value_name = "PATH", default_value = ".")]
-		project:     PathBuf,
+		project:         PathBuf,
 		/// Placement for this process only, overriding `sv_exec_policy`.
 		#[arg(long, value_name = "POLICY")]
-		exec_policy: Option<AdwExecPolicy>,
+		exec_policy:     Option<AdwExecPolicy>,
+		/// Give the raw feedback and output of this run to a file, or to the
+		/// output with `-`, when `omp trust --evidence-export` allows it. It is
+		/// not checked for secrets.
+		#[arg(long, value_name = "DESTINATION")]
+		export_evidence: Option<PathBuf>,
 	},
 	/// Repair, purge or shorten the stored evidence of one run.
 	Evidence {

@@ -40,6 +40,7 @@ use omp_exec::{
 use omp_exec_local::{Config as LocalConfig, LocalBackend};
 use omp_ext::{
 	claude_plugin::{ClaudeCodeHome, ClaudePlugins},
+	evidence_export::{ExportBinding, ExportDependencies},
 	external_agent::WorkflowText,
 	trust::GrantsFileError,
 	workflow_capability::PhaseCapabilities,
@@ -64,7 +65,7 @@ use super::{
 	key_provider::KeyProvider,
 	needs_isolation,
 	remote::{AdwExecPolicy, AdwRemoteError, SV_EXEC_FALLBACK_LOCAL, SV_EXEC_POLICY, eligible},
-	texts::{EvidenceConfig, FreshGate, evidence_period},
+	texts::{EvidenceConfig, FreshGate, TextCollector, evidence_period},
 	verdict,
 };
 use crate::{
@@ -201,6 +202,8 @@ pub struct ProductionAdwHost {
 	gateway: Option<omp_rpc::GatewayConnection>,
 	/// The source of the key for the evidence store. `None` stores nothing.
 	evidence_keys: Option<Arc<dyn KeyProvider>>,
+	/// Where the texts go that the person wants at the end.
+	judged: Option<TextCollector>,
 	/// The home directory of the user, when it is not the one of the process.
 	home: Option<PathBuf>,
 	/// The verification that the next dispatch has to run again.
@@ -239,6 +242,7 @@ impl ProductionAdwHost {
 			capabilities: Vec::new(),
 			gateway: None,
 			evidence_keys: None,
+			judged: None,
 			home: None,
 			fresh_gates: parking_lot::Mutex::new(Vec::new()),
 		})
@@ -442,6 +446,49 @@ impl ProductionAdwHost {
 	pub fn with_evidence_keys(mut self, keys: Option<Arc<dyn KeyProvider>>) -> Self {
 		self.evidence_keys = keys;
 		self
+	}
+
+	/// Copies each text that the run judges into `judged`.
+	#[must_use]
+	pub fn with_text_collector(mut self, judged: Option<TextCollector>) -> Self {
+		self.judged = judged;
+		self
+	}
+
+	/// What an authorization of a raw export binds `definition` to under this
+	/// host.
+	///
+	/// # Errors
+	///
+	/// [`DelegatedHostError`] when the program of an external agent is unknown.
+	pub fn export_binding(
+		&self,
+		definition: &WorkflowDefinition,
+	) -> Result<ExportBinding, DelegatedHostError> {
+		let root = fs::canonicalize(&self.root).unwrap_or_else(|_| self.root.clone());
+		let registry = ExecutorRegistry::from_ctx(&self.ctx);
+		let mut dependencies = ExportDependencies::default();
+		for phase in definition.workflow().phases() {
+			let Some(spec) = definition.spec(&phase.name) else {
+				continue;
+			};
+			if matches!(spec, PhaseSpec::Verification(_)) {
+				dependencies.verification_policy = Some(crate::verification::native_policy());
+			}
+			if let Some(executor) = spec.external_agent() {
+				let program = registry.external_program(&ExecutorId::new(executor.as_str()))?;
+				if !dependencies.programs.contains(&program) {
+					dependencies.programs.push(program);
+				}
+			}
+		}
+		Ok(ExportBinding {
+			text:           definition.text_in(&root),
+			model:          self.model.clone(),
+			model_explicit: self.model_override,
+			exec_policy:    Str::new_static(<&'static str>::from(self.exec_policy())),
+			dependencies:   Some(dependencies),
+		})
 	}
 
 	/// What this project may never grant.
@@ -1257,7 +1304,12 @@ impl AdwHost for ProductionAdwHost {
 
 	fn evidence(&self) -> EvidenceConfig {
 		let period = evidence_period(&self.ctx);
-		EvidenceConfig { keys: self.evidence_keys.clone(), period, ..EvidenceConfig::default() }
+		EvidenceConfig {
+			keys: self.evidence_keys.clone(),
+			period,
+			judged: self.judged.clone(),
+			..EvidenceConfig::default()
+		}
 	}
 
 	fn run_gates_again(&self, gates: Vec<FreshGate>) -> bool {
