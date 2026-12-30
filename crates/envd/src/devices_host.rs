@@ -169,7 +169,14 @@ pub(crate) async fn authorize_device(
 
 	let name = device.name.clone();
 	LifecycleHooks::new(Arc::clone(gate))
-		.authorize_nested(&Registry::new(), session, device, args, &AdmissionFollows)
+		.authorize_nested(
+			&Registry::new(),
+			session,
+			omp_contract::TargetKind::Device,
+			device,
+			args,
+			&AdmissionFollows,
+		)
 		.await
 		.map(|(_, args)| args)
 		.map_err(|refusal| match refusal {
@@ -1427,7 +1434,11 @@ mod tests {
 				_: HookEventId,
 				payload: &'a Value,
 			) -> omp_contract::BoxFut<'a, omp_contract::NativeReply> {
-				let verdict = if payload["target"]["name"] == "danger" && payload["origin"] == "eval" {
+				let verdict = if payload["target"]["kind"] == "device"
+					&& payload["target"]["name"] == "danger"
+					&& payload["target"]["family"].is_string()
+					&& payload["origin"] == "eval"
+				{
 					omp_contract::NativeVerdict::Deny(sf!("not this device"))
 				} else {
 					omp_contract::NativeVerdict::Defer

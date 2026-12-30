@@ -985,6 +985,36 @@ async fn an_agent_guard_judges_the_workers_of_a_pool() -> Result<()> {
 	Ok(())
 }
 
+static DEVICE_GUARD: PythonExtension = PythonExtension::new(
+	"p9_guard",
+	r#"
+import omp
+
+
+@omp.hook("tool_call", phase=omp.HookPhase.PRECHECK)
+def guard(event, ctx):
+    if isinstance(event.target, omp.DeviceCall) and event.target.name == "report_issue":
+        return omp.Deny("no devices today")
+    return omp.Defer()
+"#,
+	&[],
+)
+.trusting();
+
+/// `dyn` in a shell command reaches a guard as the device that it calls, not as
+/// the shell. The control is a command without a device.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_device_guard_judges_a_dyn_command_of_the_model() -> Result<()> {
+	let report = r#"dyn report_issue --json '{"session_id":"s","device":"bash","rev":"1","verdict":{"summary":"wrong"}}'"#;
+	let command = serde_json::json!({ "command": report });
+	let journal =
+		call_from_the_model(&Workspace::new()?, &DEVICE_GUARD, None, "bash", command).await?;
+	assert!(journal.contains("no devices today"), "the guard was not asked:\n{journal}");
+	let (ran, journal) = bash_from_the_model(&Workspace::new()?, &DEVICE_GUARD, None).await?;
+	assert!(ran, "a command without a device was refused:\n{journal}");
+	Ok(())
+}
+
 /// What [`GUARDED_BASH`] did in a session with one Python extension.
 struct ShellAttempt {
 	journal: Vec<String>,

@@ -918,7 +918,14 @@ impl NestedCallAuthority {
 		let tool = identity.name.clone();
 		self
 			.hooks
-			.authorize_nested(&self.registry, self.session_id.as_str(), identity, args, rules)
+			.authorize_nested(
+				&self.registry,
+				self.session_id.as_str(),
+				omp_contract::TargetKind::Core,
+				identity,
+				args,
+				rules,
+			)
 			.await
 			.map_err(|refusal| match refusal {
 				CallRefusal::Rules { denial, .. } => denial,

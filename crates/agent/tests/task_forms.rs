@@ -93,6 +93,7 @@ fn decide(
 				session_id: "s",
 				turn_id: "t",
 				call_id: "c",
+				kind: omp_contract::TargetKind::Core,
 				identity: tool,
 				args: args.clone(),
 				raw_args: Some(&raw),

@@ -4817,6 +4817,7 @@ impl CallGate {
 			session_id: self.session_id.as_str(),
 			turn_id:    self.turn_id.as_str(),
 			call_id:    call_id.as_str(),
+			kind:       omp_contract::TargetKind::Core,
 			identity:   identity.clone(),
 			args:       value,
 			raw_args:   Some(args.get()),

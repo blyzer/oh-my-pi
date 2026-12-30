@@ -876,6 +876,18 @@ pub enum CallOrigin {
 	Eval,
 }
 
+/// What a tool call reaches: the `kind` of its target, which hooks read.
+#[derive(Clone, Copy, Debug, Default, Eq, IntoStaticStr, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+#[strum(serialize_all = "snake_case")]
+pub enum TargetKind {
+	/// A tool of the roster.
+	#[default]
+	Core,
+	/// A device that code reaches past the roster, an MCP mount included.
+	Device,
+}
+
 /// One tool call to authorize, before it runs.
 #[derive(Clone, Debug)]
 pub struct CallRequest<'a> {
@@ -887,6 +899,8 @@ pub struct CallRequest<'a> {
 	pub turn_id:    &'a str,
 	/// The call's own identity.
 	pub call_id:    &'a str,
+	/// What `identity` is.
+	pub kind:       TargetKind,
 	/// The resolved tool.
 	pub identity:   ToolIdentity,
 	/// The arguments the tool gets.
@@ -976,6 +990,10 @@ fn changed_badly(reason: &Str) -> Str {
 /// next hook judges what would run. The error is the reason to refuse.
 pub fn canonicalize_tool_call(payload: &mut JsonValue) -> Result<(), Str> {
 	let field = |pointer| payload.pointer(pointer).and_then(JsonValue::as_str);
+	// Only a tool of the roster can be `task`, whatever a device is called.
+	if field("/target/kind") == Some(TargetKind::Device.into()) {
+		return Ok(());
+	}
 	let Some(name) = field("/target/name") else {
 		return Ok(());
 	};
@@ -1038,7 +1056,8 @@ impl LifecycleHooks {
 		rules: &dyn CallRules<D>,
 	) -> Result<AuthorizedCall, CallRefusal<D>> {
 		let event = HookEventId::HookEventToolCall;
-		let CallRequest { origin, session_id, turn_id, call_id, identity, args, raw_args } = call;
+		let CallRequest { origin, session_id, turn_id, call_id, kind, identity, args, raw_args } =
+			call;
 		let (args, raw_args) = match canonical_call_args(&identity, origin, &args) {
 			Ok(None) => (args, raw_args),
 			// The text that the model sent is not what is judged and runs.
@@ -1068,17 +1087,21 @@ impl LifecycleHooks {
 			encoded = args.to_string();
 			encoded.as_str()
 		};
-		let target = serde_json::json!({
-			"kind": "core",
+		let mut target = serde_json::json!({
+			"kind": kind,
 			"name": identity.name,
 			"rev": sf!("{}@{}", identity.rev.family, identity.rev.n),
 			"args": args,
 		});
+		if kind == TargetKind::Device {
+			target["family"] = identity.rev.family.as_str().into();
+			target["rev"] = identity.rev.n.to_string().into();
+		}
 		let payload = serde_json::json!({
 			"call_id": call_id,
 			"invocation_id": call_id,
 			"target": target,
-			"kind": "core",
+			"kind": kind,
 			"args": args,
 			"raw_args": { "$bytes": omp_core::base64::encode(raw.as_bytes()).into_string() },
 			"repaired": false,
@@ -1137,6 +1160,7 @@ impl LifecycleHooks {
 		&self,
 		registry: &Registry,
 		session_id: &str,
+		kind: TargetKind,
 		identity: ToolIdentity,
 		args: JsonValue,
 		rules: &dyn CallRules<D>,
@@ -1147,6 +1171,7 @@ impl LifecycleHooks {
 			session_id,
 			turn_id: "turn",
 			call_id: call_id.as_str(),
+			kind,
 			identity,
 			args,
 			raw_args: None,
@@ -2599,6 +2624,7 @@ mod tests {
 						session_id: "s",
 						turn_id:    "t",
 						call_id:    "c",
+						kind:       super::TargetKind::Core,
 						identity:   omp_tool::ToolIdentity {
 							name: sf!("bash"),
 							rev:  omp_tool::Rev { family: Str::default(), n: 1 },
@@ -2674,6 +2700,7 @@ mod tests {
 						session_id: "s",
 						turn_id: "t",
 						call_id: "c",
+						kind: super::TargetKind::Core,
 						identity: omp_tool::ToolIdentity {
 							name: sf!("bash"),
 							rev:  omp_tool::Rev { family: Str::default(), n: 1 },
@@ -2713,6 +2740,7 @@ mod tests {
 						session_id: "s",
 						turn_id: "t",
 						call_id: "c",
+						kind: super::TargetKind::Core,
 						identity: omp_tool::ToolIdentity {
 							name: sf!("bash"),
 							rev:  omp_tool::Rev { family: Str::default(), n: 1 },

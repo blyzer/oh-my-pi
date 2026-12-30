@@ -166,8 +166,10 @@ only pass the rules on.
 - Hooks of the session process, such as those of a Claude plugin, do not see a
   `dyn` call in a session attached to a project daemon: the daemon runs the
   command and asks only the extensions that it hosts.
-- A device is judged under the name of its root, so a hook on `forge/x` sees
-  `forge` and the arguments, not the leaf.
+- A device reaches a hook as `DeviceCall`, an MCP mount included, under the name
+  of its root: a hook on `forge/x` sees `forge` and the arguments, not the leaf.
+- The `bash` call that holds a `dyn` command is judged too, so one action can ask
+  two times. `docs/py/05-hooks.md` (§3.3) promises only the device.
 
 ### Other ways to a tool
 
