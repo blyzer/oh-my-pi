@@ -871,7 +871,8 @@ pub enum CallOrigin {
 	/// The model, in its answer or through a provider workflow.
 	#[default]
 	Model,
-	/// Code that runs in an `eval` cell.
+	/// Code that the session runs: an `eval` cell, `dyn` in a shell command, or
+	/// an extension that invokes a device.
 	Eval,
 }
 
@@ -950,9 +951,12 @@ fn canonical_call_args(
 		CallOrigin::Model => task::ExtraChildFields::Refuse,
 		CallOrigin::Eval => task::ExtraChildFields::Keep,
 	};
-	task::canonical_args(args, extra)
-		.map(Some)
-		.map_err(|error| Str::new(error.to_string()))
+	task::canonical_args(args, extra).map(Some).map_err(fault)
+}
+
+/// Renders why a call has no canonical form, once, for whoever made the call.
+fn fault(cause: omp_tool::task::TaskArgsError) -> Str {
+	sf!("{cause}")
 }
 
 /// [`canonicalize_tool_call`] at the gate of `event`.
@@ -1124,6 +1128,39 @@ impl LifecycleHooks {
 			return Err(CallRefusal::Rules { denial, args: judged });
 		}
 		Ok(AuthorizedCall { identity: target, args: judged, approvals: admission.approvals })
+	}
+
+	/// [`Self::authorize_call`] for a call that code makes and not the model
+	/// ([`CallOrigin::Eval`]). It cannot open a prompt, so an approval that a
+	/// hook asks for is a refusal.
+	pub async fn authorize_nested<D>(
+		&self,
+		registry: &Registry,
+		session_id: &str,
+		identity: ToolIdentity,
+		args: JsonValue,
+		rules: &dyn CallRules<D>,
+	) -> Result<(ToolIdentity, JsonValue), CallRefusal<D>> {
+		let call_id = sf!("nested-{}", omp_core::Ulid::generate());
+		let call = CallRequest {
+			origin: CallOrigin::Eval,
+			session_id,
+			turn_id: "turn",
+			call_id: call_id.as_str(),
+			identity,
+			args,
+			raw_args: None,
+		};
+		let AuthorizedCall { identity, args, approvals } =
+			self.authorize_call(registry, call, rules).await?;
+		let Some(spec) = approvals.first() else {
+			return Ok((identity, args));
+		};
+		// The last evidence of an approval names the hook that asked for it.
+		Err(CallRefusal::Hook(sf!(
+			"a hook asked for an approval, which a nested call cannot open: {}",
+			spec.evidence.last().unwrap_or(&spec.title)
+		)))
 	}
 }
 

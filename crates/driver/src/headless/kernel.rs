@@ -3468,6 +3468,7 @@ pub async fn compose_kernel(
 				Arc::clone(kernel.tool_registry()),
 				eval.clone(),
 				workspace_trust.clone(),
+				omp_agent::LifecycleHooks::new(Arc::clone(&admission_gate)),
 			)
 			.with_shared_auth(published_auth.clone())
 			.with_shared_gateway(child_gateway.clone()),

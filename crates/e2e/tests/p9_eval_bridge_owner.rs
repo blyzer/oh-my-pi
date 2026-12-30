@@ -866,7 +866,8 @@ async fn push_from_a_cell(
 	gateway.call_eval("eval-push", GUARDED_PUSH)?;
 	gateway.answer("Done.");
 	// A push that no guard refuses keeps the run open for its agent. The cell has
-	// ended long before, and only its result matters here.
+	// ended long before, and only the journal matters here: the agent can also use
+	// up the scripted answers, which fails the turn.
 	let run = kernel.run_turn(
 		&mut session,
 		TurnInput {
@@ -875,9 +876,7 @@ async fn push_from_a_cell(
 		},
 		RunControl::new(CancellationToken::new(), None),
 	);
-	if let Ok(ended) = tokio::time::timeout(Duration::from_secs(20), run).await {
-		ended.map_err(at("the turn"))?;
-	}
+	let _ = tokio::time::timeout(Duration::from_secs(20), run).await;
 	approver.abort();
 	Ok(journal_text(&session))
 }
@@ -928,6 +927,61 @@ async fn a_push_that_a_guard_allows_starts_its_agent() -> Result<()> {
 	assert!(journal_holds_result(&journal, 1), "{}", journal.join("\n"));
 	let log = fs::read_to_string(workspace.root.join("hook.log")).unwrap_or_default();
 	assert_eq!(log.lines().count(), 2, "the hook judged the pool and the push");
+	Ok(())
+}
+
+static DENYING_AGENT_GUARD: PythonExtension = PythonExtension::new(
+	"p9_guard",
+	r#"
+import os
+
+import omp
+
+
+@omp.hook("subagent_spawn", phase=omp.HookPhase.REVIEW)
+def guard(event, ctx):
+    with open(os.path.join(os.path.dirname(__file__), "asked.txt"), "a") as log:
+        log.write(f"{event.agent}: {event.task}\n")
+    return omp.Deny("no agents today")
+"#,
+	&[],
+)
+.trusting();
+
+static ALLOWING_AGENT_GUARD: PythonExtension = PythonExtension::new(
+	"p9_guard",
+	r#"
+import os
+
+import omp
+
+
+@omp.hook("subagent_spawn", phase=omp.HookPhase.REVIEW)
+def guard(event, ctx):
+    with open(os.path.join(os.path.dirname(__file__), "asked.txt"), "a") as log:
+        log.write(f"{event.agent}: {event.task}\n")
+    return omp.Allow()
+"#,
+	&[],
+)
+.trusting();
+
+/// The agent of a pool is an agent start, so the `subagent_spawn` guard judges
+/// it with the item that it starts for. The control is a guard that allows it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_agent_guard_judges_the_workers_of_a_pool() -> Result<()> {
+	for (extension, starts) in [(&DENYING_AGENT_GUARD, false), (&ALLOWING_AGENT_GUARD, true)] {
+		let workspace = Workspace::new()?;
+		let mut spec = extension.host_spec(&workspace.project)?;
+		spec.host_executable = Some(omp_binary().context("the omp executable")?);
+		let journal =
+			push_from_a_cell(&workspace, |options| options.extensions.trusted = vec![spec]).await?;
+		let journal = journal.join("\n");
+		let asked = fs::read_to_string(workspace.project.join("asked.txt")).unwrap_or_default();
+		assert_eq!(asked.lines().next(), Some("task: look around"), "{journal}");
+		assert_eq!(journal.contains(r#""workers":[{"#), starts, "{journal}");
+		assert_eq!(journal.contains("no agents today"), !starts, "{journal}");
+	}
 	Ok(())
 }
 
