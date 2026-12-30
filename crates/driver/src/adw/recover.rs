@@ -397,6 +397,7 @@ fn settle_attempt<E: StdError + 'static>(
 				PhaseStatus::Rejected
 			},
 			decision: describe(&outcome),
+			hint: None,
 			feedback: result.feedback,
 			confinement: dispatch.and_then(|dispatch| dispatch.confinement),
 			unconfined_programs: dispatch

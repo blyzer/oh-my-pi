@@ -53,7 +53,6 @@ pub mod exthost;
 pub mod fetch_host;
 #[cfg(any(feature = "cap-forge", feature = "cap-ci"))]
 mod forge_adapter;
-pub mod git_access;
 /// Isolated native verification process authority.
 pub mod unconfined;
 pub mod verification;

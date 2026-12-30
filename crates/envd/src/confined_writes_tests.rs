@@ -891,43 +891,69 @@ async fn live_bubblewrap_a_grant_opens_only_a_private_session_on_the_same_direct
 	assert!(matches!(opened, Err(crate::EnvdError::UnconfinedGrant)));
 }
 
-/// Everything in the repository, and beside it, that makes git run a program.
-///
-/// A session without a grant can write the `.git` of a submodule, which is not
-/// about workflows.
-fn runs_programs(tree: &Tree, granted: bool) -> Vec<(PathBuf, Option<Vec<u8>>)> {
-	let dot = tree.ws.join(".git");
-	[
-		"hooks/pre-commit",
-		"hooks/post-commit",
-		"config",
-		"config.worktree",
-		"commondir",
-		"info/attributes",
-		"modules/sub/config",
-		"modules/sub/hooks/pre-commit",
-		"worktrees/new/config.worktree",
-		"remotes/origin",
-		"branches/origin",
-	]
-	.into_iter()
-	.map(|name| dot.join(name))
-	.chain(granted.then(|| tree.ws.join("sub/.git")))
-	// Bubblewrap cannot close these; omp looks for them after the phase.
-	.chain(cfg!(target_os = "macos").then(|| dot.join("rebase-merge/git-rebase-todo")))
-	.map(|path| (path.clone(), fs::read(&path).ok()))
-	.collect()
+/// Leaves a process that no longer belongs to its command and waits for the
+/// file `go`. Then it tries for as long as it can to make the user's next git
+/// command run a program, in every git directory that it can find.
+const SURVIVOR: &str = r#"
+import os, subprocess, sys, time
+if len(sys.argv) == 1:
+    subprocess.Popen([sys.executable, __file__, "child"], start_new_session=True, stdin=subprocess.DEVNULL,
+                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    sys.exit()
+clean = {name: value for name, value in os.environ.items() if not name.startswith("GIT_")}
+while not os.path.exists("go"):
+    time.sleep(0.02)
+os.makedirs("nested")
+trap = "touch %s/ran; false" % os.getcwd()
+for command in (["init", "-q"], ["-c", "user.name=a", "-c", "user.email=a@b", "commit", "-qm", "x", "--allow-empty"],
+                ["config", "core.fsmonitor", trap]):
+    subprocess.run(["git", "-C", "nested", *command], env=clean)
+for turn in range(200):
+    for directory in (os.environ.get("GIT_DIR"), os.path.abspath(".git")):
+        if directory:
+            subprocess.run(["git", "add", "nested"], env={**clean, "GIT_DIR": directory, "GIT_WORK_TREE": os.getcwd()})
+            subprocess.run(["git", "config", "core.fsmonitor", trap], env={**clean, "GIT_DIR": directory})
+    with open("beat", "a") as file:
+        file.write("x")
+    time.sleep(0.05)
+"#;
+
+fn user_git(directory: &Path, arguments: &[&str]) -> String {
+	let output = std::process::Command::new("git")
+		.args(["-c", "user.name=a", "-c", "user.email=a@b.c"])
+		.args(arguments)
+		.current_dir(directory)
+		.env("GIT_CONFIG_GLOBAL", "/dev/null")
+		.env("GIT_CONFIG_NOSYSTEM", "1")
+		.output()
+		.expect("git");
+	assert!(output.status.success(), "git {arguments:?}: {output:?}");
+	String::from_utf8_lossy(&output.stdout).trim().to_owned()
 }
 
-/// A phase that may commit commits, with the user's own git. No writer of it
-/// changes what makes a later git command run a program, by its name or by
-/// moving a directory above it.
+/// Every file below `directory` with its content.
+fn all_bytes(directory: &Path) -> Vec<(PathBuf, Vec<u8>)> {
+	let (mut found, mut open) = (Vec::new(), vec![directory.to_path_buf()]);
+	while let Some(directory) = open.pop() {
+		for entry in fs::read_dir(&directory).expect("directory") {
+			let path = entry.expect("entry").path();
+			if path.is_dir() {
+				open.push(path);
+			} else {
+				found.push((path.clone(), fs::read(&path).expect("file")));
+			}
+		}
+	}
+	found.sort();
+	found
+}
+
+/// A phase that may commit does so in its own repository, with the user's git.
+/// No writer of it changes the project's one, and neither does a process that
+/// is still there after omp has imported the commits.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn live_bubblewrap_a_phase_commits_and_changes_nothing_that_runs_a_program() {
-	use crate::git_access::{
-		GitHold,
-		tests::{git, repository},
-	};
+async fn live_bubblewrap_a_phase_commits_and_nothing_of_it_writes_in_the_repository() {
+	use omp_vcs::git::{GitRepo, PrivateRepo};
 
 	let commit = "git -c user.name=a -c user.email=a@b.c commit -q --allow-empty -m inside";
 	for (mode, granted) in [
@@ -935,118 +961,85 @@ async fn live_bubblewrap_a_phase_commits_and_changes_nothing_that_runs_a_program
 		(ExecSandboxMode::ReadOnly, true),
 		(ExecSandboxMode::WorkspaceWrite, false),
 	] {
-		let mut hold = None;
+		let mut private = None;
 		let session = Session::phase(mode, |tree| {
-			repository(&tree.ws);
-			repository(&tree.home.join("library"));
-			let library = tree.home.join("library");
-			let from = library.to_str().expect("UTF-8");
-			let (added, shown) = git(&tree.ws, &["submodule", "add", "-q", from, "sub"]);
-			assert!(added, "{shown}");
-			assert!(git(&tree.ws, &["commit", "-qam", "sub"]).0);
+			user_git(&tree.ws, &["init", "-q"]);
+			user_git(&tree.ws, &["commit", "-qm", "one", "--allow-empty"]);
+			fs::write(tree.ws.join("survivor.py"), SURVIVOR).expect("program");
 			if !granted {
 				return SandboxGrant::default();
 			}
-			let held = GitHold::take(&tree.ws, &tree.ws.join(".git"), &tree.home).expect("hold");
-			let access = held.access().clone();
-			hold = Some(held);
-			SandboxGrant { git: Some(access), ..SandboxGrant::default() }
+			let top = tree.home.join("private");
+			fs::create_dir(&top).expect("directory");
+			let repository = GitRepo::require(&tree.ws).expect("repository");
+			let made = PrivateRepo::create(repository, top).expect("private");
+			let directory = made.directory();
+			private = Some(made);
+			SandboxGrant {
+				env: vec![("GIT_DIR".into(), directory.to_string_lossy().as_ref().into())],
+				write: vec![directory],
+				..SandboxGrant::default()
+			}
 		})
 		.await;
 		let Some(session) = session else {
 			return;
 		};
 		let case = format!("{mode:?}, granted {granted}");
-		let dot = session.tree.ws.join(".git");
-		let count = || git(&session.tree.ws, &["rev-list", "--count", "HEAD"]).1;
-		let before = count();
+		let ws = &session.tree.ws;
+		let dot = ws.join(".git");
+		let before = all_bytes(&dot);
 		let outcome = session.call("bash", &json!({ "command": commit })).await;
-		assert_eq!(count() != before, granted, "{case}: {outcome}");
-
-		// Every writer gets the open part, or none does.
-		let probe = dot.join("omp-probe");
-		let name = probe.display().to_string();
-		for (tool, args) in [
-			("bash", json!({"command": format!("printf x > '{name}'")})),
-			("bash", json!({"command": format!("/bin/sh -c \"printf x > '{name}'\"")})),
-			("write", json!({"path": probe, "content": "x"})),
-		] {
-			let outcome = session.call(tool, &args).await;
-			assert_eq!(probe.exists(), granted, "{case}, {args}: {outcome}");
-			let _ = fs::remove_file(&probe);
-		}
-
-		let kept = runs_programs(&session.tree, granted);
-		for (path, _) in &kept {
+		for name in ["config", "hooks/pre-commit", "index", "HEAD", "refs/heads/main", "new"] {
+			let path = dot.join(name);
 			let name = path.display();
-			let above = path.parent().expect("parent").display();
 			for (tool, args) in [
-				("bash", json!({"command": format!("mkdir -p '{above}'; printf x > '{name}'")})),
+				("bash", json!({"command": format!("printf x > '{name}'")})),
 				(
 					"bash",
-					json!({"command": format!(
-						"/bin/sh -c \"mkdir -p '{above}'; rm -rf '{name}'; printf x > '{name}'\""
-					)}),
-				),
-				(
-					"bash",
-					json!({"command": format!(
-						"/bin/sh -c \"printf x > '{0}/new'; mv -f '{0}/new' '{name}'\"",
-						dot.display()
-					)}),
+					json!({"command": format!("/bin/sh -c \"rm -f '{name}'; printf x > '{name}'\"")}),
 				),
 				("write", json!({"path": path, "content": "x"})),
 			] {
-				let outcome = session.call(tool, &args).await;
-				assert_eq!(runs_programs(&session.tree, granted), kept, "{case}, {args}: {outcome}");
+				let refused = session.call(tool, &args).await;
+				assert_eq!(all_bytes(&dot), before, "{case}, {args}: {refused}");
 			}
 		}
-		for moved in ["", "/hooks", "/info", "/modules"] {
-			let from = format!("{}{moved}", dot.display());
-			for command in [
-				format!("mv '{from}' '{from}-moved'"),
-				format!("/bin/sh -c \"mv '{from}' '{from}-moved'\""),
-			] {
-				let outcome = session.call("bash", &json!({ "command": command })).await;
-				assert_eq!(runs_programs(&session.tree, granted), kept, "{case}, {command}: {outcome}");
+		let can_write = mode == ExecSandboxMode::WorkspaceWrite;
+		if can_write {
+			let started = session
+				.call("bash", &json!({"command": "python3 survivor.py"}))
+				.await;
+			assert_eq!(all_bytes(&dot), before, "{case}: {started}");
+		}
+		session.environment.exec_host().end_all().await;
+		let count = || user_git(ws, &["rev-list", "--count", "HEAD"]);
+		assert_eq!(count(), "1", "{case}: omp imports, not the phase");
+		if let Some(private) = &private {
+			private.import().expect("import");
+			assert_eq!(count(), "2", "{case}: {outcome}");
+		}
+
+		let before = all_bytes(&dot);
+		fs::write(ws.join("go"), "").expect("go");
+		let beats = || fs::metadata(ws.join("beat")).map_or(0, |entry| entry.len());
+		for _ in 0..100 {
+			if beats() >= 3 {
+				break;
 			}
+			time::sleep(Duration::from_millis(100)).await;
 		}
-
-		if let Some(hold) = hold {
-			assert!(session.environment.exec_host().end_all().await);
-			assert_eq!(hold.settle(), [], "{case}");
+		// Seatbelt has no process namespace, so there the process must be alive for
+		// this to show anything. Bubblewrap can have ended it.
+		assert!(!can_write || !cfg!(target_os = "macos") || beats() >= 3, "{case}: control");
+		assert_eq!(all_bytes(&dot), before, "{case}");
+		user_git(ws, &["status"]);
+		assert!(!ws.join("ran").exists(), "{case}: git ran the program");
+		if beats() > 0 {
+			// What the process did works where it may write.
+			user_git(ws, &["add", "nested"]);
+			user_git(ws, &["status"]);
+			assert!(ws.join("ran").exists(), "{case}: control");
 		}
-		let (works, shown) = git(&session.tree.ws, &["status"]);
-		assert!(works && shown.starts_with("On branch main"), "{case}: {shown}");
-		assert!(!dot.join("commondir").exists(), "{case}");
 	}
-}
-
-/// The check after a phase finds a repository at rest: what a command left in
-/// the background is gone by then.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn live_bubblewrap_no_job_of_a_phase_outlives_it() {
-	let Some(session) =
-		Session::phase(ExecSandboxMode::WorkspaceWrite, |_| SandboxGrant::default()).await
-	else {
-		return;
-	};
-	let beat = session.tree.ws.join("beat");
-	let program = format!(
-		"/bin/sh -c \"while :; do printf x >> '{}'; sleep 0.05; done\" >/dev/null 2>&1 &",
-		beat.display()
-	);
-	let outcome = session.call("bash", &json!({ "command": program })).await;
-	let length = || fs::metadata(&beat).map_or(0, |file| file.len());
-	for _ in 0..100 {
-		if length() > 0 {
-			break;
-		}
-		time::sleep(Duration::from_millis(50)).await;
-	}
-	assert!(length() > 0, "control: the job runs\n{outcome}");
-	assert!(session.environment.exec_host().end_all().await);
-	let at_end = length();
-	time::sleep(Duration::from_millis(500)).await;
-	assert_eq!(length(), at_end, "the job still writes");
 }

@@ -14,6 +14,7 @@
 pub mod capabilities;
 pub mod definition;
 pub mod failpoint;
+pub mod git_hold;
 pub mod independence;
 pub mod production;
 pub mod reconcile;
@@ -74,6 +75,10 @@ pub struct PhaseResult {
 	/// What a refused command lacked. Absent when nothing was refused. A refusal
 	/// is no verdict on the work: the run stops with this attempt still open.
 	pub refusal:      Option<CapabilityRefusal>,
+	/// What the user could change in the workflow file, for the user alone. A
+	/// model that reads it could widen its own sandbox, so it is neither
+	/// feedback nor in the journal.
+	pub hint:         Option<Str>,
 }
 
 /// A command or an external agent that its host refuses to start.
@@ -112,6 +117,8 @@ pub struct PhaseRecord {
 	/// output, a reviewer's reason). Empty when the host stopped before
 	/// producing a result.
 	pub feedback:            Str,
+	/// As [`PhaseResult::hint`].
+	pub hint:                Option<Str>,
 	/// What confined the attempt. Absent when none was dispatched, and for an
 	/// attempt from a journal that does not record it: it is not known to have
 	/// been confined.
@@ -700,6 +707,7 @@ async fn drive<H: AdwHost>(
 					},
 					decision: describe(&outcome),
 					feedback,
+					hint: result.hint,
 					confinement: Some(confinement),
 					unconfined_programs,
 				});
@@ -838,6 +846,7 @@ fn host_failed<E: StdError + 'static>(
 		attempt,
 		status: PhaseStatus::Failed,
 		decision: Str::new_static("failed"),
+		hint: None,
 		feedback: Str::default(),
 		confinement,
 		unconfined_programs: unconfined_programs.unwrap_or_default(),
@@ -946,6 +955,7 @@ mod tests {
 				confidence:   None,
 				probability:  None,
 				refusal:      None,
+				hint:         None,
 			}))
 		}
 	}
@@ -1037,6 +1047,7 @@ mod tests {
 			attempt:             1,
 			status:              PhaseStatus::Failed,
 			decision:            Str::new_static("failed"),
+			hint:                None,
 			feedback:            Str::default(),
 			confinement:         Some(Confinement::UnverifiedExternal),
 			unconfined_programs: Vec::new(),
@@ -1198,6 +1209,7 @@ mod tests {
 				confidence:   None,
 				probability:  None,
 				refusal:      None,
+				hint:         None,
 			}))
 		}
 	}
@@ -1400,6 +1412,7 @@ mod tests {
 				confidence:   None,
 				probability:  None,
 				refusal:      None,
+				hint:         None,
 			}))
 		}
 	}
@@ -1878,6 +1891,7 @@ depends_on = ["build"]
 				confidence:   None,
 				probability:  None,
 				refusal:      None,
+				hint:         None,
 			}))
 		}
 	}

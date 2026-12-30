@@ -2936,9 +2936,12 @@ impl ExecHost {
 	}
 
 	/// Ends every session, run and process of this host, detached ones too, and
-	/// waits for them. For the owner of a private environment that has to look
-	/// at what was left behind. Returns whether all of them have ended.
-	pub async fn end_all(&self) -> bool {
+	/// waits a short time for them. For the owner of a private environment that
+	/// is done with it.
+	///
+	/// This is no boundary: a process that left its process group, or that a
+	/// program of the host started, can go on.
+	pub async fn end_all(&self) {
 		let mut runs = self
 			.inner
 			.runs
@@ -2962,14 +2965,13 @@ impl ExecHost {
 		let deadline = Instant::now() + Duration::from_secs(5);
 		while runs.iter().any(|run| !run.finished.load(Ordering::Acquire)) {
 			if Instant::now() >= deadline {
-				return false;
+				break;
 			}
 			time::sleep(Duration::from_millis(10)).await;
 		}
 		for run in &runs {
 			run.end.kill();
 		}
-		true
 	}
 
 	/// Gracefully stops every managed process except a verified detached,

@@ -74,6 +74,7 @@ fn refused() -> PhaseResult {
 			enforced_by: Str::new_static("egress-broker"),
 			key:         None,
 		}),
+		hint:         None,
 	}
 }
 
@@ -158,6 +159,7 @@ fn judged_rejection() -> PhaseResult {
 		confidence:   Some(800),
 		probability:  Some(250),
 		refusal:      None,
+		hint:         None,
 	}
 }
 
@@ -228,6 +230,7 @@ impl AdwHost for Shipper {
 			confidence:   None,
 			probability:  None,
 			refusal:      None,
+			hint:         None,
 		}))
 	}
 
@@ -253,6 +256,7 @@ impl AdwHost for Shipper {
 				confidence:   None,
 				probability:  None,
 				refusal:      None,
+				hint:         None,
 			}),
 			Gate::Rejects => Some(PhaseResult {
 				accepted:     false,
@@ -265,6 +269,7 @@ impl AdwHost for Shipper {
 				confidence:   None,
 				probability:  None,
 				refusal:      None,
+				hint:         None,
 			}),
 			Gate::Judges => Some(judged_rejection()),
 		}))

@@ -75,6 +75,7 @@ pub(super) fn settle(answer: &str, declared: &[Str]) -> PhaseResult {
 				confidence:   None,
 				probability:  None,
 				refusal:      None,
+				hint:         None,
 			};
 		},
 	};
@@ -98,6 +99,7 @@ pub(super) fn settle(answer: &str, declared: &[Str]) -> PhaseResult {
 		confidence: verdict.confidence.map(per_thousand),
 		probability: verdict.probability.map(per_thousand),
 		refusal: None,
+		hint: None,
 	}
 }
 

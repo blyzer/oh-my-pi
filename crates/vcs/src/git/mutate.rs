@@ -16,7 +16,7 @@ use crate::{
 	types::{CleanOptions, CommitOptions, DetachGitDirResult, ResetMode, RestoreOptions},
 };
 
-const INDEX_WRITE: gix::index::write::Options = gix::index::write::Options {
+pub(super) const INDEX_WRITE: gix::index::write::Options = gix::index::write::Options {
 	extensions: gix::index::write::Extensions::None,
 	skip_hash:  false,
 };
@@ -47,6 +47,15 @@ pub fn update_reference(
 		name,
 		deref: false,
 	};
+	edit_references(repo, op, Some(edit))
+}
+
+/// Applies all of `edits` or none, with the committer of [`update_reference`].
+pub(super) fn edit_references(
+	repo: &gix::Repository,
+	op: &'static str,
+	edits: impl IntoIterator<Item = gix::refs::transaction::RefEdit>,
+) -> Result<()> {
 	let now;
 	let committer = if let Some(signature) = repo
 		.committer()
@@ -68,7 +77,7 @@ pub fn update_reference(
 		}
 	};
 	repo
-		.edit_references_as(Some(edit), Some(committer))
+		.edit_references_as(edits, Some(committer))
 		.map_err(|err| Error::backend(op, err))?;
 	Ok(())
 }
@@ -113,20 +122,6 @@ impl GitRepo {
 		current
 			.write(INDEX_WRITE)
 			.map_err(|err| Error::backend("git reset", err))
-	}
-
-	/// Takes the submodules at `paths` out of the index. The worktree stays as
-	/// it is.
-	pub fn drop_gitlinks(&self, paths: &BTreeSet<String>) -> Result<()> {
-		let repo = self.gix_fresh()?;
-		let mut index = load_index(&repo)?;
-		index.remove_entries(|_, path, entry| {
-			entry.mode == gix::index::entry::Mode::COMMIT
-				&& paths.contains(path.to_str_lossy().as_ref())
-		});
-		index
-			.write(INDEX_WRITE)
-			.map_err(|err| Error::backend("git rm --cached", err))
 	}
 
 	/// Create a commit and return its object id.
