@@ -1229,6 +1229,22 @@ async fn an_agent_guard_that_did_not_start_refuses_agents_only() -> Result<()> {
 	Ok(())
 }
 
+/// A guard that reads only `tasks[]` judges a call that the model writes in the
+/// flat form, here without the agent class that the guard looks for. The
+/// control is the same request as a batch.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_batch_guard_judges_the_models_flat_task_call() -> Result<()> {
+	for args in [
+		serde_json::json!({ "context": "", "tasks": [{ "agent": "task", "task": "look around" }] }),
+		serde_json::json!({ "task": "look around" }),
+	] {
+		let journal =
+			call_from_the_model(&Workspace::new()?, &BATCH_GUARD, None, "task", args.clone()).await?;
+		assert!(journal.contains("not this agent"), "{args} was not refused:\n{journal}");
+	}
+	Ok(())
+}
+
 /// Judges the `eval` call, then is lost with its host on the call that the cell
 /// makes. It never loads again.
 static LOST_GUARD: PythonExtension = PythonExtension::new(

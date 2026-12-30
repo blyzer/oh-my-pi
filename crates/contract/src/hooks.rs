@@ -932,9 +932,10 @@ pub trait CallRules<D>: Send + Sync {
 	fn check(&self, tool: &str, args: &JsonValue) -> Result<(), D>;
 }
 
-/// The canonical arguments of a call whose tool accepts more than one shape,
-/// when they differ from `args`. Rules and hooks judge this form and the tool
-/// runs it.
+/// The canonical arguments of a call whose tool accepts more than one shape.
+/// Rules and hooks judge this form and the tool runs it. It is returned even
+/// when it equals `args`: a hook that matches text depends on the order of the
+/// fields, which equality ignores.
 fn canonical_call_args(
 	identity: &ToolIdentity,
 	origin: CallOrigin,
@@ -949,9 +950,9 @@ fn canonical_call_args(
 		CallOrigin::Model => task::ExtraChildFields::Refuse,
 		CallOrigin::Eval => task::ExtraChildFields::Keep,
 	};
-	let canonical =
-		task::canonical_args(args, extra).map_err(|error| Str::new(error.to_string()))?;
-	Ok((canonical != *args).then_some(canonical))
+	task::canonical_args(args, extra)
+		.map(Some)
+		.map_err(|error| Str::new(error.to_string()))
 }
 
 /// [`canonicalize_tool_call`] at the gate of `event`.

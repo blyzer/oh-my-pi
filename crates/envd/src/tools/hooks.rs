@@ -2943,6 +2943,91 @@ mod tests {
 		u16::try_from(<omp_contract::AgentSettledEvent as omp_contract::HookEvent>::REV).unwrap()
 	}
 
+	/// The decision of two transform hooks that both give `reply` for a `task`
+	/// call, and the arguments that each of them saw.
+	async fn composed_task_call(reply: JsonValue) -> (JsonValue, Vec<JsonValue>) {
+		let (hooks, dispatcher) = settled_factory(reply);
+		let rows = ["a", "b"].map(|extension| {
+			let mut row = settled_named(extension, 1);
+			row.event = sf!("tool_call");
+			row.phase = sf!("transform");
+			row
+		});
+		hooks
+			.policies
+			.write()
+			.insert(sf!("tool_call"), rows[0].event_policy.clone());
+		let context = ControlRequestContext {
+			connection: Arc::clone(&rows[0].identity),
+			request_id: 1,
+			invocation: Some(ControlInvocationAuthority {
+				invocation:        sf!("test"),
+				phase:             InvocationPhase::EffectsAuthorized,
+				session:           sf!("s1"),
+				turn:              None,
+				event:             Some(sf!("tool_call")),
+				call:              None,
+				device:            None,
+				effects:           Box::new([]),
+				place_kind:        sf!("host"),
+				lifecycle:         LifecyclePhase::Active,
+				roots:             Box::new([]),
+				remote:            false,
+				has_ui:            false,
+				headless:          true,
+				settings:          hooks.settings_for(&rows[0].identity),
+				secret_settings:   Box::new([]),
+				data:              None,
+				direct_filesystem: None,
+			}),
+		};
+		install_all(&hooks, rows.into());
+		let args = json!({"context": "", "tasks": [{"task": "go", "agent": "reviewer"}]});
+		let arguments = json!({"event": "tool_call", "event_rev": 1, "payload": {
+			"origin": "model",
+			"target": {"kind": "core", "name": "task", "rev": "@2", "args": args},
+			"args": args,
+		}});
+		let decision = hooks
+			.compose(&context, arguments.as_object().expect("object"))
+			.await
+			.expect("a decision");
+		let seen = dispatcher
+			.seen
+			.lock()
+			.iter()
+			.map(|callback| {
+				let payload = &callback["payload"];
+				assert_eq!(payload["args"], payload["target"]["args"], "one call, two arguments");
+				payload["args"].clone()
+			})
+			.collect();
+		(decision, seen)
+	}
+
+	/// The second hook sees the canonical arguments of a `task` call, whatever
+	/// form the first one gave them, and so does the composed decision. The
+	/// control gives them in the canonical form.
+	#[tokio::test]
+	async fn a_later_hook_sees_the_canonical_form_of_a_changed_task_call() {
+		let scout = json!({"context": "", "tasks": [{"task": "go", "agent": "scout"}]});
+		for args in [scout.clone(), json!({"task": "go", "agent": "scout"})] {
+			let (decision, seen) = composed_task_call(json!({"kind": "modify", "args": args})).await;
+			assert_eq!(seen[1], scout, "the second hook, after {args}");
+			assert_eq!(decision["patch"]["args"], scout, "the decision, after {args}");
+		}
+	}
+
+	/// A patch that leaves both forms in the call refuses it, and no later hook
+	/// is asked.
+	#[tokio::test]
+	async fn a_patch_that_mixes_the_task_forms_refuses_the_call() {
+		let (decision, seen) =
+			composed_task_call(json!({"kind": "modify", "patch": {"agent": "scout"}})).await;
+		assert_eq!(decision["kind"], "deny", "{decision}");
+		assert_eq!(seen.len(), 1);
+	}
+
 	#[tokio::test]
 	async fn no_python_rows_defers() {
 		let (hooks, dispatcher) = settled_factory(json!({"prompt": "x"}));

@@ -3,8 +3,6 @@
 //! This crate owns only the typed tool contract.  Driver composition owns
 //! child kernels, convar seeding, cfg execution, journals and filesystem views.
 
-use std::borrow::Cow;
-
 use async_stream::stream;
 use futures::Stream;
 use omp_core::{Str, sf};
@@ -13,7 +11,7 @@ use omp_tool::{
 	Abort, ArgIssue, ArgIssueKind, Constraint, Effects, Ev, IncomingParams, ParamError, Part,
 	PromptCaps, Rev, Tool, ToolSpec, ToolTerminal,
 };
-use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
+use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 pub use crate::output_schema::{OutputStatus, SchemaMode};
