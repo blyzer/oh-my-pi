@@ -15,8 +15,9 @@
 //! in it goes at the limit.
 
 use std::{
-	collections::BTreeSet,
+	collections::{BTreeMap, BTreeSet},
 	ffi::OsStr,
+	fmt::Write as _,
 	fs, io,
 	path::{Path, PathBuf},
 };
@@ -467,6 +468,9 @@ impl<'a> Cleaner<'a> {
 
 	fn pass_run(&self, run: Ulid) -> Vec<RunReport> {
 		let files = Files { runs: self.runs, run };
+		if self.is_finished(&files) {
+			return Vec::new();
+		}
 		let mut limit = None;
 		match self.examine(&files, &mut limit) {
 			Ok(reports) => reports,
@@ -485,6 +489,30 @@ impl<'a> Cleaner<'a> {
 				}]
 			},
 		}
+	}
+
+	/// Whether nothing of the run is left to delete or to report. Such a run
+	/// needs no lock and no look at its journal, so it costs a start nothing.
+	fn is_finished(&self, files: &Files<'_>) -> bool {
+		let Ok(facts) = files.facts() else {
+			return false;
+		};
+		let released = facts.lines.iter().rev().find_map(|line| match line {
+			RetentionLine::Released { objects, .. } => Some(
+				objects
+					.iter()
+					.all(|line| matches!(line.object, ObjectState::Deleted { .. })),
+			),
+			_ => None,
+		});
+		let done = match facts.quarantine {
+			Quarantine::Active(_) => false,
+			Quarantine::Purged => true,
+			Quarantine::None | Quarantine::Repaired => {
+				self.expired(facts.limit()) && (facts.record.is_err() || released == Some(true))
+			},
+		};
+		done && facts.damaged == 0 && files.objects().is_ok_and(|found| found.objects == 0)
 	}
 
 	const fn expired(&self, limit: Option<ReleaseLimit>) -> bool {
@@ -751,8 +779,10 @@ impl<'a> Cleaner<'a> {
 			Err(error) => return Err(error),
 		};
 		let mut runs = Vec::new();
+		let mut checked = Checked::read(self.runs);
 		for entry in entries {
-			let name = entry?.file_name();
+			let entry = entry?;
+			let name = entry.file_name();
 			let Some(run) = name
 				.to_str()
 				.and_then(|name| name.strip_suffix(".oms"))
@@ -761,13 +791,24 @@ impl<'a> Cleaner<'a> {
 				continue;
 			};
 			let files = Files { runs: self.runs, run };
-			if self.expired(files.facts().ok().and_then(|facts| facts.limit()))
-				&& runlog::RunLog::read(files.path(crate::FILE_EXTENSION))
-					.is_ok_and(|records| records.iter().any(crate::failure::is_legacy))
-			{
+			let len = entry.metadata()?.len();
+			let legacy = match checked.get(run, len) {
+				Some(legacy) => legacy,
+				None if self.expired(files.facts().ok().and_then(|facts| facts.limit())) => {
+					let Ok(records) = runlog::RunLog::read(files.path(crate::FILE_EXTENSION)) else {
+						continue;
+					};
+					let legacy = records.iter().any(crate::failure::is_legacy);
+					checked.set(run, len, legacy);
+					legacy
+				},
+				None => false,
+			};
+			if legacy {
 				runs.push(run);
 			}
 		}
+		checked.save(self.runs);
 		runs.sort_unstable();
 		Ok(runs)
 	}
@@ -797,13 +838,19 @@ impl<'a> Cleaner<'a> {
 		if !files.exist()? {
 			return Err(CleanupError::UnknownRun);
 		}
-		let _lock = if apply {
-			Some(files.lock()?)
-		} else if Journal::is_live(files.path(crate::FILE_EXTENSION)).map_err(CleanupError::Lock)? {
-			return Err(CleanupError::InFlight);
-		} else {
-			None
-		};
+		let _lock = crate::patiently(
+			|| {
+				if apply {
+					return files.lock().map(Some);
+				}
+				match Journal::is_live(files.path(crate::FILE_EXTENSION)) {
+					Ok(true) => Err(CleanupError::InFlight),
+					Ok(false) => Ok(None),
+					Err(error) => Err(CleanupError::Lock(error)),
+				}
+			},
+			|error| matches!(error, CleanupError::InFlight),
+		)?;
 		let facts = files.facts()?;
 		let limit = facts.limit().ok_or(CleanupError::Unsupported)?;
 		let state = files.state(facts.record.as_ref().ok())?;
@@ -928,6 +975,64 @@ impl Removal {
 
 const fn time_of(entry: EntryId) -> u64 {
 	entry.as_ulid().timestamp_ms()
+}
+
+/// Which journals past their limit were read, and whether they hold text of an
+/// older omp. A journal only grows, so the answer holds while its length does.
+/// This only spares work: without the file every journal is read again.
+#[derive(Default)]
+struct Checked {
+	runs:    BTreeMap<Ulid, (u64, bool)>,
+	changed: bool,
+}
+
+impl Checked {
+	const FILE: &str = "checked-journals";
+
+	fn read(runs: &Path) -> Self {
+		let text = fs::read_to_string(runs.join(Self::FILE)).unwrap_or_default();
+		let line = |line: &str| {
+			let mut parts = line.split(' ');
+			let run = parts.next()?.parse::<Ulid>().ok()?;
+			let len = parts.next()?.parse::<u64>().ok()?;
+			let legacy = parts.next()?.parse::<bool>().ok()?;
+			parts.next().is_none().then_some((run, (len, legacy)))
+		};
+		Self { runs: text.lines().filter_map(line).collect(), changed: false }
+	}
+
+	fn get(&self, run: Ulid, len: u64) -> Option<bool> {
+		self
+			.runs
+			.get(&run)
+			.filter(|(checked, _)| *checked == len)
+			.map(|(_, legacy)| *legacy)
+	}
+
+	fn set(&mut self, run: Ulid, len: u64, legacy: bool) {
+		self.runs.insert(run, (len, legacy));
+		self.changed = true;
+	}
+
+	/// Replaces the file whole. A failure costs the next start the same reads.
+	fn save(&self, runs: &Path) {
+		if !self.changed {
+			return;
+		}
+		let mut text = String::new();
+		for (run, (len, legacy)) in &self.runs {
+			let _ = writeln!(text, "{run} {len} {legacy}");
+		}
+		let staging = runs.join(format!("{}.{}", Self::FILE, std::process::id()));
+		let written = fs::OpenOptions::new()
+			.write(true)
+			.create_new(true)
+			.open(&staging)
+			.and_then(|mut file| io::Write::write_all(&mut file, text.as_bytes()));
+		if written.is_err() || fs::rename(&staging, runs.join(Self::FILE)).is_err() {
+			let _ = fs::remove_file(&staging);
+		}
+	}
 }
 
 /// What the files beside the journal say.

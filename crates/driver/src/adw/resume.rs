@@ -188,7 +188,8 @@ where
 		}
 	}
 
-	let (log, locked) = RunLog::open(&journal, &start.workflow_digest)
+	let (log, locked) = open_log(&journal, &start.workflow_digest)
+		.await
 		.map_err(|source| ResumeError::Journal { path: journal.clone(), source })?;
 	let exit = resume_from_log(&definition, start.max_attempts, &host, cancel, log, &locked).await?;
 	let cancelled = if matches!(exit.status, RunStatus::Cancelled) {
@@ -199,6 +200,23 @@ where
 		None
 	};
 	Ok(ResumeOutcome::Resumed { workflow: start.workflow.clone(), journal, exit, cancelled })
+}
+
+/// Opens and locks the journal. A cleanup pass of any omp that starts holds the
+/// lock while it reads the journal, so a held lock gets a moment.
+pub(super) async fn open_log(
+	journal: &Path,
+	digest: &str,
+) -> Result<(RunLog, Vec<RunRecord>), RunLogError> {
+	let began = std::time::Instant::now();
+	loop {
+		match RunLog::open(journal, digest) {
+			Err(error) if error.is_locked() && began.elapsed() < omp_journal::LOCK_PATIENCE => {
+				tokio::time::sleep(omp_journal::LOCK_POLL).await;
+			},
+			opened => return opened,
+		}
+	}
 }
 
 fn written_by_newer(runs: &std::path::Path, run: omp_core::Ulid) -> bool {

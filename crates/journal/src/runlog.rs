@@ -710,6 +710,14 @@ pub struct RunLog {
 	records:    Vec<RunRecord>,
 }
 
+impl RunLogError {
+	/// Whether another process, or another part of this one, holds the journal.
+	#[must_use]
+	pub const fn is_locked(&self) -> bool {
+		matches!(self, Self::Journal(error) if error.is_locked())
+	}
+}
+
 impl RunLog {
 	/// Creates a run journal at `path` holding the genesis and `start`.
 	///

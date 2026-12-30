@@ -900,3 +900,22 @@ async fn a_stored_text_comes_with_the_limit_of_its_protection() {
 		assert_eq!(shown.contains("also in another run"), stored, "{shown}");
 	}
 }
+
+/// The pass of an omp that starts elsewhere holds the lock for a moment only.
+#[tokio::test]
+async fn a_resume_waits_briefly_for_a_held_lock() {
+	let world = World::one_phase();
+	let held = world.create();
+	let release = tokio::spawn(async move {
+		tokio::time::sleep(Duration::from_millis(200)).await;
+		drop(held);
+	});
+	let digest = world.definition.digest();
+	let held = super::resume::open_log(&world.journal(), digest)
+		.await
+		.expect("the lock came free");
+	release.await.expect("release");
+	let refused = super::resume::open_log(&world.journal(), digest).await;
+	assert!(refused.is_err_and(|error| error.is_locked()), "control: a run in flight stays locked");
+	drop(held);
+}

@@ -111,7 +111,9 @@ verification gates lies unencrypted and without a limit in the state directory o
 Every start of `omp` deletes the stored evidence of ADW runs whose limit has
 passed, and a process that keeps running does it at least once a day. It prints
 what it deleted, how late, and what it could not delete; the daily pass writes
-that to the log. A pass never stops the command or changes its exit status.
+that to the log. A pass never stops the command or changes its exit status. The command waits a quarter of a second for
+it at most; a longer pass goes on beside the command and writes to the log. `omp adw resume` and the `evidence`
+commands try for two seconds when a pass holds the journal that they need.
 `omp adw evidence repair <run>` ends the quarantine of a run whose journal can be
 read again, `purge <run>` deletes its evidence now, and `shorten <run> --days <n>`
 keeps it for fewer days. The last two need a terminal and the typed run id;

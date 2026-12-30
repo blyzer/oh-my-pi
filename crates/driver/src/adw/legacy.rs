@@ -93,7 +93,10 @@ pub struct Counts {
 pub fn plan(runs: &Path, run: Ulid, config: &EvidenceConfig) -> Result<Plan, LegacyError> {
 	Cleaner::new(runs, (config.clock)()).may_rewrite(run)?;
 	let path = runs.join(format!("{run}.{}", omp_journal::FILE_EXTENSION));
-	let rewrite = Rewrite::open(&path)?;
+	let rewrite = omp_journal::patiently(
+		|| Rewrite::open(&path),
+		|error| matches!(error, RewriteError::Journal(error) if error.is_locked()),
+	)?;
 	let (run_start, dispatch) = rewrite.anchors();
 	let run_start = run_start.ok_or(LegacyError::NoStart)?;
 	let start = dispatch.map_or(RetentionStart::RunStart(run_start), RetentionStart::Dispatch);

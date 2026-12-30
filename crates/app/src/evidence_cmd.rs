@@ -51,6 +51,27 @@ fn clock() -> Option<u64> {
 	u64::try_from(elapsed.as_millis()).ok()
 }
 
+/// How long a command waits for the pass of its start. A longer pass goes on
+/// beside the command and writes its lines to the log.
+const START_WAIT: Duration = Duration::from_millis(250);
+
+/// Runs `pass` on a thread of its own and gives its lines when it ends within
+/// `wait`. The process does not wait for the thread when it exits: a pass that
+/// is cut off is like a crash, and the next start goes on with it.
+async fn first_pass(wait: Duration, pass: impl FnOnce() -> Vec<Str> + Send + 'static) -> Vec<Str> {
+	let (done, found) = tokio::sync::oneshot::channel();
+	std::thread::spawn(move || {
+		for line in done.send(pass()).err().into_iter().flatten() {
+			tracing::warn!(target: "omp::adw::evidence", "{line}");
+		}
+	});
+	tokio::time::timeout(wait, found)
+		.await
+		.ok()
+		.and_then(Result::ok)
+		.unwrap_or_default()
+}
+
 /// Runs the pass of this start and keeps a daily one going in the background.
 pub async fn at_start() {
 	let Ok(data_dir) = omp_core::dirs::data_dir(None) else {
@@ -58,8 +79,7 @@ pub async fn at_start() {
 	};
 	let runs = omp_envd::tool_url::runs_dir(&data_dir);
 	let first = runs.clone();
-	let found = tokio::task::spawn_blocking(move || pass_lines(&first, clock())).await;
-	for line in found.unwrap_or_default() {
+	for line in first_pass(START_WAIT, move || pass_lines(&first, clock())).await {
 		eprintln!("{line}");
 	}
 	tokio::spawn(daily(clock().unwrap_or(0), clock, move || {
@@ -740,6 +760,22 @@ mod tests {
 		assert!(ask(&purge(run, false), true, &id).0, "control: the run id purges it");
 		assert!(quarantine.exists());
 		assert!(pass_lines(runs.path(), now).is_empty());
+	}
+
+	#[tokio::test]
+	async fn a_command_does_not_wait_for_a_long_pass() {
+		let line = || vec![Str::new_static("line")];
+		assert_eq!(first_pass(Duration::from_secs(60), line).await, line(), "control");
+		let (release, held) = std::sync::mpsc::channel::<()>();
+		let long = move || {
+			let _ = held.recv();
+			line()
+		};
+		let found =
+			tokio::time::timeout(Duration::from_secs(30), first_pass(Duration::from_millis(20), long))
+				.await;
+		assert_eq!(found, Ok(Vec::new()));
+		drop(release);
 	}
 
 	#[test]

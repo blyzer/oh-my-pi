@@ -26,6 +26,7 @@ use std::{
 	fs::{self, File, OpenOptions},
 	io::{self, BufRead, BufReader, Write as _},
 	path::{Path, PathBuf},
+	time::{Duration, Instant},
 };
 
 pub use chain::{abandoned, live_chain};
@@ -107,6 +108,41 @@ pub fn secure_directory(path: &Path) -> io::Result<()> {
 	#[cfg(unix)]
 	fchmod_dir_private_no_follow(path)?;
 	Ok(())
+}
+
+/// How long a resume or an act of a person tries to get the lock of a journal.
+/// A cleanup pass of another omp holds it while it reads that journal.
+pub const LOCK_PATIENCE: Duration = Duration::from_secs(2);
+/// The time between two tries.
+pub const LOCK_POLL: Duration = Duration::from_millis(20);
+
+/// Repeats `attempt` while its error is `locked`, for [`LOCK_PATIENCE`] at
+/// most. It blocks the thread.
+///
+/// # Errors
+///
+/// The last error of `attempt`.
+pub fn patiently<T, E>(
+	mut attempt: impl FnMut() -> Result<T, E>,
+	locked: impl Fn(&E) -> bool,
+) -> Result<T, E> {
+	let began = Instant::now();
+	loop {
+		match attempt() {
+			Err(error) if locked(&error) && began.elapsed() < LOCK_PATIENCE => {
+				std::thread::sleep(LOCK_POLL);
+			},
+			done => return done,
+		}
+	}
+}
+
+impl JournalError {
+	/// Whether another process, or another part of this one, holds the journal.
+	#[must_use]
+	pub const fn is_locked(&self) -> bool {
+		matches!(self, Self::Locked { .. } | Self::NamespaceLocked { .. })
+	}
 }
 
 /// The invocation principal a session is named by: the lowercase hex SHA-256

@@ -713,3 +713,63 @@ fn a_linked_runs_directory_is_not_cleaned() {
 	run.pass(run.limit);
 	assert_eq!(run.objects(), 0, "control: under its own name it is");
 }
+
+/// A run with nothing left is not looked at again: neither its journal nor its
+/// lock.
+#[test]
+fn a_finished_run_costs_the_next_pass_nothing() {
+	let run = Stored::new();
+	run.break_journal();
+	assert_eq!(
+		run.pass(run.limit - 1).len(),
+		1,
+		"control: a journal of a run with evidence is read"
+	);
+
+	let run = Stored::new();
+	assert!(matches!(run.pass(run.limit)[0].finding, Finding::Released { .. }));
+	run.break_journal();
+	let before = run.bytes();
+	assert!(run.pass(run.limit + 1).is_empty(), "its journal is not read again");
+	assert_eq!(run.bytes(), before);
+}
+
+/// A journal past its limit is read once for text of an older omp.
+#[test]
+fn an_old_journal_is_searched_once() {
+	let run = Stored::new();
+	let settle = serde_json::from_value(serde_json::json!({
+		"phase": "p", "attempt": 1, "status": "rejected", "feedback": "text of a judge",
+	}))
+	.expect("settle");
+	let (mut log, _) = RunLog::open(run.path("oms"), "d").expect("open");
+	log.append(&RunRecord::Settle(settle)).expect("append");
+	drop(log);
+	let legacy = |now| run.at(now).legacy_runs().expect("runs");
+	assert_eq!(legacy(run.limit - 1), [], "control: nothing before the limit");
+	assert_eq!(legacy(run.limit), [run.run]);
+	let len = fs::metadata(run.path("oms")).expect("journal").len();
+	fs::write(run.path("oms"), vec![b'x'; usize::try_from(len).expect("length")]).expect("garbage");
+	assert_eq!(legacy(run.limit), [run.run], "the answer is known");
+	fs::write(run.path("oms"), b"shorter").expect("garbage");
+	assert_eq!(legacy(run.limit), [], "control: another length is read again");
+}
+
+/// A person's command waits for a lock that a pass holds for a moment.
+#[test]
+fn an_act_waits_briefly_for_a_held_lock() {
+	let run = Stored::new();
+	std::thread::scope(|scope| {
+		let lock = run.files().lock().expect("lock");
+		assert!(matches!(run.files().lock(), Err(CleanupError::InFlight)), "control: it is held");
+		scope.spawn(move || {
+			std::thread::sleep(Duration::from_millis(200));
+			drop(lock);
+		});
+		let report = run
+			.at(run.limit - 1)
+			.act(run.run, Action::Purge, true)
+			.expect("purge");
+		assert_eq!(report.objects, 2);
+	});
+}
