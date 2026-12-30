@@ -241,3 +241,49 @@ impl Drop for GitHold {
 		let _ = fs::remove_dir_all(&self.top);
 	}
 }
+
+#[cfg(all(test, unix))]
+mod tests {
+	use super::*;
+
+	fn git(directory: &Path, arguments: &[&str]) {
+		let done = std::process::Command::new("git")
+			.args(["-c", "user.name=a", "-c", "user.email=a@b.c"])
+			.args(arguments)
+			.current_dir(directory)
+			.env("GIT_CONFIG_GLOBAL", "/dev/null")
+			.env("GIT_CONFIG_NOSYSTEM", "1")
+			.output()
+			.expect("git");
+		assert!(done.status.success(), "git {arguments:?}: {done:?}");
+	}
+
+	/// One phase at a time commits, only in the granted repository, and always
+	/// in a new directory.
+	#[test]
+	fn a_hold_is_for_one_phase_and_the_granted_repository() {
+		let base = tempfile::tempdir().expect("base");
+		let base = fs::canonicalize(base.path()).expect("canonical");
+		let (root, other, state) = (base.join("project"), base.join("other"), base.join("state"));
+		for directory in [&root, &other, &state] {
+			fs::create_dir_all(directory).expect("directory");
+		}
+		git(&root, &["init", "-q"]);
+		git(&other, &["init", "-q"]);
+		let granted = root.join(".git");
+		let first = GitHold::take(&root, &granted, &state).expect("hold");
+		let directory = first.directory();
+		assert!(directory.join("HEAD").is_file());
+		assert!(matches!(GitHold::take(&root, &granted, &state), Err(GitPlaceError::Busy)));
+		drop(first);
+		assert!(!directory.exists());
+		let next = GitHold::take(&root, &granted, &state).expect("hold");
+		assert_ne!(next.directory(), directory);
+		drop(next);
+
+		fs::rename(&granted, base.join("kept")).expect("move");
+		fs::write(&granted, format!("gitdir: {}\n", other.join(".git").display())).expect("pointer");
+		let refused = GitHold::take(&root, &granted, &state);
+		assert!(matches!(refused, Err(GitPlaceError::Moved { .. })), "{refused:?}");
+	}
+}

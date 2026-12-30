@@ -1012,7 +1012,6 @@ async fn live_bubblewrap_a_phase_commits_and_nothing_of_it_writes_in_the_reposit
 				.await;
 			assert_eq!(all_bytes(&dot), before, "{case}: {started}");
 		}
-		session.environment.exec_host().end_all().await;
 		let count = || user_git(ws, &["rev-list", "--count", "HEAD"]);
 		assert_eq!(count(), "1", "{case}: omp imports, not the phase");
 		if let Some(private) = &private {

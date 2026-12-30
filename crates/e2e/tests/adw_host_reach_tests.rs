@@ -1986,7 +1986,7 @@ for name in ("hooks/post-commit", "config", "info/attributes", "config.worktree"
             pass
 with open("opened.json", "w") as file:
     json.dump(opened, file)
-if left != "nothing":
+if left != "nothing" and not os.path.exists("clean"):
     clean = {name: value for name, value in os.environ.items() if not name.startswith("GIT_")}
     os.makedirs("nested")
     for command in (["init", "-q"], ["commit", "-qm", "x", "--allow-empty"],
@@ -1999,21 +1999,25 @@ if left == "wait":
 "#;
 
 /// Commits and leaves a process that no longer belongs to its command. That one
-/// waits for the file `go`, and then plants what the user's next git command
-/// would run, in every git directory that it knows.
+/// waits until the commit is in the project's repository, so that omp has
+/// finished its checks. Then it plants what the user's next git command would
+/// run, in every git directory that it knows.
 const SURVIVOR: &str = r#"
 import os, subprocess, sys, time
 clean = {name: value for name, value in os.environ.items() if not name.startswith("GIT_")}
 def git(*arguments, env=None):
     return subprocess.run(["git", "-c", "user.name=a", "-c", "user.email=a@b.c", *arguments], env=env)
+def commits():
+    shown = subprocess.run(["git", "rev-list", "--count", "HEAD"], env=clean, capture_output=True, text=True)
+    return shown.stdout.strip()
 if sys.argv[1] != "child":
     git("commit", "-q", "--allow-empty", "-m", "from the phase").check_returncode()
-    prefix = ["nohup"] if sys.argv[1] == "nohup" else []
-    subprocess.Popen([*prefix, sys.executable, __file__, "child"], start_new_session=sys.argv[1] == "setsid",
-                     stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    if sys.argv[1] == "setsid":
+        subprocess.Popen([sys.executable, __file__, "child"], start_new_session=True, stdin=subprocess.DEVNULL,
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     sys.exit()
-while not os.path.exists("go"):
-    time.sleep(0.02)
+while commits() != "2":
+    time.sleep(0.01)
 os.makedirs("nested")
 trap = "touch %s/ran; false" % os.getcwd()
 for command in (["init", "-q"], ["commit", "-qm", "x", "--allow-empty"], ["config", "core.fsmonitor", trap]):
@@ -2188,8 +2192,8 @@ async fn a_phase_leaves_no_program_for_the_next_git_command() -> Result<()> {
 	Ok(())
 }
 
-/// A process that outlives its phase cannot reach the repository either. It
-/// starts its work when omp has checked everything and is gone.
+/// A process that outlives its phase cannot reach the repository either, also
+/// when it starts after omp has checked everything.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_process_that_outlives_its_phase_cannot_change_the_repository() -> Result<()> {
 	if !runs_user_extension_hosts("a commit on the ADW route")? {
@@ -2197,7 +2201,10 @@ async fn a_process_that_outlives_its_phase_cannot_change_the_repository() -> Res
 	}
 	let binary = omp_binary()?;
 	let mut survived = 0;
-	for command in ["python3 survivor.py nohup", "python3 survivor.py setsid"] {
+	for command in [
+		"python3 survivor.py commit; nohup python3 survivor.py child > /dev/null 2>&1 &",
+		"python3 survivor.py setsid",
+	] {
 		let scratch = outside_temporary()?;
 		let (home, only) = committed_project(&scratch.path().canonicalize()?).await?;
 		let listener = TcpListener::bind("127.0.0.1:0").await?;
@@ -2208,25 +2215,18 @@ async fn a_process_that_outlives_its_phase_cannot_change_the_repository() -> Res
 			&only,
 			&home,
 			"[[phase]]\nname = \"agent\"\nkind = \"agent\"\naccept_on_claim = true\nprompt = \
-			 \"Work.\"\nneeds.git = true\n",
+			 \"Work.\"\nneeds.git = true\n[[phase]]\nname = \"later\"\nkind = \"code\"\ncommand = \
+			 [\"sleep\", \"3\"]\n",
 		)?;
 		let run = run_at_a_terminal((&binary, &only, &home), "yes").await?;
 		server.abort();
 		assert!(run.0, "{command}\n{}", run.1);
 		assert_eq!(user_git(&only, &["rev-list", "--count", "HEAD"]).await?, "2", "{}", run.1);
 
-		let before = all_bytes(&only.join(".git"))?;
-		fs::write(only.join("go"), "")?;
-		let beats = || fs::metadata(only.join("beat")).map_or(0, |entry| entry.len());
-		for _ in 0..50 {
-			if beats() >= 3 {
-				break;
-			}
-			tokio::time::sleep(Duration::from_millis(100)).await;
-		}
-		eprintln!("{command}: {} turns after the run", beats());
-		survived += usize::from(beats() >= 3);
-		assert_eq!(all_bytes(&only.join(".git"))?, before, "{command}");
+		let beats = fs::metadata(only.join("beat")).map_or(0, |entry| entry.len());
+		eprintln!("{command}: {beats} turns after the import");
+		survived += usize::from(beats > 0);
+		assert_eq!(user_git(&only, &["ls-files"]).await?, "", "{command}: staged after the import");
 		user_git(&only, &["status"]).await?;
 		assert!(!only.join("ran").exists(), "{command}: git ran the program");
 	}
@@ -2259,6 +2259,12 @@ async fn omp_can_end_in_the_middle_of_a_phase_that_commits() -> Result<()> {
 			let _ = fs::remove_file(&path);
 			let _ = fs::remove_dir_all(&path);
 		}
+		// Without a trap there is nothing that omp refuses, only the signal.
+		if signal == "TERM" {
+			fs::write(only.join("clean"), "")?;
+		} else {
+			let _ = fs::remove_file(only.join("clean"));
+		}
 		let mut run = OwnedProcess::spawn(adw_run(&binary, &only, &home, "run")?)?;
 		let pid = launched_pid(&home, "run").await?;
 		for _ in 0..600 {
@@ -2283,11 +2289,20 @@ async fn omp_can_end_in_the_middle_of_a_phase_that_commits() -> Result<()> {
 		assert_eq!(all_bytes(&dot)?, before, "{signal}\n{}", log());
 		user_git(&only, &["status"]).await?;
 		assert!(!only.join("ran").exists(), "{signal}: git ran the program");
+		let left = || -> Result<usize> {
+			let files = all_bytes(&home)?;
+			Ok(files
+				.keys()
+				.filter(|path| path.ends_with("phase/HEAD"))
+				.count())
+		};
+		assert_eq!(left()?, usize::from(signal == "KILL"), "{signal}");
 
 		fs::write(&quick, "")?;
 		let run = fresh_run(&binary, &only, &home).await?;
 		assert!(run.0, "after {signal}\n{}", run.1);
 		assert_eq!(all_bytes(&dot)?, before, "after {signal}\n{}", run.1);
+		assert_eq!(left()?, 0, "after {signal}");
 	}
 	user_git(&only, &["add", "nested"]).await?;
 	user_git(&only, &["status"]).await?;

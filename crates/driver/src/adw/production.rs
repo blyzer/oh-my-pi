@@ -682,9 +682,8 @@ impl ProductionAdwHost {
 		let Some(hold) = hold else {
 			return result;
 		};
-		if let Some(private) = private {
-			private.exec_host().end_all().await;
-		}
+		// Ends the sandbox and what still runs in it.
+		drop(private);
 		imported(hold, cancel)
 			.await
 			.map_or(result, |refused| Ok(unstarted(refused)))
