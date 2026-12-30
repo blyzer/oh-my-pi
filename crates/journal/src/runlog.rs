@@ -125,6 +125,9 @@ pub struct GrantedPhase {
 	/// The canonical git directory that it may commit in.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub git:     Option<Str>,
+	/// Tools whose cache of this project it may write.
+	#[serde(default, skip_serializing_if = "Vec::is_empty")]
+	pub cache:   Vec<Str>,
 }
 
 /// An input version a dispatched attempt consumed.

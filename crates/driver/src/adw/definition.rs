@@ -108,7 +108,8 @@ impl WorkflowDefinition {
 	/// What one phase needs beyond the user's sandbox settings. Declaring it
 	/// grants nothing ([`crate::adw::capabilities`]).
 	pub fn needs(&self, phase: &PhaseName<str>) -> &Needs {
-		static NOTHING: Needs = Needs { write: Vec::new(), network: Vec::new(), git: false };
+		static NOTHING: Needs =
+			Needs { write: Vec::new(), network: Vec::new(), git: false, cache: Vec::new() };
 		self.needs.get(phase).unwrap_or(&NOTHING)
 	}
 
@@ -458,6 +459,16 @@ fn check_needs(
 		return Err(DefinitionError::NeedExceedsRequirement {
 			phase:    phase.clone(),
 			need:     Str::new_static("needs.git"),
+			requires: sf!("requires.write = \"{scope}\""),
+		});
+	}
+	// A cache lies in omp's state, so never in the project.
+	if let Some(tool) = needs.cache.first()
+		&& let Some(scope @ (WriteScope::ReadOnly | WriteScope::WorkspaceWrite)) = requires.write
+	{
+		return Err(DefinitionError::NeedExceedsRequirement {
+			phase:    phase.clone(),
+			need:     sf!("needs.cache `{tool}`"),
 			requires: sf!("requires.write = \"{scope}\""),
 		});
 	}
@@ -980,6 +991,22 @@ verification = { packages = ["omp-core"] }
 		}
 	}
 
+	/// A cache lies outside the project, so only a phase that may write outside
+	/// of it can declare one.
+	#[test]
+	fn a_cache_exceeds_a_phase_that_stays_in_the_project() {
+		let project = tempfile::tempdir().expect("project");
+		for (scope, loads) in [("read-only", false), ("workspace-write", false), ("unconfined", true)]
+		{
+			let needs = format!("needs.cache = [\"npm\"]\nrequires.write = \"{scope}\"");
+			let loaded = load_phase(project.path(), "code", &needs);
+			assert_eq!(loaded.is_ok(), loads, "{scope}: {loaded:?}");
+			if !loads {
+				assert!(matches!(loaded, Err(DefinitionError::NeedExceedsRequirement { .. })));
+			}
+		}
+	}
+
 	/// A commit writes, so a phase that says it only reads cannot declare one.
 	#[test]
 	fn a_commit_exceeds_a_phase_that_only_reads() {
@@ -1074,6 +1101,10 @@ verification = { packages = ["omp-core"] }
 		let project = tempfile::tempdir().expect("project");
 		for needs in [
 			"needs.docker = true",
+			"needs.cache = true",
+			"needs.cache = [\"pip\"]",
+			"needs.cache = [\"Cargo\"]",
+			"needs.cache = [\"../cargo\"]",
 			"needs.socket = [\"/var/run/docker.sock\"]",
 			"needs.read = [\"~/.ssh\"]",
 			"needs.sandbox = \"off\"",

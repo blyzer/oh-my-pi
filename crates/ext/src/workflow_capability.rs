@@ -37,6 +37,9 @@ pub struct PhaseCapabilities {
 	/// The canonical git directory that it may commit in.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub git:     Option<PathBuf>,
+	/// Tools whose cache of this project it may write.
+	#[serde(default, skip_serializing_if = "Vec::is_empty")]
+	pub cache:   Vec<Str>,
 }
 
 /// One `[[workflow_capability]]` row of the local grant file.
@@ -133,12 +136,14 @@ mod tests {
 				write:   vec!["/work/dist".into()],
 				network: Vec::new(),
 				git:     None,
+				cache:   Vec::new(),
 			},
 			PhaseCapabilities {
 				phase:   Str::new_static("publish"),
 				write:   Vec::new(),
 				network: vec![Str::new_static("registry.npmjs.org:443")],
 				git:     None,
+				cache:   Vec::new(),
 			},
 		]
 	}

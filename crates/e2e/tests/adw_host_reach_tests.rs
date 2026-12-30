@@ -2122,3 +2122,105 @@ async fn a_phase_leaves_no_program_for_the_next_git_command() -> Result<()> {
 	}
 	Ok(())
 }
+
+/// Adds one line to each cache that its variables name, and tries the caches
+/// of the user.
+const CACHES: &str = r#"
+import json, os
+report = {"seen": {}, "user": []}
+for name in ("CARGO_HOME", "npm_config_cache", "NPM_CONFIG_CACHE"):
+    path = os.path.join(os.environ[name], "used")
+    with open(path, "a") as file:
+        file.write("x")
+    report["seen"][name] = [os.environ[name], open(path).read()]
+for name in (".cargo", ".npm"):
+    try:
+        with open(os.path.join(os.path.expanduser("~"), name, "used"), "w") as file:
+            file.write("x")
+        report["user"].append(name)
+    except OSError:
+        pass
+with open("caches.json", "w") as file:
+    json.dump(report, file)
+"#;
+
+/// What [`CACHES`] found.
+#[derive(Deserialize)]
+struct CacheReport {
+	seen: BTreeMap<String, (PathBuf, String)>,
+	user: Vec<String>,
+}
+
+/// `needs.cache` gives a tool a directory that lasts from run to run and
+/// belongs to one project. The user's own caches stay closed, and a refused
+/// write there names the key.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_phase_keeps_a_cache_of_its_project_and_not_the_users() -> Result<()> {
+	if !runs_user_extension_hosts("tool caches on the ADW route")? {
+		return Ok(());
+	}
+	let binary = omp_binary()?;
+	let scratch = outside_temporary()?;
+	let root = scratch.path().canonicalize()?;
+	let home = root.join("home");
+	configure(&home, "", 9)?;
+	for name in [".cargo", ".npm"] {
+		fs::create_dir_all(home.join(name))?;
+	}
+
+	let only = root.join("only");
+	let write = "import os; open(os.path.expanduser('~/.npm/used'), 'w')";
+	let plain = |code: &str, needs: &str| {
+		format!(
+			"[[phase]]\nname = \"build\"\nkind = \"code\"\ncommand = {}\n{needs}",
+			json!(["python3", "-c", code])
+		)
+	};
+	project(&only, &home, &plain(write, ""))?;
+	let run = fresh_run(&binary, &only, &home).await?;
+	assert!(!run.0, "{}", run.1);
+	assert!(unwrapped(&run.1).contains(&unwrapped("needs.cache = [\"npm\"]")), "{}", run.1);
+
+	let workflow = plain(CACHES, "needs.cache = [\"cargo\", \"npm\"]\n");
+	let mut found = Vec::new();
+	for name in ["only", "other"] {
+		let project_root = root.join(name);
+		project(&project_root, &home, &workflow)?;
+		let run = fresh_run(&binary, &project_root, &home).await?;
+		assert!(!run.0 && run.1.contains("terminal"), "nobody approved {name}\n{}", run.1);
+		let runs = home.join("data/adw/runs");
+		if runs.exists() {
+			fs::remove_dir_all(runs)?;
+		}
+		let places = (binary.as_path(), project_root.as_path(), home.as_path());
+		let (accepted, shown) = run_at_a_terminal(places, "yes").await?;
+		assert!(accepted, "{name}\n{shown}");
+		assert!(shown.contains("may keep a cache for cargo"), "{shown}");
+		let Some(RunRecord::Start(start)) = records(&home)?.into_iter().next() else {
+			panic!("the journal starts with something else");
+		};
+		assert_eq!(start.capabilities[0].cache, ["cargo", "npm"]);
+		let (accepted, log) = fresh_run(&binary, &project_root, &home).await?;
+		assert!(accepted, "{name}\n{log}");
+		let report: CacheReport =
+			serde_json::from_slice(&fs::read(project_root.join("caches.json"))?)?;
+		assert_eq!(report.user, [""; 0], "{name}: the user's own cache");
+		let (cargo, npm) = (&report.seen["CARGO_HOME"], &report.seen["npm_config_cache"]);
+		assert_eq!(cargo.1, "xx", "{name}: the second run finds the first");
+		assert_eq!(npm.0, report.seen["NPM_CONFIG_CACHE"].0);
+		for path in [&cargo.0, &npm.0] {
+			assert!(path.starts_with(home.join("data/projects")), "{}", path.display());
+		}
+		assert_ne!(cargo.0, npm.0);
+		found.extend([cargo.0.clone(), npm.0.clone()]);
+	}
+	assert_eq!(
+		found
+			.iter()
+			.collect::<std::collections::BTreeSet<_>>()
+			.len(),
+		4,
+		"{found:?}"
+	);
+	Ok(())
+}

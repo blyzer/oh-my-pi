@@ -152,6 +152,7 @@ fn one_answer_covers_the_whole_workflow() {
 			write:   vec![tree.work().join("dist")],
 			network: Vec::new(),
 			git:     None,
+			cache:   Vec::new(),
 		},
 		PhaseCapabilities {
 			phase:   Str::new_static("publish"),
@@ -161,6 +162,7 @@ fn one_answer_covers_the_whole_workflow() {
 				Str::new_static("auth.npmjs.org:8443"),
 			],
 			git:     None,
+			cache:   Vec::new(),
 		},
 	]);
 	// No terminal, and none is needed any more.
@@ -545,7 +547,7 @@ fn a_commit_is_granted_in_one_repository() {
 	assert_eq!(tree.authorize(&definition, None).expect("stored"), granted);
 	assert_eq!(from_record(&recorded(&granted)), granted, "the journal keeps all of it");
 	assert!(
-		sandbox_grant(&granted[0], None).is_empty(),
+		sandbox_grant(&granted[0], None, Path::new("/caches")).is_empty(),
 		"nothing opens without a hold on the repository"
 	);
 
@@ -624,4 +626,74 @@ fn a_repository_among_omps_own_files_is_not_granted() {
 			.contains("no workflow can be granted it"),
 		"{refused:?}"
 	);
+}
+
+/// A cache is asked for by name and kept by name; its directory is omp's own
+/// choice, and the tool learns it from its variable.
+#[test]
+fn a_cache_is_granted_by_name_in_a_directory_that_omp_chooses() {
+	let tree = Tree::new();
+	let definition = tree.write(
+		"[[phase]]\nname = \"build\"\nkind = \"code\"\ncommand = [\"true\"]\nneeds.cache = 		 \
+		 [\"cargo\", \"npm\", \"cargo\"]\n",
+	);
+	let places = tree.places();
+	assert_eq!(refusals(tree.authorize(&definition, None)).len(), 1);
+	let granted = Preflight { definition: &definition, places: &places }
+		.authorize(Some(|question: &str| {
+			for tool in ["cargo", "npm"] {
+				let line = format!("may keep a cache for {tool}, for this project alone");
+				assert_eq!(question.matches(&line).count(), 1, "{question}");
+			}
+			assert!(!question.contains("needs nothing"), "{question}");
+			Ok(true)
+		}))
+		.expect("granted");
+	assert_eq!(granted[0].cache, ["cargo", "npm"]);
+	assert_eq!(tree.authorize(&definition, None).expect("stored"), granted);
+	assert_eq!(from_record(&recorded(&granted)), granted, "the journal keeps all of it");
+
+	let grant = sandbox_grant(&granted[0], None, Path::new("/caches"));
+	assert_eq!(grant.write, [PathBuf::from("/caches/cargo"), PathBuf::from("/caches/npm")]);
+	let variables = grant
+		.env
+		.iter()
+		.map(|(name, value)| (name.as_str(), value.as_str()))
+		.collect::<Vec<_>>();
+	assert_eq!(variables, [
+		("CARGO_HOME", "/caches/cargo"),
+		("npm_config_cache", "/caches/npm"),
+		("NPM_CONFIG_CACHE", "/caches/npm"),
+	]);
+	// A name that no workflow file can hold opens nothing.
+	let forged = PhaseCapabilities {
+		cache: vec![Str::new_static("../../ext"), Str::new_static("pip")],
+		..PhaseCapabilities::default()
+	};
+	assert!(sandbox_grant(&forged, None, Path::new("/caches")).is_empty());
+}
+
+/// The user's own cache stays closed: what a phase wrote there, the user's
+/// builds would run. The refusal names the key that gives the phase another.
+#[test]
+fn a_refused_write_to_the_users_cache_names_its_key() {
+	let tree = Tree::new();
+	// SAFETY: nextest isolates tests by process; nothing else reads this.
+	unsafe {
+		std::env::remove_var("CARGO_HOME");
+	}
+	let key = |path: &str| tree.places().write_key(&tree.home.join(path));
+	for exists in [false, true] {
+		if exists {
+			fs::create_dir_all(tree.home.join(".cargo/registry")).expect("directory");
+			fs::create_dir_all(tree.home.join(".npm/_cacache")).expect("directory");
+		}
+		let cargo = key(".cargo/registry/x");
+		if exists {
+			assert_eq!(cargo.as_deref(), Some("needs.cache = [\"cargo\"]"));
+			assert_eq!(key(".npm/_cacache/x").as_deref(), Some("needs.cache = [\"npm\"]"));
+		}
+		assert_eq!(key(".npm").as_deref(), Some("needs.cache = [\"npm\"]"), "exists {exists}");
+		assert_eq!(key(".npmrc"), None, "exists {exists}");
+	}
 }

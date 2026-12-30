@@ -27,13 +27,63 @@ pub struct Needs {
 	/// stay closed, and it gives no network and no credentials.
 	#[serde(default)]
 	pub git:     bool,
+	/// Tools that keep their downloads for the next run. Each gets a directory
+	/// of this project alone, never the one of the user.
+	#[serde(default)]
+	pub cache:   Vec<ToolCache>,
 }
 
 impl Needs {
 	/// Whether nothing is asked for.
 	#[inline]
 	pub const fn is_empty(&self) -> bool {
-		self.write.is_empty() && self.network.is_empty() && !self.git
+		self.write.is_empty() && self.network.is_empty() && !self.git && self.cache.is_empty()
+	}
+}
+
+/// A tool that `needs.cache` can name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ToolCache {
+	/// The registries and sources of Cargo.
+	Cargo,
+	/// The package cache of npm.
+	Npm,
+}
+
+impl ToolCache {
+	/// Every tool with a cache.
+	pub const ALL: [Self; 2] = [Self::Cargo, Self::Npm];
+
+	/// The tool's name in a workflow file, which is also that of its directory.
+	#[must_use]
+	pub const fn name(self) -> &'static str {
+		match self {
+			Self::Cargo => "cargo",
+			Self::Npm => "npm",
+		}
+	}
+
+	/// The tool with the exact name `name`.
+	#[must_use]
+	pub fn named(name: &str) -> Option<Self> {
+		Self::ALL.into_iter().find(|tool| tool.name() == name)
+	}
+
+	/// The environment variables that tell the tool where its cache is. npm
+	/// ignores the case of a name, so the user's own spelling must not remain.
+	#[must_use]
+	pub const fn variables(self) -> &'static [&'static str] {
+		match self {
+			Self::Cargo => &["CARGO_HOME"],
+			Self::Npm => &["npm_config_cache", "NPM_CONFIG_CACHE"],
+		}
+	}
+}
+
+impl fmt::Display for ToolCache {
+	fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+		formatter.write_str(self.name())
 	}
 }
 
@@ -142,6 +192,23 @@ impl<'de> Deserialize<'de> for Endpoint {
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[test]
+	fn a_cache_is_read_by_the_name_it_is_written_with() {
+		use serde::de::{IntoDeserializer, value};
+
+		let read = |name: &str| {
+			let text: value::StrDeserializer<'_, value::Error> = name.into_deserializer();
+			ToolCache::deserialize(text).ok()
+		};
+		for tool in ToolCache::ALL {
+			assert_eq!(read(tool.name()), Some(tool));
+			assert_eq!(ToolCache::named(tool.name()), Some(tool));
+		}
+		for name in ["", "pip", "Cargo", "../cargo", "cargo/.."] {
+			assert_eq!((read(name), ToolCache::named(name)), (None, None), "{name:?}");
+		}
+	}
 
 	#[test]
 	fn an_endpoint_is_one_exact_public_host_and_one_port() {

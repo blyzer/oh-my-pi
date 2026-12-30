@@ -27,7 +27,9 @@ use omp_core::{Hash32, Str, StrMut, dirs::DataDirError, sf};
 use omp_env::EnvClient;
 use omp_envd::{
 	admission::{SandboxState, probe_sandbox},
-	exec_settings::{ExecSandboxMode, NetworkConfinement, SV_SANDBOX_MODE, network_confinement},
+	exec_settings::{
+		ExecSandboxMode, NetworkConfinement, SV_SANDBOX_MODE, SandboxGrant, network_confinement,
+	},
 	git_access::GitHold,
 };
 use omp_exec::{
@@ -299,8 +301,25 @@ impl ProductionAdwHost {
 		fs::create_dir_all(&state_dir)?;
 		let mut options = attach_options(&self.root, &self.ctx, self.workspace_trust.trust());
 		options.bridges.selected_roster = Some(omp_tools::roster::SelectedRoster::confined());
-		options.bridges.sandbox_grant = capabilities::sandbox_grant(held, hold);
+		options.bridges.sandbox_grant = self.sandbox_grant(held, hold)?;
 		Ok(omp_envd::ProjectEnvironment::attach(&self.root, &state_dir, options).await?)
+	}
+
+	/// The grant of one phase, with the tool caches that it names created. They
+	/// lie in omp's state, so that no project shares them with another or with
+	/// the user.
+	fn sandbox_grant(
+		&self,
+		held: &PhaseCapabilities,
+		hold: Option<&GitHold>,
+	) -> Result<SandboxGrant, ProductionError> {
+		let state_dir = omp_env::project_state::directory(&self.data_dir, &self.root)?;
+		fs::create_dir_all(&state_dir)?;
+		let caches = fs::canonicalize(&state_dir)?.join("caches");
+		for (_, directory) in capabilities::cache_directories(held, &caches) {
+			fs::create_dir_all(directory)?;
+		}
+		Ok(capabilities::sandbox_grant(held, hold, &caches))
 	}
 
 	/// Prepares the repository for a phase that may commit, before its sandbox
@@ -414,7 +433,8 @@ impl ProductionAdwHost {
 				confined: needs_isolation(phase.requires) || held.is_some(),
 				offline: bounds_network(phase.requires),
 				sandbox_grant: held
-					.map(|held| capabilities::sandbox_grant(held, hold))
+					.map(|held| self.sandbox_grant(held, hold))
+					.transpose()?
 					.unwrap_or_default(),
 				..child_kernel_options(&self.workspace_trust, model_override)
 			})
@@ -613,7 +633,7 @@ impl ProductionAdwHost {
 		let Some(held) = held else {
 			return Ok(posture);
 		};
-		if held.write.iter().any(|path| !path.starts_with(&self.root)) {
+		if !held.cache.is_empty() || held.write.iter().any(|path| !path.starts_with(&self.root)) {
 			// No scope means "the workspace and one more directory". The looser
 			// one is the claim that holds.
 			posture.write = WriteScope::Unconfined;

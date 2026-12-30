@@ -445,6 +445,9 @@ pub struct SandboxGrant {
 	/// What a commit writes in the project's repository. A
 	/// [`crate::git_access::GitHold`] must stand while the session lives.
 	pub git:     Option<GitAccess>,
+	/// Variables that lead a tool to its granted directory. They replace what
+	/// the user's environment or settings say.
+	pub env:     Vec<(Str, Str)>,
 }
 
 impl SandboxGrant {
@@ -568,6 +571,7 @@ impl SandboxSettings {
 			self.allow_localhost = false;
 		}
 		self.explicit = true;
+		self.env_set.extend(grant.env.iter().cloned());
 		self.grant = grant;
 	}
 

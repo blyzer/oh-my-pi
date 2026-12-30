@@ -17,7 +17,7 @@ use std::{
 	path::{Path, PathBuf},
 };
 
-use omp_adw::{Phase, Requirement, WriteScope};
+use omp_adw::{Phase, Requirement, ToolCache, WriteScope};
 use omp_core::{Str, StrMut, sf};
 use omp_envd::{
 	exec_settings::{
@@ -135,6 +135,8 @@ pub struct Places {
 	git:      Vec<PathBuf>,
 	/// Where commands can write under the user's settings.
 	writable: Vec<PathBuf>,
+	/// The user's own tool caches, which no phase writes.
+	shared:   Vec<(ToolCache, PathBuf)>,
 }
 
 impl Places {
@@ -163,12 +165,20 @@ impl Places {
 			.iter()
 			.map(|root| PathBuf::from(root.as_str()))
 			.collect::<Vec<_>>();
+		let home = omp_core::dirs::home_dir().unwrap_or_default();
+		let cargo = std::env::var_os("CARGO_HOME").map_or_else(|| home.join(".cargo"), PathBuf::from);
+		let shared = [(ToolCache::Cargo, cargo), (ToolCache::Npm, home.join(".npm"))]
+			.into_iter()
+			.filter(|(_, path)| path.is_absolute())
+			.map(|(tool, path)| (tool, canonical_protected_location(&path).unwrap_or(path)))
+			.collect();
 		Self {
-			root:     root.to_path_buf(),
+			shared,
+			root: root.to_path_buf(),
 			data_dir: data_dir.to_path_buf(),
-			home:     CanonicalHome::current(),
-			owned:    canonical(owned),
-			git:      canonical(git_directories(root)),
+			home: CanonicalHome::current(),
+			owned: canonical(owned),
+			git: canonical(git_directories(root)),
 			writable: exec_writable_roots(root, &configured),
 		}
 	}
@@ -337,6 +347,13 @@ impl Places {
 		{
 			return Some(Str::new_static("needs.git = true"));
 		}
+		if let Some((tool, _)) = self
+			.shared
+			.iter()
+			.find(|(_, shared)| target.starts_with(shared))
+		{
+			return Some(sf!("needs.cache = [\"{tool}\"]"));
+		}
 		if self.never(&directory).is_some() || self.never(&target).is_some() {
 			return None;
 		}
@@ -413,6 +430,12 @@ impl Preflight<'_> {
 				let endpoint = sf!("{endpoint}");
 				if !capabilities.network.contains(&endpoint) {
 					capabilities.network.push(endpoint);
+				}
+			}
+			for tool in &needs.cache {
+				let tool = Str::new_static(tool.name());
+				if !capabilities.cache.contains(&tool) {
+					capabilities.cache.push(tool);
 				}
 			}
 			if needs.git {
@@ -558,6 +581,10 @@ impl Preflight<'_> {
 					for endpoint in &held.network {
 						let _ = writeln!(question, "    may connect to {endpoint}");
 					}
+					for tool in &held.cache {
+						let _ =
+							writeln!(question, "    may keep a cache for {tool}, for this project alone");
+					}
 					if let Some(git) = &held.git {
 						let _ = writeln!(
 							question,
@@ -646,6 +673,7 @@ fn lacking(text: &WorkflowText, asked: &PhaseCapabilities, reason: &str) -> Refu
 				.iter()
 				.map(|endpoint| format!("network {endpoint}")),
 		)
+		.chain(asked.cache.iter().map(|tool| format!("cache {tool}")))
 		.chain(
 			asked
 				.git
@@ -686,6 +714,7 @@ pub fn recorded(phases: &[PhaseCapabilities]) -> Vec<GrantedPhase> {
 				.map(|path| Str::from(path.to_string_lossy()))
 				.collect(),
 			network: held.network.clone(),
+			cache:   held.cache.clone(),
 			git:     held
 				.git
 				.as_ref()
@@ -709,17 +738,50 @@ pub fn from_record(phases: &[GrantedPhase]) -> Vec<PhaseCapabilities> {
 				.collect(),
 			network: held.network.clone(),
 			git:     held.git.as_deref().map(PathBuf::from),
+			cache:   held.cache.clone(),
 		})
+		.collect()
+}
+
+/// The directory in `caches` of each tool that `held` names.
+#[must_use]
+pub fn cache_directories(held: &PhaseCapabilities, caches: &Path) -> Vec<(ToolCache, PathBuf)> {
+	held
+		.cache
+		.iter()
+		.filter_map(|name| ToolCache::named(name))
+		.map(|tool| (tool, caches.join(tool.name())))
 		.collect()
 }
 
 /// The grant of one phase as its sandbox takes it. A phase that may commit
 /// needs the `hold` on its repository; without one the repository stays closed.
+/// The tool caches of the project lie in `caches`, see [`cache_directories`].
 #[must_use]
-pub fn sandbox_grant(held: &PhaseCapabilities, hold: Option<&GitHold>) -> SandboxGrant {
+pub fn sandbox_grant(
+	held: &PhaseCapabilities,
+	hold: Option<&GitHold>,
+	caches: &Path,
+) -> SandboxGrant {
+	let caches = cache_directories(held, caches);
 	SandboxGrant {
+		env:     caches
+			.iter()
+			.flat_map(|(tool, path)| {
+				let path = Str::from(path.to_string_lossy());
+				tool
+					.variables()
+					.iter()
+					.map(move |name| (Str::new_static(name), path.clone()))
+			})
+			.collect(),
 		git:     hold.map(|hold| hold.access().clone()),
-		write:   held.write.clone(),
+		write:   held
+			.write
+			.iter()
+			.cloned()
+			.chain(caches.iter().map(|(_, path)| path.clone()))
+			.collect(),
 		network: held
 			.network
 			.iter()

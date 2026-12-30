@@ -210,9 +210,11 @@ impl AdwResolver {
 				.iter()
 				.map(|endpoint| format!("network {endpoint}"));
 			let git = held.git.iter().map(|path| format!("commit in {path}"));
+			let cache = held.cache.iter().map(|tool| format!("cache {tool}"));
 			let granted = write
 				.chain(network)
 				.chain(git)
+				.chain(cache)
 				.collect::<Vec<_>>()
 				.join(", ");
 			let _ = writeln!(out, "- Granted to phase {}: {}", held.phase, one_line(&granted));
