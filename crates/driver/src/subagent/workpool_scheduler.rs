@@ -943,6 +943,9 @@ impl NestedCallAuthority {
 			))),
 			Err(CallRefusal::Rules { denial, .. }) => Err(denial),
 			Err(CallRefusal::Hook(reason)) => Err(refused(reason)),
+			Err(CallRefusal::Arguments(reason)) => {
+				Err(omp_contract::eval_bridge::BridgeHostError::message(reason))
+			},
 		}
 	}
 }

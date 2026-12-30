@@ -918,6 +918,8 @@ pub enum CallRefusal<D> {
 	},
 	/// A hook refused the call, or could not judge it.
 	Hook(Str),
+	/// The arguments have no canonical form, so nobody can judge them.
+	Arguments(Str),
 }
 
 /// The caller's own rules for a tool call, such as its deny list and roster.
@@ -928,6 +930,80 @@ pub enum CallRefusal<D> {
 pub trait CallRules<D>: Send + Sync {
 	/// Refuses a call of `tool` with `args`, by its resolved name.
 	fn check(&self, tool: &str, args: &JsonValue) -> Result<(), D>;
+}
+
+/// The canonical arguments of a call whose tool accepts more than one shape,
+/// when they differ from `args`. Rules and hooks judge this form and the tool
+/// runs it.
+fn canonical_call_args(
+	identity: &ToolIdentity,
+	origin: CallOrigin,
+	args: &JsonValue,
+) -> Result<Option<JsonValue>, Str> {
+	use omp_tool::task;
+
+	if !task::is_task(identity) {
+		return Ok(None);
+	}
+	let extra = match origin {
+		CallOrigin::Model => task::ExtraChildFields::Refuse,
+		CallOrigin::Eval => task::ExtraChildFields::Keep,
+	};
+	let canonical =
+		task::canonical_args(args, extra).map_err(|error| Str::new(error.to_string()))?;
+	Ok((canonical != *args).then_some(canonical))
+}
+
+/// [`canonicalize_tool_call`] at the gate of `event`.
+fn canonicalize_for(event: HookEventId, payload: &mut JsonValue) -> Result<(), LifecycleHookError> {
+	if event != HookEventId::HookEventToolCall {
+		return Ok(());
+	}
+	canonicalize_tool_call(payload).map_err(|reason| LifecycleHookError::Denied { event, reason })
+}
+
+fn changed_badly(reason: &Str) -> Str {
+	sf!("a hook changed this call into one that cannot be judged: {reason}")
+}
+
+/// Brings a `tool_call` payload that a hook may have changed back to the
+/// canonical arguments of its tool, in every place that states them, so the
+/// next hook judges what would run. The error is the reason to refuse.
+pub fn canonicalize_tool_call(payload: &mut JsonValue) -> Result<(), Str> {
+	let field = |pointer| payload.pointer(pointer).and_then(JsonValue::as_str);
+	let Some(name) = field("/target/name") else {
+		return Ok(());
+	};
+	// `family@n`, as [`LifecycleHooks::authorize_call`] writes it.
+	let family = field("/target/rev")
+		.and_then(|rev| rev.rsplit_once('@'))
+		.map_or("", |(family, _)| family);
+	let identity =
+		ToolIdentity { name: Str::new(name), rev: omp_tool::Rev { family: Str::new(family), n: 0 } };
+	if !omp_tool::task::is_task(&identity) {
+		return Ok(());
+	}
+	let origin = if field("/origin") == Some(<&str>::from(CallOrigin::Eval)) {
+		CallOrigin::Eval
+	} else {
+		CallOrigin::Model
+	};
+	let args = payload.get("args").unwrap_or(&JsonValue::Null);
+	let args = canonical_call_args(&identity, origin, args)
+		.map_err(|reason| changed_badly(&reason))?
+		.unwrap_or_else(|| args.clone());
+	let raw = omp_core::base64::encode(args.to_string().as_bytes()).into_string();
+	for (pointer, value) in [
+		("/raw_args", serde_json::json!({ "$bytes": raw })),
+		("/target/args", args.clone()),
+		("/batch/0/target/args", args.clone()),
+		("/args", args),
+	] {
+		if let Some(place) = payload.pointer_mut(pointer) {
+			*place = value;
+		}
+	}
+	Ok(())
 }
 
 /// Which extension subscriptions have a say in a gate.
@@ -958,6 +1034,17 @@ impl LifecycleHooks {
 	) -> Result<AuthorizedCall, CallRefusal<D>> {
 		let event = HookEventId::HookEventToolCall;
 		let CallRequest { origin, session_id, turn_id, call_id, identity, args, raw_args } = call;
+		let (args, raw_args) = match canonical_call_args(&identity, origin, &args) {
+			Ok(None) => (args, raw_args),
+			// The text that the model sent is not what is judged and runs.
+			Ok(Some(canonical)) => (canonical, None),
+			Err(reason) => {
+				return Err(match rules.check(identity.name.as_str(), &args) {
+					Err(denial) => CallRefusal::Rules { denial, args },
+					Ok(()) => CallRefusal::Arguments(reason),
+				});
+			},
+		};
 		if let Err(denial) = rules.check(identity.name.as_str(), &args) {
 			return Err(CallRefusal::Rules { denial, args });
 		}
@@ -1024,6 +1111,11 @@ impl LifecycleHooks {
 		};
 		let Some(judged) = admission.payload.get_mut("args").map(JsonValue::take) else {
 			return Err(hook("tool-call hook removed canonical arguments"));
+		};
+		// A hook can also have turned another call into this one.
+		let judged = match canonical_call_args(&target, origin, &judged) {
+			Ok(canonical) => canonical.unwrap_or(judged),
+			Err(reason) => return Err(CallRefusal::Hook(changed_badly(&reason))),
 		};
 		if (renamed || judged != args)
 			&& let Err(denial) = rules.check(target.name.as_str(), &judged)
@@ -1130,7 +1222,8 @@ impl LifecycleHooks {
 				NativeVerdict::Deny(reason) => {
 					return Err(LifecycleHookError::Denied { event, reason });
 				},
-				NativeVerdict::Modify(next) => {
+				NativeVerdict::Modify(mut next) => {
+					canonicalize_for(event, &mut next)?;
 					rewritten |= next != payload;
 					payload = next;
 				},
@@ -1180,7 +1273,10 @@ impl LifecycleHooks {
 				context: Vec::new(),
 			}
 		} else {
-			let admission = self.extension_gate(event, &payload, extensions).await?;
+			let mut admission = self.extension_gate(event, &payload, extensions).await?;
+			if admission.payload != payload {
+				canonicalize_for(event, &mut admission.payload)?;
+			}
 			rewritten |= admission.payload != payload;
 			admission
 		};
@@ -1209,16 +1305,19 @@ impl LifecycleHooks {
 				NativeVerdict::Deny(reason) => {
 					return Err(LifecycleHookError::Denied { event, reason });
 				},
-				NativeVerdict::Modify(next) if next != *payload => {
-					return Err(LifecycleHookError::Denied {
-						event,
-						reason: Str::new_static(
-							"hooks kept rewriting this call, so no hook could judge the call that would \
-							 run",
-						),
-					});
+				NativeVerdict::Modify(mut next) => {
+					canonicalize_for(event, &mut next)?;
+					if next != *payload {
+						return Err(LifecycleHookError::Denied {
+							event,
+							reason: Str::new_static(
+								"hooks kept rewriting this call, so no hook could judge the call that \
+								 would run",
+							),
+						});
+					}
 				},
-				NativeVerdict::Modify(_) | NativeVerdict::Defer | NativeVerdict::Continue => {},
+				NativeVerdict::Defer | NativeVerdict::Continue => {},
 			}
 		}
 		Ok(())

@@ -4803,7 +4803,9 @@ impl CallGate {
 				Ok(args) => ToolGate::Restricted { args, denial },
 				Err(denied) => denied,
 			},
-			Err(crate::CallRefusal::Hook(reason)) => ToolGate::Deny(reason),
+			Err(crate::CallRefusal::Hook(reason) | crate::CallRefusal::Arguments(reason)) => {
+				ToolGate::Deny(reason)
+			},
 		}
 	}
 }

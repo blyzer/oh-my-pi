@@ -1112,6 +1112,13 @@ impl HookControlFactory {
 		})?;
 		check_hook_event_revision(&event, event_rev, &policy)?;
 		let mut payload = arguments.get("payload").cloned().unwrap_or(JsonValue::Null);
+		// An extension can ask for this decision over CONTROL with arguments that
+		// did not pass the gate.
+		if event == "tool_call"
+			&& let Err(reason) = omp_contract::canonicalize_tool_call(&mut payload)
+		{
+			return Ok(json!({"kind": "deny", "reason": reason}));
+		}
 		let scoped_provider = payload.get("provider").and_then(JsonValue::as_str);
 		let mut rows = self
 			.subscriptions
@@ -1238,6 +1245,11 @@ impl HookControlFactory {
 							None => continue,
 							Some(decision) => return Ok(decision),
 						}
+					}
+					if event == "tool_call"
+						&& let Err(reason) = canonicalize_modified_call(&mut payload, &mut modification)
+					{
+						return Ok(json!({"kind": "deny", "reason": reason}));
 					}
 				},
 				_ => unreachable!("phase legality checked the closed decision vocabulary"),
@@ -2240,6 +2252,30 @@ fn lifecycle_hook_recipient(event: &str, payload: &JsonValue, extension: &str) -
 			.get("extension")
 			.and_then(JsonValue::as_str)
 			.is_none_or(|subject| subject != extension)
+}
+
+/// Brings a call that a hook changed back to its canonical arguments, for the
+/// next hook and in the composed modification.
+fn canonicalize_modified_call(
+	payload: &mut JsonValue,
+	modification: &mut Option<JsonMap<String, JsonValue>>,
+) -> Result<(), Str> {
+	let changed = payload.clone();
+	omp_contract::canonicalize_tool_call(payload)?;
+	let patch = modification
+		.as_mut()
+		.and_then(|output| output.get_mut("patch"))
+		.and_then(JsonValue::as_object_mut);
+	if let Some(patch) = patch {
+		for field in ["args", "raw_args", "target", "batch"] {
+			if let Some(value) = payload.get(field)
+				&& changed.get(field) != Some(value)
+			{
+				patch.insert(field.to_owned(), value.clone());
+			}
+		}
+	}
+	Ok(())
 }
 
 fn compose_hook_modify(

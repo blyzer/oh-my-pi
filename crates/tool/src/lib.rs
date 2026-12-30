@@ -12,6 +12,7 @@ mod registry;
 pub mod render;
 mod restrictions;
 mod spec_generated;
+pub mod task;
 
 use std::{
 	collections::BTreeMap,
