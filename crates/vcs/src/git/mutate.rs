@@ -831,8 +831,10 @@ pub fn load_index_or_empty(repo: &gix::Repository) -> Result<gix::index::File> {
 /// on a file shorter than its trailing checksum (see [`open_index`]).
 /// Returns `Ok(None)` when the file is absent.
 pub(super) fn index_at(path: &Path, hash: gix::hash::Kind) -> Result<Option<gix::index::File>> {
-	let Ok(len) = fs::metadata(path).map(|m| m.len()) else {
-		return Ok(None);
+	let len = match fs::metadata(path) {
+		Ok(meta) => meta.len(),
+		Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+		Err(err) => return Err(Error::backend("git read index", err)),
 	};
 	if len < hash.len_in_bytes() as u64 {
 		return Err(Error::backend(
@@ -1451,6 +1453,7 @@ mod tests {
 	fn mutate_stage_commit_amend_and_empty() {
 		let (temp, repo) = fixture();
 		fs::write(temp.path().join("new"), "new\n").unwrap();
+		fs::write(temp.path().join("a"), "changed\n").unwrap();
 		repo.stage_files(&["a".into()]).unwrap();
 		assert_eq!(git(temp.path(), &["status", "--porcelain"]), "M  a\n?? new");
 		let first = repo
