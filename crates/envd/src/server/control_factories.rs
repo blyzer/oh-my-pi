@@ -637,7 +637,8 @@ impl ControlAuthority for ProductionEnvdControlAuthority {
 }
 
 struct ProductionMcpControlFactory {
-	mcp: Arc<McpService>,
+	mcp:   Arc<McpService>,
+	hooks: Arc<omp_contract::HookGate>,
 }
 
 impl ControlAuthorityFactory for ProductionMcpControlFactory {
@@ -652,11 +653,17 @@ impl ControlAuthorityFactory for ProductionMcpControlFactory {
 			.ok_or_else(|| {
 				ControlCompositionError::unavailable("mcp", "the Environment MCP manager is not bound")
 			})?;
-		Ok(Arc::new(ProductionMcpControlAuthority { identity, control, cancellation }))
+		Ok(Arc::new(ProductionMcpControlAuthority {
+			identity,
+			control,
+			cancellation,
+			hooks: Arc::clone(&self.hooks),
+		}))
 	}
 }
 
 struct ProductionMcpControlAuthority {
+	hooks:        Arc<omp_contract::HookGate>,
 	identity:     Arc<ControlConnectionIdentity>,
 	control:      McpControl,
 	cancellation: CancellationToken,
@@ -700,13 +707,16 @@ impl ControlAuthority for ProductionMcpControlAuthority {
 		arguments: serde_json::Map<String, serde_json::Value>,
 	) -> Result<serde_json::Value, ControlProtocolError> {
 		self.authorize(&context, operation.as_str(), &arguments)?;
+		let mut arguments = serde_json::Value::Object(arguments);
+		if operation == "omp.mcp.invoke" {
+			self
+				.control
+				.admit_invoke(&context, &self.hooks, &mut arguments)
+				.await?;
+		}
 		self
 			.control
-			.dispatch_with_cancel(
-				operation.as_str(),
-				serde_json::Value::Object(arguments),
-				self.cancellation.child_token(),
-			)
+			.dispatch_with_cancel(operation.as_str(), arguments, self.cancellation.child_token())
 			.await
 			.map_err(|error| {
 				ControlProtocolError::new(
@@ -1017,7 +1027,10 @@ pub(in crate::server) fn production_control_authorities(
 			hooks.continuations(),
 			Arc::new(UnboundAgentsControlFactory),
 		)),
-		Arc::new(ProductionMcpControlFactory { mcp: Arc::clone(mcp) }),
+		Arc::new(ProductionMcpControlFactory {
+			mcp:   Arc::clone(mcp),
+			hooks: hooks.admission_gate(),
+		}),
 	);
 	ProductionControlBindings {
 		factory: Arc::new(

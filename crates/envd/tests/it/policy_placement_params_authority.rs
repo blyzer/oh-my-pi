@@ -78,6 +78,7 @@ fn context(identity: Arc<ControlConnectionIdentity>) -> ControlRequestContext {
 			settings:          serde_json::Map::new(),
 			secret_settings:   Box::new([]),
 			data:              None,
+			admitted_device:   None,
 			direct_filesystem: Some(json!({
 				"extension_id": "fixture.extension",
 				"publisher": "fixture.publisher",

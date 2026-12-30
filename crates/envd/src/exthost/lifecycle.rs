@@ -874,6 +874,7 @@ impl ControlLifecycleHost {
 			secret_settings: Box::new([]),
 			data: None,
 			direct_filesystem: None,
+			admitted_device: None,
 		}
 	}
 }

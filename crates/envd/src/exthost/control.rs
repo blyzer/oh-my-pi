@@ -1123,6 +1123,40 @@ pub struct ControlInvocationAuthority {
 	pub data:              Option<Value>,
 	/// Optional durable direct-filesystem escape grant.
 	pub direct_filesystem: Option<Value>,
+	/// A single exact device dispatch already judged by the host. Never sent to
+	/// Python.
+	pub admitted_device:   Option<Arc<AdmittedDevice>>,
+}
+
+/// Host-issued, one-use proof that the arguments of a mounted device were
+/// judged. A wrapper can use it to enter the MCP tool that implements that
+/// device, but not a different tool, different arguments, or a second call.
+#[derive(Debug)]
+pub struct AdmittedDevice {
+	path: Str,
+	args: Value,
+	used: std::sync::atomic::AtomicBool,
+}
+impl AdmittedDevice {
+	pub(crate) fn from_arguments(arguments: &serde_json::Map<String, Value>) -> Option<Arc<Self>> {
+		Some(Arc::new(Self {
+			path: Str::new(arguments.get("path")?.as_str()?),
+			args: arguments.get("args")?.clone(),
+			used: false.into(),
+		}))
+	}
+
+	pub(crate) fn path(&self) -> &str {
+		&self.path
+	}
+
+	pub(crate) fn consume(&self, args: &Value) -> bool {
+		*args == self.args
+			&& self
+				.used
+				.compare_exchange(false, true, Ordering::Relaxed, Ordering::Relaxed)
+				.is_ok()
+	}
 }
 
 /// Authenticated request context handed to an authoritative domain owner.
@@ -2608,6 +2642,7 @@ mod queued_deadline_tests {
 				secret_settings:   Box::new([]),
 				data:              None,
 				direct_filesystem: None,
+				admitted_device:   None,
 			},
 			policy:    CallbackConcurrency::Serialized,
 			deadline:  EventDeadline { at: std::time::Instant::now() + timeout },

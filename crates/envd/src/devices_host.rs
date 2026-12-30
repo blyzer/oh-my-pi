@@ -158,6 +158,29 @@ pub(crate) async fn authorize_device(
 	device: ToolIdentity,
 	args: Value,
 ) -> Result<Value, Str> {
+	authorize_target(gate, session, omp_contract::TargetKind::Device, device, args).await
+}
+
+/// Judges an MCP endpoint under its server and original tool name.
+pub(crate) async fn authorize_mcp(
+	gate: &Arc<HookGate>,
+	session: &str,
+	server: &str,
+	tool: &str,
+	args: Value,
+) -> Result<Value, Str> {
+	let identity =
+		ToolIdentity { name: sf!("{server}/{tool}"), rev: Rev { family: sf!("mcp"), n: 1 } };
+	authorize_target(gate, session, omp_contract::TargetKind::Mcp, identity, args).await
+}
+
+async fn authorize_target(
+	gate: &Arc<HookGate>,
+	session: &str,
+	kind: omp_contract::TargetKind,
+	device: ToolIdentity,
+	args: Value,
+) -> Result<Value, Str> {
 	/// The device's own admission follows, on the arguments that hooks approved.
 	struct AdmissionFollows;
 
@@ -169,14 +192,7 @@ pub(crate) async fn authorize_device(
 
 	let name = device.name.clone();
 	LifecycleHooks::new(Arc::clone(gate))
-		.authorize_nested(
-			&Registry::new(),
-			session,
-			omp_contract::TargetKind::Device,
-			device,
-			args,
-			&AdmissionFollows,
-		)
+		.authorize_nested(&Registry::new(), session, kind, device, args, &AdmissionFollows)
 		.await
 		.map(|(_, args)| args)
 		.map_err(|refusal| match refusal {
@@ -336,8 +352,19 @@ impl DynHost {
 		approvals: Option<&OwnedApprovals>,
 	) -> Result<DynCallOutput, DynFault> {
 		if let Some((effects, server)) = self.mcp.dynamic_effects(name.as_str()) {
-			let device = ToolIdentity { name: name.clone(), rev: Rev { family: sf!("mcp"), n: 1 } };
-			args = self.authorize(owner, device, args, &cancellation).await?;
+			let tool = name
+				.strip_prefix(server.as_str())
+				.and_then(|name| name.strip_prefix('/'))
+				.ok_or_else(|| DynFault::new("MCP target does not belong to its server"))?;
+			args = crate::devices_host::authorize_mcp(
+				&self.hooks,
+				owner.map_or("", Str::as_str),
+				&server,
+				tool,
+				args,
+			)
+			.await
+			.map_err(DynFault::new)?;
 			// MCP servers run outside the sandbox: stdio servers are spawned
 			// unconfined and HTTP servers are reached from this host. A fetch
 			// is asked per server.

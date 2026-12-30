@@ -888,6 +888,8 @@ pub enum TargetKind {
 	Core,
 	/// A device that code reaches past the roster, an MCP mount included.
 	Device,
+	/// An MCP endpoint, identified by its server and original tool name.
+	Mcp,
 }
 
 /// One tool call to authorize, before it runs.
@@ -1099,6 +1101,13 @@ impl LifecycleHooks {
 			target["family"] = identity.rev.family.as_str().into();
 			target["rev"] = identity.rev.n.to_string().into();
 		}
+		if kind == TargetKind::Mcp {
+			let Some((server, tool)) = identity.name.split_once('/') else {
+				return Err(CallRefusal::Hook(sf!("MCP target has no server and tool")));
+			};
+			target["server"] = server.into();
+			target["tool"] = tool.into();
+		}
 		let payload = serde_json::json!({
 			"call_id": call_id,
 			"invocation_id": call_id,
@@ -1124,6 +1133,20 @@ impl LifecycleHooks {
 				return Err(hook("tool-call lifecycle hook failed"));
 			},
 		};
+		if kind != TargetKind::Core {
+			let mut original = target;
+			let mut effective = admission.payload["target"].clone();
+			for identity in [&mut original, &mut effective] {
+				if let Some(object) = identity.as_object_mut() {
+					object.remove("args");
+				}
+			}
+			if original != effective {
+				return Err(CallRefusal::Hook(sf!(
+					"a hook changed the identity of a device or MCP endpoint"
+				)));
+			}
+		}
 		let Some(name) = admission
 			.payload
 			.pointer("/target/name")

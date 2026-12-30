@@ -648,6 +648,9 @@ impl NestedCallbackDispatcher {
 	) -> Result<serde_json::Value, ControlProtocolError> {
 		let id = self.next_id.fetch_add(1, Ordering::Relaxed).max(1);
 		let invocation = sf!("{}:{}:{}", operation, target.host_generation, id);
+		let admitted_device = (operation == "omp.devices.call")
+			.then(|| super::control::AdmittedDevice::from_arguments(&arguments))
+			.flatten();
 		let authority = ControlInvocationAuthority {
 			invocation,
 			phase: InvocationPhase::EffectsAuthorized,
@@ -667,6 +670,7 @@ impl NestedCallbackDispatcher {
 			secret_settings: Box::new([]),
 			data: None,
 			direct_filesystem: None,
+			admitted_device,
 		};
 		self
 			.dispatcher
@@ -713,6 +717,9 @@ impl NestedCallbackDispatcher {
 		}
 		let id = self.next_id.fetch_add(1, Ordering::Relaxed).max(1);
 		let invocation = sf!("{}:{}:{}", operation, target.host_generation, id);
+		let admitted_device = (operation == "omp.devices.call")
+			.then(|| super::control::AdmittedDevice::from_arguments(&arguments))
+			.flatten();
 		let authority = ControlInvocationAuthority {
 			invocation,
 			phase: InvocationPhase::EffectsAuthorized,
@@ -732,6 +739,7 @@ impl NestedCallbackDispatcher {
 			secret_settings: parent.secret_settings.clone(),
 			data: None,
 			direct_filesystem: None,
+			admitted_device,
 		};
 		self
 			.dispatcher

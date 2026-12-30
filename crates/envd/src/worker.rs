@@ -1189,6 +1189,7 @@ fn python_registration_authority(
 		secret_settings:   Box::new([]),
 		data:              None,
 		direct_filesystem: None,
+		admitted_device:   None,
 	}
 }
 
@@ -1330,6 +1331,7 @@ impl FrozenControlLifecycleHost {
 			secret_settings: Box::new([]),
 			data: None,
 			direct_filesystem: None,
+			admitted_device: None,
 		}
 	}
 }
@@ -4341,6 +4343,8 @@ async fn run_control_supervisor(
 				// the CONTROL scope key is the supervisor's own dispatch identity.
 				// `call` still carries the caller's id for everything user-facing.
 				let control_invocation = sf!("{}#{id}", invocation.call.invocation_id);
+				let admitted_device =
+					crate::exthost::control::AdmittedDevice::from_arguments(&arguments);
 				let dispatch = ControlDispatch {
 					operation: sf!("omp.devices.call"),
 					arguments,
@@ -4363,6 +4367,7 @@ async fn run_control_supervisor(
 						secret_settings: Box::new([]),
 						data,
 						direct_filesystem: None,
+						admitted_device,
 					},
 					policy: invocation.callback_policy,
 					deadline: EventDeadline { at: Instant::now() + invocation.call.deadline },

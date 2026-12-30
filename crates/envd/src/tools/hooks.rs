@@ -202,6 +202,7 @@ impl ConsoleUsageFetcher for ExtensionUsageFetcher {
 						secret_settings:   Box::new([]),
 						data:              None,
 						direct_filesystem: None,
+						admitted_device:   None,
 					},
 					policy: self.concurrency,
 					deadline: EventDeadline { at: timeout_at },
@@ -499,6 +500,7 @@ impl HookControlFactory {
 								secret_settings: Box::new([]),
 								data: None,
 								direct_filesystem: None,
+								admitted_device: None,
 							}),
 						};
 						if dispatch.phase == HookPhase::Observe {
@@ -790,6 +792,7 @@ impl HookControlFactory {
 						secret_settings:   Box::new([]),
 						data:              None,
 						direct_filesystem: None,
+						admitted_device:   None,
 					},
 					policy: subscription.concurrency,
 					deadline: EventDeadline {
@@ -867,6 +870,7 @@ impl HookControlFactory {
 							secret_settings:   Box::new([]),
 							data:              None,
 							direct_filesystem: None,
+							admitted_device:   None,
 						}),
 					};
 					let mut callback = JsonMap::new();
@@ -966,6 +970,7 @@ impl HookControlFactory {
 					secret_settings: Box::new([]),
 					data: None,
 					direct_filesystem: None,
+					admitted_device: None,
 				}),
 			};
 			let mut callback = JsonMap::new();
@@ -1992,6 +1997,7 @@ impl ProviderResponseObserver for HookControlFactory {
 							secret_settings:   Box::new([]),
 							data:              None,
 							direct_filesystem: None,
+							admitted_device:   None,
 						},
 						policy: subscription.concurrency,
 						deadline: EventDeadline {
@@ -2086,6 +2092,7 @@ impl ProviderResponseObserver for HookControlFactory {
 							secret_settings:   Box::new([]),
 							data:              None,
 							direct_filesystem: None,
+							admitted_device:   None,
 						},
 						policy: subscription.concurrency,
 						deadline: EventDeadline {
@@ -2982,6 +2989,7 @@ mod tests {
 				secret_settings:   Box::new([]),
 				data:              None,
 				direct_filesystem: None,
+				admitted_device:   None,
 			}),
 		};
 		install_all(&hooks, rows.into());
