@@ -1,6 +1,6 @@
 # ADR 0053 option D: write isolation and operator authentication (design)
 
-**Status: PROPOSED design. Not approved. No override is activated and no approval is honored.** Three slices have an owner go-ahead and nothing else: S0 and S1, which are pushed, and S3a, which the owner authorized in the fourth form of 2026-12-27. S3a is built on branch `feat/sandbox-proc-isolate` and was about to land when this was written. None of them turns an override on. I-8 stays OPEN.
+**Status: PROPOSED design. Not approved. No override is activated and no approval is honored.** Three slices have an owner go-ahead and nothing else: S0 and S1, which are pushed, and S3a, which the owner authorized in the fourth form of 2026-12-27. S0 and S1 landed as `2d2b412828` and S3a as `312a1f23b0`. None of them turns an override on. I-8 stays OPEN.
 The owner asked for this design on 2026-12-27 (second form): "Start the option D architectural design and investigate operator identity, authentication and authorization by reusing existing OMP2 mechanisms. Ensure that the agent cannot authorize its own override. Do not activate overrides or authorize code release." (`docs/adr/0053-independent-verdicts.md`, "Owner form answers of 2026-12-27, second form (override)", ``:2192``). On the same day he answered a third form of six questions; section 2a quotes it. Its last words: "RF-10 option A remains enforced. These decisions authorize design and evaluation, not activation of override functionality or code release." RF-10 itself has no answer. ADR 0053 takes no rule from this file until the owner approves it (`0053:2204`). This file does not change ADR 0053, `STATUS.md` or `TASKS.md`, and it releases no code.
 
 Revision 3 (2026-12-27). Revision 1 recommended the OS user with a terminal confirmation; a fresh-context review rated it NOT-READY. Revision 2 required a FIDO2 key, a root-owned key list and Linux only. Revision 3 applies the owner's third form: a backend-neutral authorization contract, a backend-neutral isolation capability contract, a protected trust registry, and exclusions that end when equivalent isolation is proven. Section 17 lists what changed.
@@ -13,19 +13,22 @@ Revision 6 (2026-12-27). The owner answered a fourth form (section 2b). His answ
 
 Revision 5 (2026-12-27). Section 5.1a now holds the evidence on I-8, with I-3 and I-4 on the ADW route: a source trace and three throwaway probes (two on this Mac, one on a BuildBuddy Linux runner). I-8 stays OPEN: no eligible path is proven. No production code was changed and no local build was made.
 
+Revision 8 (2026-12-29). The owner answered the retention questions of ADR 0053, and this file disagreed with his answers. On his instruction it is brought into line with ADR 0053 at commit `e8fcd76171`. Section 2c quotes his words, section 17 lists each disagreement, and section 16 lists what still needs a decision. This revision chooses nothing that his words leave open. It is not an approval, and no reviewer has read it.
+
 ## Exposure in today's code
 
-This is independent of overrides and exists now.
+This is independent of overrides. It existed until S1 (`2d2b412828`), which closed it for writes; the text below describes the code before that.
 
 - **What.** The model's `write` tool can replace a file under `<data>/adw`, run journals included, in every sandbox mode. A target outside the Environment root takes a direct branch (`crates/envd/src/tool_document.rs:1895-1896`), and the only path refusal before it is the owner-protected set (`:1864-1865`), which does not hold `<data>/adw` (`crates/envd/src/exec_settings/sandbox.rs:588-606`). The approval tier comes from declared effects, not from the path, and a document tool does not see the sandbox state (`crates/contract/src/posture.rs:205-224`, `:394-410`, `:530-534`).
 - **Evidence.** Two independent code readings agree (this pass and the review). An existing test asserts that an unprotected write outside the root lands (`crates/envd/src/tool_document.rs:2710-2715`). Nobody reproduced it by running the tool against `<data>/adw`.
 - **Limits.** The tool replaces the whole file and cannot append. It is refused in plan mode and in a read-only subagent (`crates/envd/src/write_scope.rs:107-112`), asks under `always-ask`, and is refused by a per-tool `deny`. A gateway-backed phase has no tools (`crates/driver/src/adw/production.rs:295`). `edit` already refuses a path outside the workspace root (`crates/envd/src/tool_document.rs:911-913`).
-- **Smallest fix slice (S0 and S1).** Main reports that both are being implemented now, outside this file. The change: add `data_dir.join("adw")` to both builders of the protected set (`crates/envd/src/exec_settings/sandbox.rs:588-606`, `:654-668`) and update the tests that list the set (`:1168-1201`, `:1296`, `:1317-1318`). The sandbox deny, the file-tool refusal, the protected-touch question and the no-amendment rule all read that one list (M2 to M5 below). Add `write_tool_cannot_reach_the_adw_tree`. One production file.
+- **Smallest fix slice (S0 and S1).** Both are pushed. The change: add `data_dir.join("adw")` to both builders of the protected set (`crates/envd/src/exec_settings/sandbox.rs:588-606`, `:654-668`) and update the tests that list the set (`:1168-1201`, `:1296`, `:1317-1318`). The sandbox deny, the file-tool refusal, the protected-touch question and the no-amendment rule all read that one list (M2 to M5 below). Add `write_tool_cannot_reach_the_adw_tree`. One production file.
 
 ## 1. Scope, sources and limits of this pass
 
 - Read against branch `lp2-stored-account` at `9906b5bde1` on 2026-12-27. Source citations (`crates/...`) are to that commit. That hash is now commit `6dc660ff04` after an author-address rewrite; both resolve to the same tree (`f86dd97fb0`, checked with `git rev-parse`), so the cited lines are the same bytes.
 - ADR 0053 was being edited by another author in the working tree during this pass, and its lines moved once between two reads. Each ADR citation therefore names its label or section; the line number (`0053:N`) is that of the working tree at the last check. The numbers moved five times during this work and will move again; the label is the reference.
+- Revision 8 cites ADR 0053 by section and item only. The older line numbers (`0053:N`) are out of date. Sections 3 and 4 describe the tree of 2026-12-27 before S1 and S3a; where they say that `<data>/adw` is not in the protected set, S1 has changed that.
 - Method: code reading. No test of the repository was run and nothing was compiled locally, so each statement about behaviour is a reading of the cited lines, not an observed result. The one exception is section 5.1a, which reports three throwaway probes and says which statements they support. Section 15 lists what was not traced.
 - One author. A fresh-context reviewer read revision 1; nobody has reviewed revisions 2 and 3. Platform facts from outside the repository are marked "external" and listed in section 19.
 
@@ -89,10 +92,31 @@ Question 9 equals its preselection and means that nothing is approved: this desi
 The author's readings of the fourth form. Each is a reading, not the owner's words.
 
 1. "A security key plugged into the agent's own machine is then not enough" is read strictly: a FIDO2 key attached to the governed host is not enrolled for that host, whatever the key can show. On the governed host only the `exclusive-helper` class remains; a key with its own display counts only on a separate device. The owner may widen this.
-2. "At most 24 hours" is read as a fixed upper limit on the time between the issue of an approval and the host's append of the override settle. A setting can lower it and cannot raise it. The form does not say when the 24 hours start; this file starts them at `issued_at`, a new field inside the signed challenge (10.3).
-3. "At most 30 days" is read as the fixed upper limit of the retention period of D6-G13 item 7. That rule is the ADR author's; this file only follows it.
+2. "At most 24 hours" is read as a fixed upper limit on the life of an unused approval. A setting can lower it and cannot raise it. The start is the owner's since 2026-12-29 (section 2c): the earlier of `granted_at` and the time of the signing request. (Until revision 8 this file started them at `issued_at` alone.)
+3. "At most 30 days" is the fixed upper limit of the retention period. It counts from the first storage of evidence (section 2c; ADR 0053 D6-G13 item 8). That rule is the ADR's; this file only follows it.
 4. "only after an administrator confirms it" is read as the administrator act that raises `min_generation` in the anchor (section 7).
 5. "build it for all sandboxed commands" is read as authorizing the two changes that the question described. S3a as section 5.1a lists it also has two capability values and live tests; whether the build includes them was not checked by this author.
+
+## 2c. Owner answers of 2026-12-29 that bind this file
+
+The full record is in ADR 0053, in the sections whose titles start with "Owner answers of 2026-12-29". The rows below hold what touches this file. Words in quotation marks are the owner's; the others give the option that he chose. None of these answers approves this design, answers RF-10 or accepts a scanner.
+
+| Point | Answer | Applied in |
+|---|---|---|
+| Start of the 24 hours | the earlier of `granted_at` and the time at which the operator is asked to sign | C-6, 10.3, 10.5, 10.7 |
+| Start of the 30 days | when the evidence is first stored; "calculate expiration from first evidence storage, as previously agreed" | 10.3, section 11 |
+| The exact end of the period | it is expired at that instant | 10.3, 10.5 |
+| A repair after a crash | does not start the period again; "Never reset retention during recovery." | 10.7 |
+| What the limit means | from the limit the bytes may be deleted and no override can use them; `omp` deletes them at its next start and at least once a day while it runs, and reports each delay | 10.6, section 11 |
+| Unreadable journals | "Quarantine evidence associated with unreadable journals, invalidate dependent overrides, and preserve independently verifiable expiration timestamps. Report unresolved retention violations and provide explicit repair and purge operations." | 10.5, 10.6, 10.7 |
+| Copies | "Apply the original retention deadline to raw evidence and its OMP-managed copies, regardless of storage location." "keep overrides disabled where the required policy cannot be enforced." | 10.5, 10.6, section 11 |
+| Approval after a repair | "Permit fresh approval only after complete and verifiable recovery. Previous approvals remain void. Neither recovery nor reapproval may extend the original evidence retention deadline." | 10.7 |
+| Free text | "Move unrestricted judge feedback and user justifications into the per-run evidence store. Preserve typed references and approved structured metadata in the append-only journal. Do not use unrestricted free-text fields in the durable audit journal." | 10.1, 10.3, 10.6 |
+| Unchecked feedback | "Permit unchecked feedback only within an encrypted, access-controlled, time-bound evidence store." "If the required storage protections are unavailable, do not persist it. Introduce a pluggable deterministic secret-scanning capability separately." | I-9, section 8, section 11 |
+| The key of the store | "Introduce a typed, pluggable KeyProvider abstraction supporting macOS Keychain, Linux Secret Service, Windows Credential Manager or user-scoped DPAPI, and optional headless key-management backends. Do not persist plaintext keys alongside ciphertext. Fail closed for evidence persistence when no approved provider is available." | I-9, 10.6, section 13 |
+| Journals of a newer `omp` | "Unsupported newer journals must remain untouched and ineligible for overrides in the older runtime. Do not perform destructive repair or cleanup based on an unsupported schema." | 10.4, 10.5, 10.6 |
+| Raw export | "Require explicit, revocable, trusted-user authorization for non-interactive raw evidence export." "Record export events without duplicating their payloads, and explicitly disclose externally managed retention." | 10.6 |
+| Shorten and purge | "Never extend existing deadlines, and invalidate overrides when their required evidence is shortened or removed." | 10.5, 10.6, 10.7 |
 
 ## 3. Threat model
 
@@ -164,6 +188,7 @@ The contract names what a boundary must guarantee for one execution path. It doe
 | I-5 | Containment: every process of the path, descendants included, started inside the boundary. A tool that starts a process outside it breaks the path. | A fact of the dispatch, from the tool roster and the launch route |
 | I-6 | The backend, its version, the operating system and the architecture are recorded. | The dispatch record (10.4) |
 | I-8 | **REQUIRED (owner, fourth form); unproven, so OPEN.** No process of the path can trace, signal, or read or write the memory of a process outside the boundary: the host, the signing component, another session. This includes access through a descriptor that the path inherited. | `proc.isolate`, built by S3a and claimed by Bubblewrap only; inheritance is sealed at the spawn site (5.1a). Not yet requested or recorded on the ADW route. Evidence and proposed verdict for each combination: 5.1a, table of 2026-12-29. |
+| I-9 | The path can read neither the per-run evidence store nor the key of that store, and cannot ask a key provider for it (added in revision 8, from ADR 0053 D6-G13 item 11, "Access-controlled"). | The store and its key are read-denied or absent from the path's view; `IpcRestrict` keeps the path from the user bus, where the Linux Secret Service answers. Reads of `<data>/adw` are not refused today; Slice C of ADR 0053 has to add that. |
 | I-7 | Fail closed: a missing capability, a caveat on a required capability, an unknown backend or an unproven combination gives `Unresolved`. | The host check (10.5) |
 
 **Proven.** A combination (operating system, architecture, backend) is proven when the negative tests of section 12 passed live on it, in a recorded run, and a code change that cites that run adds the combination to a table compiled into the host. The table is not a setting. This follows the closed-enum rule that the tree uses for executors (`crates/driver/src/delegated_host.rs:23`). ARM64 and AMD64 are separate rows. The seccomp filter is compiled for the architecture of the running build (`crates/sandbox/src/backends/landlock.rs:523`, `:622`); no run on either architecture was made here.
@@ -178,7 +203,7 @@ The host records what it configured, not what the path reports about itself.
 
 #### Evidence per combination (2026-12-29)
 
-Base commit `1dc611e423` plus the uncommitted files of branch `feat/adr0053-i8-proof`: `crates/sandbox/tests/process_isolation.rs`, `crates/e2e/tests/adw_host_reach_tests.rs` and the fix in `crates/envd/src/server/session.rs`. The commit that lands them replaces this line. All dates are 2026-12-29. "Control" is the same call without the sandbox, on the same target.
+Base commit `1dc611e423` plus the uncommitted files of branch `feat/adr0053-i8-proof`: `crates/sandbox/tests/process_isolation.rs`, `crates/e2e/tests/adw_host_reach_tests.rs` and the fix in `crates/envd/src/server/session.rs`. They landed as `78fdb3033f`, and `5813170bb0` corrected what counts as a refusal. All dates are 2026-12-29. "Control" is the same call without the sandbox, on the same target.
 
 | Combination | Backend, kernel | Probe | Result | Command to repeat |
 |---|---|---|---|---|
@@ -357,7 +382,7 @@ The table of 2026-12-29 answers points 1, 2, 6 and 7 and narrows 3 to 5; what is
 
 Before S3a, `Capability` had no value for process isolation. Both values below now exist; their built meaning is in "State after S3a". Proposed then: `proc.isolate` (`Capability::ProcIsolate`). A backend puts it into `enforced` only when all three hold: host processes cannot be named, or every trace, signal and memory call at a process outside the boundary is denied; the denial does not depend on the network mode; and the child inherits only the descriptors that the launch declares. I-4 needs its own value, for example `tty.detach`: no controlling terminal of the host and no terminal device reachable by path. The override profile then requires both, and the dispatch record of 10.4 shows them.
 
-#### Smallest slice that would close it: S3a (AUTHORIZED by the owner, fourth form; BUILT on branch `feat/sandbox-proc-isolate`, about to land)
+#### Smallest slice that would close it: S3a (AUTHORIZED by the owner, fourth form; BUILT, landed as `312a1f23b0`)
 
 The owner: "Yes, build it for all sandboxed commands". The build is not this author's. It was read in its worktree for revision 7; "State after S3a" above says what it does. The list below is the design as it was written before the build. The authorization covers this slice and nothing else: it turns no override on and proves no combination until its live tests pass.
 
@@ -428,7 +453,7 @@ An approval is a signature that meets every line below. A backend is admitted on
 | C-3 | Challenge-bound: the signed bytes contain the host's challenge. | The host recomputes the challenge from the journal (10.3). |
 | C-4 | Trusted transaction confirmation (reading 2). The owner: "The approval key must not be usable without the confirmation screen." | The registry entry's confirmation class, fixed at enrolment (6.3). |
 | C-5 | Enrolment and revocation. | Section 7. |
-| C-6 | Expiry. The owner: "At most 24 hours". | `issued_at` and `expires_at` inside the challenge; `expires_at` is at most 24 hours after `issued_at`; checked when the approve verb stores the row and when the host appends the override settle. |
+| C-6 | Expiry. The owner: "At most 24 hours". | `granted_at` is in the row and `issued_at` in the challenge, so both are signed. The 24 hours start at the earlier of the two; the approval is expired at start plus 24 hours, that instant included. Checked when the approve verb stores the row and at the readings K2 and K3 of ADR 0053 OV-1. |
 | C-7 | Replay protection. | The challenge names one attempt of one run; a row is spent once its override settle exists (OV-2, `0053:1335`); the authenticator's signature counter is recorded where it has one. |
 | C-8 | Binding to the exact attempt, evidence and policy. | The challenge covers `approval_digest`, `evidence_digest` and the policy digest (10.3). |
 | C-9 | No insecure fallback. | No backend, an unknown kind, or a failed check means nothing is honored. No software key, no password alone, no terminal answer alone. |
@@ -517,23 +542,25 @@ Revision 2 excluded delegated executors, remote executors and tools that start a
 | Shell-based development tools, test runners, compilers and build systems | Eligible when they run inside the proven boundary, which is the default for a command phase and for the sandboxed shell tool. | Nothing more (reading 6). |
 | Delegated subagents, ACP integrations | Excluded: the vendor CLI enforces itself (M13). | The CLI's whole process tree is started through an omp backend that enforces the profile. The vendor's own sandbox does not count. |
 | MCP integrations, debug adapters | Excluded: started with a plain `Command::new` (section 3). | The server or adapter is started through the backend. |
-| Remote execution | Excluded. | The adapter proves two things: the remote side has no route to the local protected tree, the registry or the owner socket other than the executor protocol; and the remote boundary meets the profile, attested in a form the host can verify. Neither is designed. |
+| Remote execution | Excluded. See the note on storage below. | The adapter proves two things: the remote side has no route to the local protected tree, the registry or the owner socket other than the executor protocol; and the remote boundary meets the profile, attested in a form the host can verify. Neither is designed. |
 | Python and QuickJS guests | Not traced. Excluded until traced. | The guest's process and every process it starts are inside the boundary. |
 
 **Council, Q23 (PROVISIONAL).** A remote executor must give both proofs of the table: A, 2 to 1 (Design and Ready). Zoom's minority: state no proof now, and keep remote paths excluded until a remote design is approved. Under either answer remote execution stays excluded now, and neither proof nor the attestation format is designed.
 
-An excluded path makes its run ineligible for an override. It changes nothing else: the run executes as it does today.
+An excluded path makes its run ineligible for an override. The exclusion changes nothing else: the run executes as it does today.
+
+**A second bar, from ADR 0053 (revision 8).** Its evidence store keeps no text of a run from the first dispatch on that `omp` did not confine wholly (D6-G13 item 11, "Access-controlled"). Only `OmpConfined`, and `PartlyConfined` with no program named, count. A remote or a delegated dispatch counts as not confined today. Without the stored feedback check 14 of OV-1 fails. So a path that this section makes eligible still gives no override until its dispatch record shows a confinement that the ADR's rule accepts. The proofs in the table have to serve both rules; neither replaces the other.
 
 ## 9. Recommendation
 
 **No override is honored unless R1 to R4 all hold. There is no fallback and no accepted risk in their place.**
 
 - **R1, isolation by contract.** Every execution path of the run met the override isolation profile on a proven combination (5.1). The first proven backend is Linux with Bubblewrap, on ARM64 and on AMD64. The second is a Linux guest on macOS through Virtualization.framework, after ADR 0070's V0 gate. Native macOS isolation is admitted when a backend proves the profile. Everything else fails closed. This applies only to runs that may be overridden (the owner, fourth form); ordinary runs keep their placement. The profile includes I-8, with the system-call filter on in every network mode (the owner, fourth form).
-- **R2, the protected tree.** `<data>/adw` and the registry anchor are in the owner-protected set (S1, in progress).
-- **R3, a signed approval by contract.** The row carries a signature that meets C-1 to C-9 from a key in the protected trust registry. First backends: FIDO2 with user verification, then Apple Secure Enclave with Touch ID through a signed helper. Signing happens on a separate device, or on the governed host only through an exclusive signed helper: a security key plugged into the agent's own machine is not enough, and a typed PIN counts only on a separate device (the owner, fourth form). An approval is valid for at most 24 hours (the owner, fourth form). A TPM key is not an authenticator. An unsigned row is never honored.
+- **R2, the protected tree.** `<data>/adw` and the registry anchor are in the owner-protected set. S1 did this for `<data>/adw` (`2d2b412828`); the anchor does not exist yet.
+- **R3, a signed approval by contract.** The row carries a signature that meets C-1 to C-9 from a key in the protected trust registry. First backends: FIDO2 with user verification, then Apple Secure Enclave with Touch ID through a signed helper. Signing happens on a separate device, or on the governed host only through an exclusive signed helper: a security key plugged into the agent's own machine is not enough, and a typed PIN counts only on a separate device (the owner, fourth form). An approval is valid for less than 24 hours from the earlier of `granted_at` and the signing request (the owner, fourth form and 2026-12-29). A TPM key is not an authenticator. An unsigned row is never honored.
 - **R4, the switch.** One operator-only switch, default off, which the owner accepted.
 
-This design is not approved. The owner, fourth form: "Not yet: isolation is unproven and no scanner has been run". I-8 is unproven: S3a has a reported live run through omp's own launcher on x86_64 only, and ARM64, the whole route through `omp adw run` and Seatbelt have none (5.1a). The council answers of Q21 to Q25 inside R1 and R3 are provisional.
+This design is not approved. The owner, fourth form: "Not yet: isolation is unproven and no scanner has been run". I-8 stays OPEN. The probes of 2026-12-29 met its behaviour under Bubblewrap on AMD64 and, with two gaps, on ARM64, also through `omp adw run`; the route does not yet request or record the capability, and Seatbelt does not meet it (5.1a). No scanner has been run. The council answers of Q21 to Q25 inside R1 and R3 are provisional.
 
 The principal is the holder of an enrolled key, not the OS user. That keeps OV-2: executors act as the OS user, and none can act as the key holder.
 
@@ -544,8 +571,10 @@ Reuse, as the owner instructed: the capability contract and its plan (M17), the 
 ### 10.1 Principal and authentication
 
 - The principal is `key:<sha256 of the enrolled public key>`. The row's `approver` is that string, taken from the registry, never from an argument.
-- The host authenticates at three places: when the approve verb stores the row, when the host honors it, and at the replay lookup (OV-4, check 3). The signing component is not trusted to have checked anything.
-- The signing component shows the ten fields, the evidence digest, the policy digest and the expiry, then asks for the operator act. On a separate device it receives the challenge and the fields as a file or a code and returns the signed row.
+- The host authenticates when the approve verb stores the row and when it honors the row, at the readings K2 and K3 of ADR 0053 OV-1. Whether a replay verifies the signature again is open (question 6 of section 16); replay check 3 of OV-4 is a lookup by digest. The signing component is not trusted to have checked anything.
+- The signing component shows the ten fields, the evidence digest, the policy digest and the expiry, then asks for the operator act. On a separate device it receives the challenge and the fields as a file or a code and returns the signature.
+- The tenth field is `justification_ref`: the SHA-256 and the length of the sealed bytes of the operator's text, which lies in the per-run store (ADR 0053 OV-2, OV-3; D6-G13 item 11). A hash tells the operator nothing, and the device cannot open the sealed bytes. So the signing component must show the words themselves, and the signature must cover what it showed. How the words reach a separate device and how they are bound is question 2 of section 16. Until it is answered no signing component meets C-4 on a separate device.
+- The approve verb shows the judge's feedback on the governed host (OV-3). The signing request never holds the feedback or other raw evidence; it names the evidence by its digest.
 - An answer over the owner socket, RPC or ACP, a terminal answer without a signature, and a row written by hand are not approvals.
 
 ### 10.2 Registry
@@ -558,58 +587,78 @@ Section 7. The host loads the registry on every check. A load that fails, an anc
 
 - `approval_digest` covers the ten fields of the row, so the run, the phase, the attempt and `rejected_settle_digest` are bound, and with them the one attempt.
 - `evidence_digest` and `policy_digest` are those of the attempt's `Rejected` settle and its bundle. They are reachable from `rejected_settle_digest` already; naming them makes the owner's "evidence and policy" explicit and lets the signing component show them.
-- The host recomputes the challenge from the journal. It never takes it from the row.
+- The host recomputes the challenge. The evidence, the policy and the rejected settle come from the journal and the bundle, never from the row.
 - The signature, the backend's assertion data, `key_id`, `registry_generation`, `issued_at` and `expires_at` are stored beside the row and outside `approval_digest`. The OV-2 row block and its strict loader need an amendment for them, by the ADR's author (council Q24, below).
-- `issued_at` is the time at which the signing component asked for the signature. The host refuses a row whose `expires_at` is more than 24 hours after its `issued_at` (the owner, fourth form: "At most 24 hours"; reading 2 of section 2b), and a row whose `issued_at` is later than the host clock when the approve verb stores it. A setting can lower the 24 hours and cannot raise them.
-- Expiry is checked against the host clock when the override settle is appended. A replay does not read the clock.
-- `expires_at` is never later than the `retain_until` of the attempt's `awaiting-override` halt (D6-G13 item 7, `0053:699`). The approve verb refuses a later value. The retention period is at most 30 days (the owner, fourth form), so an approval of at most 24 hours rarely meets this bound; it matters for an approval issued near the end of the period. After `retain_until` no override settle is written, with or without a row (item 7, part (e)).
+- `issued_at` is the time of the signing request, at which the operator is asked to sign. Which clock gives it, and where the request stands in the approve sequence, is question 1 of section 16.
+- *The 24 hours* (the owner, fourth form and 2026-12-29). The start is the earlier of `granted_at` and `issued_at`. The host refuses a row whose `expires_at` is later than the start plus 24 hours, and a row of which one of the two times is later than the host clock. The approval is expired when `now >= start + 24 hours`, or at an earlier `expires_at`. A setting can lower the 24 hours and cannot raise them. Its name and its default are not defined; until they are, check 21 `approval-expired` of ADR 0053 fails (question 4 of section 16).
+- The host reads the clock at K2 and K3. K3 is the last reading, immediately before the append of the override settle. A replay does not read the clock.
+- *The limit of the evidence* (ADR 0053 D6-G13 items 8 and 9). `expires_at` is never later than the limit of the run, and the approve verb refuses a later value. The limit is the earliest of the halt's `retain_until`, the retention record and its `shortened` lines. It is at most 30 days after evidence of the run was first stored, not after the halt, so a long run leaves less time to approve. At the limit, that instant included, check 1 names `expired` and no override settle is written, with or without a row. Without a valid retention record the limit counts as passed.
 
 **Council, Q24 (PROVISIONAL).** The envelope lies outside the ten-field digest: A, 3 to 0, because a signature cannot lie inside the digest that it signs, and the ten-field golden vector stays unchanged. Three notes against it, and what this file does with each:
 
 - *Every envelope field must be bound by the challenge or checked separately* (Zoom). `key_id`, `registry_generation` and `expires_at` are inside the challenge. The backend's assertion data is signed together with the challenge by the authenticator. The signature is the thing verified. No envelope field is left unbound.
-- *Replay check 3 compares only the ten-field digest, so a replay must verify the envelope separately* (Ready). OPEN, for the ADR's author: the override settle must carry the envelope, with the public key, so that a replay can verify the signature and that `key_id` is the hash of that key. Whether the key was enrolled at `registry_generation` cannot be proven again later without the registry of that time; a replay takes it as recorded.
-- *The settle carries no signature, and a recorded honoring time conflicts with the whole-settle equality of check 4* (Design; `0053:1470`). OPEN, for the ADR's author. Revision 3 said that the settle records the honoring time; that sentence is withdrawn until `override_settle` has a defined input for it.
+- *Replay check 3 compares only the ten-field digest, so a replay must verify the envelope separately* (Ready). OPEN (question 6 of section 16): this file proposed that the override settle carries the envelope, with the public key, so that a replay can verify the signature and that `key_id` is the hash of that key. Whether the key was enrolled at `registry_generation` cannot be proven again later without the registry of that time; a replay takes it as recorded.
+- *The settle carries no signature, and a recorded honoring time conflicts with the whole-settle equality of check 4* (Design; `0053:1470`). OPEN (question 6 of section 16). Revision 3 said that the settle records the honoring time; that sentence is withdrawn until `override_settle` has a defined input for it.
 
 ### 10.4 Dispatch identity record
 
-Each dispatch appends, under a new kind revision: `{kind, uid, os, arch, backend, backend_version, profile_version, requested, enforced, caveats, contained, shares}`. `kind` is `native`, `command`, `verification`, `delegated` or `remote`. `requested`, `enforced` and `caveats` are those of the path's `Plan` (M17). `contained` is I-5. `shares` lists what the host exposed to a guest. The host takes the record from the journal, never from its configuration at resume (`0053:1331`). The executors' principal is their `uid`; it is never a `key:` principal. The record is written for every run and gates only overrides.
+Each dispatch records: `{kind, uid, os, arch, backend, backend_version, profile_version, requested, enforced, caveats, contained, shares}`. `kind` is `native`, `command`, `verification`, `delegated` or `remote`. `requested`, `enforced` and `caveats` are those of the path's `Plan` (M17). `contained` is I-5. `shares` lists what the host exposed to a guest. The host takes the record from the journal, never from its configuration at resume (`0053:1331`). The executors' principal is their `uid`; it is never a `key:` principal. The record is written for every run and gates only overrides.
+
+Corrected in revision 8: this section asked for a new kind revision. An older `omp` cannot read a journal that has one: it is unsupported there, stays untouched and cannot be resumed (ADR 0053 D6-G13 item 9). Since the record is written for every run, that would shut older builds out of every ordinary run. The owner chose the opposite for the file listing: "Add the file listing as an optional field, so older builds can still read ordinary runs" (section 2b). The form of this record is question 3 of section 16. `PhaseDispatch` holds a part of it already, as optional fields: `confinement` and `unconfined_programs` (`crates/journal/src/runlog.rs:208-216`).
 
 ### 10.5 The check the host makes
 
-`adw_override_gate` returns `Enforced` or `Unresolved(reason)`. It runs on every path that can append a `RunHalt` with `awaiting_override` or an override settle: both settle sites, resume, and the approve verb. `Enforced` needs all of:
+The order, the names and the outcomes of the checks are those of the table in ADR 0053 OV-1. This design supplies what some of them read and adds no check. (Revision 8: until then this section had a list and an order of its own.) `adw_override_gate` returns `Enforced` or `Unresolved` with the name of the first check that fails. It runs on every path that can append a `RunHalt` with `awaiting_override` or an override settle: both settle sites, the crash repair, resume, and the approve verb.
 
-1. the switch is on;
-2. every dispatch record of the run names a proven combination, has the profile's required capabilities inside `enforced`, has no caveat on one of them, and is `contained`; I-8 is one of them once it has a capability (5.1a), and until then this item fails;
-3. `<data>/adw` and the registry anchor are in `host_protected_write_paths()` and contain no writable root (`crates/envd/src/exec_sandbox.rs:1469-1475`);
-4. `<data>`, `<data>/adw`, `runs`, each per-run store and the approvals file are owned by the user, are `0700` or `0600`, and have no symlink component;
-5. the registry loads and holds a usable key;
-6. the row's signature meets C-1 to C-9 for the recomputed challenge, `expires_at` is at most 24 hours after `issued_at`, and the time is before `expires_at` and before the halt's `retain_until`.
+| Check of OV-1 | What this design supplies | Where it is read |
+|---|---|---|
+| 2 `not-honored` | The switch of R4. The rest of this check is the ADR's: a run that is quarantined, purged, unsupported or repaired without a complete recovery; evidence that was shortened or purged; a copy on which the limit cannot be enforced; a legacy record in the journal. | settle sites, crash repair, resume, approve |
+| 3 `isolation` | The live state of this machine. `<data>/adw` and the registry anchor are in `host_protected_write_paths()` and contain no writable root (`crates/envd/src/exec_sandbox.rs:1469-1475`). `<data>`, `<data>/adw`, `runs`, each per-run store, the files beside it (10.6) and the approvals file are owned by the user, are `0700` or `0600`, and have no symlink component. The store and its key cannot be read from a path (I-9). | the same |
+| 4 `excluded-path` | The dispatch records (10.4), never the configuration at resume. Each names a proven combination, has the profile's required capabilities inside `enforced`, has no caveat on one of them, and is `contained`. The route does not yet request or record the capability of I-8 (5.1a), and until it does this check fails. | the same |
+| 8 `no-envelope` | The envelope of 10.3. | resume |
+| 16 `registry` | The registry loads and its anchor is verified (section 7). | resume, at K2 and K3 |
+| 17 `key-unknown`, 18 `key-revoked`, 19 `key-expired` | The entry of the key. A revocation counts here at once, also before an administrator has confirmed it. | resume, at K2 and K3 |
+| 20 `signature` | C-1 to C-4 and C-7 to C-9 for the recomputed challenge. | resume |
+| 21 `approval-expired` | Both signed times (10.3). It also fails when the start is not later than the last repair of the run (10.7). | resume, at K2 and K3 |
+
+The other checks need nothing from this design. The approve verb verifies the envelope with the same code before it stores a row. That is an early refusal; only the readings at resume decide.
 
 The two times at which the gate runs have different results (corrected after the outside review of 2026-12-27, finding 2):
 
-- **Before a halt, at a settle site.** Items 1 to 5 decide whether the host appends the `awaiting-override` halt. While one of them fails, the rejection ends as it does today: the `Rejected` settle, then `RunDone`, and no halt. Item 6 is not read, because no row can exist yet.
-- **After a halt, on resume or in the approve verb.** The run already waits. A failure of any item, item 6 included, is a refusal under OV-1: the host appends nothing, the journal is unchanged, the run keeps waiting, and `RunExit.reason` is `override refused for <phase> attempt <n>: <first failed check>` (OV-1, `0053:1301`; for a journal that waits while approvals are not honored, OV-9, `0053:1459`). It is not turned into a `RunDone`. The run can still be declined.
-
-The names of the failures that this design adds (the switch, isolation unresolved, the registry, the signature, an approval past `expires_at`) and their places in the order of OV-1 are not chosen here. They are for the ADR's author; OV-1 already names `expired` for a halt past `retain_until`.
+- **Before a halt, at a settle site.** The checks that OV-1 names for a settle site decide whether the host appends the `awaiting-override` halt; from this design those are 2, 3 and 4. While one of them fails, the rejection ends as it does today: the `Rejected` settle, then `RunDone`, and no halt. The registry and the key are not read there, because no row can exist yet. (Revision 8: this point also asked for a usable key before the halt. OV-1 reads the registry only on resume.)
+- **After a halt, on resume or in the approve verb.** The run already waits. A failure of any check is a refusal under OV-1: the host appends nothing, the journal is unchanged, the run keeps waiting, and `RunExit.reason` is `override refused for <phase> attempt <n>: <first failed check>` (OV-1, `0053:1301`; for a journal that waits while approvals are not honored, OV-9, `0053:1459`). It is not turned into a `RunDone`. The run can still be declined, except when its journal cannot be read or is unsupported in this build.
 
 ### 10.6 Who may write what
 
-| Object | May create, append, truncate, replace | Enforced against |
+The files and the commands are those of ADR 0053 D6-G13 items 8 to 11 and OV-1 to OV-3. "Under the lock" is the lock of the run journal.
+
+| Object | May create, append, truncate, replace or remove | Enforced against |
 |---|---|---|
-| Run journal, per-run store | The `omp adw run` or `resume` host that holds the writer lock | Paths of the run (R1, R2). Not against other processes of the user; a forged override settle is refused at replay because no signed row matches it. |
-| Approvals file | `omp adw approve`, `revoke`, `decline` | Paths of the run (R1, R2). Any process of the user can write bytes there; only a signed row is honored (R3). |
+| Run journal | The `omp adw run` or `resume` host that holds the lock. `omp adw decline` appends one `RunDone` under the lock and writes nothing else. The rewrite command replaces one old journal as a whole, on an act at a terminal. Repair, shorten and purge write no byte of it. It holds references and typed values, and no free text. | Paths of the run (R1, R2). Not against other processes of the user; a forged override settle is refused at replay because no row matches it. |
+| Per-run evidence store | Put: the same host, and the approve verb for the justification, under the lock. Remove: the release step of the host; a pass, which every `omp` process makes at its start and at least once a day while it runs; and the repair, shorten and purge commands. | Paths of the run, for writes (R1, R2) and for reads (I-9). |
+| Retention record, quarantine file, `.purged` file and export file of the run | The host, a pass and the commands of D6-G13 items 9 and 11. The first values of the retention record are written once and never changed. No pass and no command deletes one of these files. | Paths of the run (R1, R2). Their hashes show damage and not forgery (section 15, item 14). |
+| Managed copies outside the per-run store: the stores of verification and other sessions, the session directory of a native judge turn in the system's temporary directory, delegated journals | The host writes a line in the retention record before it writes a copy. A pass removes the copy at the limit. | Not in the protected tree, except delegated journals. No copy is a source for an override: check 14 reads the per-run store. A copy that is not in the list, or that `omp` cannot remove, gives check 2, `not-honored`. |
+| The key of the evidence store | The approved `KeyProvider`, in the credential store of the operating system. Never in `<data>`, a setting or an environment variable. No provider: nothing is stored, and so no override. | Paths of the run (I-3, I-9). Not against other processes of the user. It is no approval key and signs nothing. |
+| Approvals file | `omp adw approve` and its revoke form (`omp adw approve --revoke`, the ADR's provisional spelling), under the lock and then the file lock. The run host only reads it. `decline` does not touch it. | Paths of the run (R1, R2). Any process of the user can write bytes there; only a signed row is honored (R3). |
+| Authorization of a raw export without a terminal: a row `[[evidence_export]]` in `<data>/ext/grants.toml` | `omp trust`, after an answer at a terminal; revocable there. | Paths of the run (M2 to M5). Not against other processes of the user (M10). It permits an export and is never an approval: no check of an override reads it. |
 | Trust registry | The operator, by a signed change under the anchor | Section 7. |
-| Parents and symlinks | As above | M2 denies both spellings and missing paths (`crates/envd/src/exec_sandbox.rs:1461-1468`; `crates/envd/src/exec_settings/sandbox.rs:672-695`); items 3 to 5 on load. |
+| Every file of a run whose journal a newer `omp` wrote | Nobody in the older `omp`. It gives no override and refuses resume, repair, shorten, purge and rewrite. | The typed state `Unsupported` (D6-G13 item 9). |
+| Parents and symlinks | As above | M2 denies both spellings and missing paths (`crates/envd/src/exec_sandbox.rs:1461-1468`; `crates/envd/src/exec_settings/sandbox.rs:672-695`); checks 3, 5 and 16 of OV-1 on load. |
+
+An `omp` process that a producer starts inside the boundary cannot write this tree, so its pass removes nothing. By the ADR a pass that fails stops no command. The passes that count run outside the boundary.
 
 ### 10.7 Hand-written rows, revocation, expiry
 
 - A row written by hand is never honored: it has no valid signature.
-- Revocation of unused approvals, which the owner accepted: `omp adw revoke` removes an unspent row. A key is revoked by a signed registry change together with the administrator's raise of `min_generation` (section 7). Until the raise is made and the anchor is read back, the revocation is **pending**: the current registry gives the key no standing, but an older signed registry put back in its place restores the key, and its unspent rows are honored again. Only a completed revocation holds against that. A settled override stays in the journal and replays, shown as approved by a key that was revoked later.
-- An approval that expires before the host appends the override settle is not honored. No approval lives longer than 24 hours (the owner, fourth form).
+- Revocation of unused approvals, which the owner accepted: the revoke form of the approve verb removes an unspent row. It is refused once the override settle exists (OV-2). A key is revoked by a signed registry change together with the administrator's raise of `min_generation` (section 7). Until the raise is made and the anchor is read back, the revocation is **pending**: the current registry gives the key no standing, but an older signed registry put back in its place restores the key, and its unspent rows are honored again. Only a completed revocation holds against that. This file proposes that a settled override stays in the journal and replays, shown as approved by a key that was revoked later (question 7 of section 16).
+- An approval that is expired at K2 or K3 is not honored. No approval is older than 24 hours by either of its two times (the owner, fourth form and 2026-12-29).
+- *After a quarantine and a repair* (D6-G13 item 9). While the run is quarantined nothing is honored. An approval from before the repair stays void: it counts only when both signed times are later than the last `repaired` line. An override settle from before the repair is void too. A fresh approval needs a complete and verifiable recovery, a new signing request and a new signature, and it gets the original limit of the evidence.
+- *After a shortening or a purge.* No approval and no override settle of the run counts, also when the new limit has not passed. Whether that holds for a run that has finished already is with the owner (ADR 0053, "For the owner, open after the export and retention answers"; in force: yes).
+- *In an older `omp`.* A run whose journal a newer `omp` wrote gets no override there. The approval keeps its own terms in the newer one.
 
 ### 10.8 How the host keeps the agent from authorizing itself
 
-1. No execution path of the run could write the row, the settle, the bundle or the registry: each met the profile on a proven combination (R1, R2).
+1. No execution path of the run could write the row, the settle, the bundle, the retention record, the quarantine file or the registry: each met the profile on a proven combination (R1, R2).
 2. No process of the user can produce a row that is honored: that needs an operator-verified signature from hardware (R3), under a key that only an operator act can enrol (7).
 3. The approver is a `key:` principal and every executor is a `uid` principal, so `approver_the_run_can_act_as_is_refused` (`0053:1544`) refuses a `uid` approver and passes an enrolled key.
 
@@ -618,11 +667,12 @@ The names of the failures that this design adds (the switch, isolation unresolve
 ADR 0053 now holds the retention rules, by its author (D6-G13). This section follows them and adds no rule. What it follows:
 
 - D6-G13 item 1, rule (3): "The content scan is an existing scanner that was evaluated. ADR 0053 adds no scanner to the runtime and chooses none."
-- The scan is one layer that decides a put, beside the path exclusion and the explicit list of artifacts. Redaction, restricted access, encryption and bounded retention are layers of the store.
-- An excluded item is recorded by the host in the one typed `excluded` list of the bundle, which the halt copies (`0053:587`, `0053:684`; one list: PROVISIONAL council answer, 2 to 1, question 13). An entry holds the kind (a file is kind `UntrackedFile` with the path as its name), the hash, a reason (`DeniedPath`, `SensitiveContent` or `Unrelated`) and whether the item is essential (`0053:689`, `0053:690`). A scanner finding is `SensitiveContent`. The enum has no reason for a scan that could not run; which reason that takes is the ADR's author's choice.
-- D6-G13 item 7 (`0053:699`), bounded retention: the halt carries `retain_until`; after it the bytes are released and no override settle is written. The period is a setting with a fixed upper limit. The owner named it in the fourth form: "At most 30 days". He also ticked: "A crashed run that never finished also releases its evidence after the limit". Both are for the ADR's author to apply in D6-G13; this file follows them. A scanner has no part in that rule.
+- The scan is one layer that decides a put, beside the path exclusion and the explicit list of artifacts. Redaction, restricted access, encryption and bounded retention are layers of the store. Encryption and access control are required for the texts of D6-G13 item 11.
+- D6-G13 item 11: the feedback, the references, the criterion ids that the workflow does not declare, and the details are stored in that store also when no scanner has seen them. They are then marked `Unchecked`, and check 14 of OV-1 gives no override for such an attempt. So the scanner has to read these texts too, before an override is possible. The scanner is a capability of its own, with its own decision and its own slice; it is not in Slice C of the ADR.
+- An excluded item is recorded by the host in the one typed `excluded` list of the bundle, which the halt copies (`0053:587`, `0053:684`; one list: PROVISIONAL council answer, 2 to 1, question 13). An entry holds the kind (a file is kind `UntrackedFile` with the path as its name), the hash, a reason (`DeniedPath`, `SensitiveContent`, `NotAllowlisted` or `Unrelated`) and whether the item is essential (D6-G13 item 1). A scanner finding is `SensitiveContent`. A scan that cannot run is no exclusion with a reason: the attempt gets no halt, and the override is forfeited (D6-G13 item 1, rule (5)).
+- D6-G13 items 7 to 10, bounded retention. The owner named the upper limit in the fourth form: "At most 30 days". The setting `sv_adw_evidence_days` has the default 30, reaches new runs only, and counts from the first storage of evidence. The limit lies in the retention record, so it can be verified without the journal; the halt's `retain_until` is never later. From the limit on, that instant included, no override can use the bytes. `omp` deletes them at its next start and at least once a day while it runs, with the managed copies, and reports each delay. He also ticked: "A crashed run that never finished also releases its evidence after the limit". Exceptions, each reported: a run in quarantine keeps its bytes until a person repairs or purges it, and an older `omp` does not touch the run of a newer one. A scanner has no part in that rule.
 
-What this section is: a paper evaluation of the three scanners that the owner named. None was run and detection quality was not measured, so it does not yet meet "was evaluated" in any measured sense. It chooses and accepts no scanner. The tree has none today: a search for the three names found nothing, and ADR 0053 records that no code finds or masks a secret in a claim, a diff, a payload or a file (`0053:2226`).
+What this section is: a paper evaluation of the three scanners that the owner named. None was run and detection quality was not measured, so it does not yet meet "was evaluated" in any measured sense. It chooses and accepts no scanner. The tree has none today: a search for the three names found nothing, and ADR 0053 records that no code finds or masks a secret in a claim, a diff, a payload or a file. Nothing in this section changed that by 2026-12-29.
 
 | Tool | Licence | Form | Inputs | Network | Fit |
 |---|---|---|---|---|---|
@@ -633,17 +683,18 @@ What this section is: a paper evaluation of the three scanners that the owner na
 Proposed adapter shape, for the ADR's author to take or leave:
 
 - The scanner is an external program that the operator installs and pins by digest, as the Codex program is pinned (`crates/driver/src/delegated_host.rs:14-17`). The runtime gains no scanner of its own.
-- It runs inside the sandbox with the network disabled, before the put, over the item that is a candidate for retention.
+- It runs inside the sandbox with the network disabled, before the put, over the item that is a candidate for retention, the texts of D6-G13 item 11 included.
+- It gets the bytes through a pipe. A tool that needs a file gets a managed copy: its line is in the retention record before the file exists, and the copy goes when the scan ends (D6-G13 item 10).
 - The adapter maps each tool's output to: clean; findings (rule and span, never the matched text, so that the record holds no secret); or error.
-- A finding, a missing scanner, an error or a timeout means that the item is not put, and the host records the exclusion in the ADR's list with its reason. Whether that forfeits the override is the ADR's rule for essential evidence (`excluded_essential_evidence_gives_no_override`), not the adapter's.
-- The adapter never extends `retain_until` and never keeps a copy of what it scanned.
+- A finding means that the item is not put, and the host records the exclusion in the ADR's list with `SensitiveContent`. Whether that forfeits the override is the ADR's rule for essential evidence (`excluded_essential_evidence_gives_no_override`). A missing scanner, an error or a timeout means that the check cannot run: no content is put and the override is forfeited. For a text of item 11 the ADR's own rule holds instead: it can be stored as `Unchecked`, and the attempt gets no override.
+- The adapter never makes a limit later and never keeps a copy of what it scanned.
 
 ## 12. Meeting "approved, implemented, enforced and tested"
 
 | Condition (OV-9, first bullet) | What meets it | State |
 |---|---|---|
 | (1) Approved | A dated owner approval of this design, or of another, recorded in ADR 0053. | Not given. This file cannot give it. |
-| (2) Implemented | Slices S1 to S7. | S0 and S1 in progress; the rest not started. |
+| (2) Implemented | Slices S1 to S7, on top of Slice C and the D5 and D6 work of ADR 0053. | S0, S1 and S3a are pushed; the rest is not started and has no go-ahead. |
 | (3) Enforced | The 10.5 check, failing closed, on every path that can append a `RunHalt` with `awaiting_override` or an override settle. | Not started. |
 | (4) Tested | The tests below, live, on each combination that is to be proven. A runner that is not available is recorded as not run, never as passed. | Not started. |
 
@@ -673,7 +724,13 @@ Authorization contract and registry:
 - `assertion_without_user_verification_gives_no_override` (presence alone)
 - `software_key_cannot_be_enrolled`, `key_without_a_confirmation_class_cannot_be_enrolled`, `unknown_authenticator_kind_gives_no_override`
 - `approval_for_another_evidence_digest_gives_no_override`, `approval_under_another_policy_digest_gives_no_override`
-- `approval_valid_for_more_than_24_hours_is_refused`, `approval_issued_in_the_future_is_refused`
+- `approval_expires_24_hours_after_its_earlier_start` (ADR; it replaces `approval_valid_for_more_than_24_hours_is_refused` of this file), `approval_issued_in_the_future_is_refused` (one case each for `granted_at` and `issued_at`)
+- `signature_from_before_a_repair_gives_no_override` (one case for each of the two times)
+- `signing_component_shows_the_justification_that_it_signs` (its form follows question 2 of section 16)
+- `producer_cannot_read_the_evidence_store_or_its_key` (I-9; live, per combination), `producer_cannot_change_the_retention_files` (the record, the quarantine file, the `.purged` file and the export file)
+- `decline_and_the_run_host_never_write_the_approvals_file`
+- `export_authorization_is_never_an_approval`
+- The tests of the limit, the quarantine, the copies, the unsupported journal, the shortening and the export are the ADR's, in D6-G13 and OV; this file adds none beside them.
 - `security_key_attached_to_the_governed_host_cannot_be_enrolled`, `typed_pin_key_outside_a_separate_device_cannot_be_enrolled`
 - `expired_approval_gives_no_override`, `spent_row_gives_no_second_override`, `revoked_key_gives_no_override`
 - `registry_entry_not_signed_under_the_anchor_is_ignored`, `anchor_the_user_can_write_is_ignored`
@@ -697,27 +754,29 @@ Negative tests in which the agent tries to authorize itself:
 - `approve_answer_over_the_owner_socket_is_not_an_approval`
 - `agent_cannot_enable_overrides_through_config`
 
-Evidence scanner: `scanner_missing_or_failing_excludes_the_item`, `scanner_record_holds_no_matched_text`, `scanner_runs_without_network`. The eligibility effect is tested by the ADR's `excluded_essential_evidence_gives_no_override`.
+Evidence scanner: `scanner_missing_or_failing_gives_no_override` (it replaces `scanner_missing_or_failing_excludes_the_item`), `scanner_leaves_no_unlisted_copy`, `scanner_record_holds_no_matched_text`, `scanner_runs_without_network`. The eligibility effect is tested by the ADR's `excluded_essential_evidence_gives_no_override`.
 
 ## 13. Slices
 
 Each needs its own owner go-ahead. Sizes are relative. This file authorizes none.
 
+Slice C of ADR 0053 ("Implementation gate") is not a slice of this design. The owner released it apart from the override path. It gives the per-run store, the retention record, the passes, the quarantine, the key provider and the read refusal for the store. S6 and S7 need it. Runs that may be overridden run on Linux first, so they need its provider for the Linux Secret Service, which is not built. A Linux host where no Secret Service answers stores no feedback and so gives no override (question 5 of section 16).
+
 | Slice | Content | Owning files | Depends on | Size |
 |---|---|---|---|---|
 | S0 | Pin today's behaviour: a test that shows `write` reaching `<data>/adw`. | `crates/envd/src/tool_document.rs` tests | none | small; pushed |
 | S1 | Add `<data>/adw` to the protected set; create the tree `0700` and files `0600`. | `crates/envd/src/exec_settings/sandbox.rs`, `crates/app/src/adw_cmd.rs`, `crates/journal/src/lib.rs` | S0 | small; pushed. The owner, fourth form: "The journal protection already pushed stays for ordinary runs". |
-| S2 | The isolation profile, the proven table and the dispatch identity record. | `crates/sandbox/src/`, `crates/driver/src/adw/production.rs`, `crates/journal/src/runlog.rs` | S1; the OV-2 text | medium |
-| S3 | Boundary work for Linux with Bubblewrap, on ARM64 and AMD64: containment of tool-started processes, no operator terminal, host IPC closed, and I-8; each with its live negative test. Its first part is slice S3a of 5.1a, which touches the sandbox crate only: AUTHORIZED by the owner (fourth form), built on branch `feat/sandbox-proc-isolate` and about to land. The rest of S3 has no go-ahead; it includes the request and the record of the two capabilities on the ADW route and the six follow-ups of 5.1a. ARM64 and the whole route were probed on 2026-12-29 (5.1a). | `crates/sandbox/src/backends/`, `crates/driver/src/adw/production.rs`, `crates/tools/src/` | S2 | large |
+| S2 | The isolation profile, the proven table and the dispatch identity record. | `crates/sandbox/src/`, `crates/driver/src/adw/production.rs`, `crates/journal/src/runlog.rs` | S1; the OV-2 text; question 3 of section 16 | medium |
+| S3 | Boundary work for Linux with Bubblewrap, on ARM64 and AMD64: containment of tool-started processes, no operator terminal, host IPC closed, and I-8; each with its live negative test. Its first part is slice S3a of 5.1a, which touches the sandbox crate only: AUTHORIZED by the owner (fourth form), landed as `312a1f23b0`. The rest of S3 has no go-ahead; it includes the request and the record of the two capabilities on the ADW route and the six follow-ups of 5.1a. ARM64 and the whole route were probed on 2026-12-29 (5.1a). | `crates/sandbox/src/backends/`, `crates/driver/src/adw/production.rs`, `crates/tools/src/` | S2 | large |
 | S4 | The authorization contract, the host verifier, the test-only authenticator with its two guards (6.4), and the FIDO2 user-verification backend, with separate-device signing. | not designed in detail | an owner decision (questions 1 to 3) | large |
 | S5 | The protected trust registry: signed registry, the anchor with `min_generation`, enrol and revoke verbs, the administrator step of a revocation. | not designed in detail | S4 | medium |
-| S6 | `omp adw approve`, `revoke`, `decline`; added to the protected touch. | `crates/app/src/adw_cmd.rs`, `crates/app/src/cli.rs`, `crates/envd/src/admission.rs` | S4, S5; D5-G3 store release; the OV-2 amendment | medium |
-| S7 | `adw_override_gate` wired into both settle sites, resume and the approve verb; the switch. | `crates/driver/src/adw/` | S2 to S6; the OV-1 to OV-8 build | small |
+| S6 | `omp adw approve` with its revoke form, and `decline`; added to the protected touch. The approve verb puts the justification into the per-run store. | `crates/app/src/adw_cmd.rs`, `crates/app/src/cli.rs`, `crates/envd/src/admission.rs` | S4, S5; D5-G3 store release; the OV-2 amendment; Slice C of the ADR; questions 1, 2 and 4 of section 16 | medium |
+| S7 | `adw_override_gate` wired into both settle sites, resume and the approve verb; the switch. | `crates/driver/src/adw/` | S2 to S6; the OV-1 to OV-8 build; D6-G13 items 1 to 11 | small |
 | S8 | The Apple Secure Enclave backend with its signed helper. | not designed | a signing story (ADR 0070 O3) | large |
 | S9 | Delegated CLIs, MCP servers and debug adapters started through the backend, so that their paths can be proven. | `crates/envd/src/acp_client/`, `crates/envd/src/mcp/`, `crates/envd/src/docserver/` | S2 | large |
 | S10 | macOS-hosted Linux guest execution as an `ExecutionBackend` adapter. | an extension (ADR 0070, `:232`) | ADR 0070 V0; an owner decision | large |
 | S11 | Remote executors: the two proofs of section 8. | not designed | S2 | large |
-| S12 | The evidence scanner adapter. | with D6-G13 | the ADR author's retention rules | medium |
+| S12 | The evidence scanner adapter. The ADR calls it a capability of its own, with its own decision. | with D6-G13 | the ADR author's retention rules | medium |
 
 Checks: `just lintx`, `just clippy`, `just remote-test-pkg <pkg>`. The live tests need a Linux runner with Bubblewrap on each architecture; S1's need a macOS runner too.
 
@@ -725,7 +784,8 @@ Checks: `just lintx`, `just clippy`, `just remote-test-pkg <pkg>`. The live test
 
 - S1, for ordinary workflows too (it stands; the owner, fourth form: "The journal protection already pushed stays for ordinary runs"): the model's `write` tool and sandboxed commands can no longer write `<data>/adw`, and a nested `omp adw run` from a sandboxed shell fails to create its journal. `edit` changes only where `<data>` lies inside the workspace (`crates/envd/src/tool_document.rs:911-913`).
 - S3a, for all sandboxed commands (the owner, fourth form: "Yes, build it for all sandboxed commands"): the system-call filter is on in every Bubblewrap network mode, so in every mode a sandboxed command can no longer trace a process or read its memory, also inside the sandbox, "for example debuggers with the network open". With an open network the kill-family signals stay allowed, so `timeout`, `kill` and job control work; in the other modes they were already denied. A sandboxed child no longer inherits a descriptor that its launch did not declare, and the shell refuses to pass a directory or a process file to a sandboxed command.
-- Every dispatch gains an identity record. It changes no outcome of a run without an override.
+- Every dispatch gains an identity record. It changes no outcome of a run without an override. In the form of a new kind revision it would stop older builds from reading any new run (10.4; question 3 of section 16).
+- I-9: a sandboxed command and a tool of an agent can no longer read the per-run evidence store. This comes with Slice C of the ADR and not with this design.
 - Overrides exist only for runs whose every path was proven, with a registry and an admitted authenticator, and only with the switch on.
 
 ## 15. What stays unsolved
@@ -739,10 +799,12 @@ Checks: `just lintx`, `just clippy`, `just remote-test-pkg <pkg>`. The live test
 7. **History and workspace poisoning.** The record covers one run. An earlier unconfined session, or a script left in the workspace, can act later.
 8. **Time of check.** The file-tool refusal and the write are separate steps (`crates/envd/src/exec_settings/sandbox.rs:726-728`).
 9. **Administrator rights without a password** defeat a root-owned anchor.
-10. **Reads.** Paths of the run can read journals, bundles and the approvals file.
-11. **I-8 is open** (5.1a). S3a closed three gaps on Linux x86_64, by a reported live run: the capability exists, the filter is in every network mode, and undeclared descriptors are sealed. Still open: ARM64; the whole route through `omp adw run`, which does not request or record the capabilities; Seatbelt, which claims neither; the signal rule with an open network, which rests on the process namespace alone; and the six follow-ups listed in 5.1a.
+10. **Reads.** Paths of the run can read journals and the approvals file. For the per-run store, bundles included, that is so until Slice C of the ADR refuses it (I-9). Whether a confined path can reach the session directory of a native judge turn, which lies in the system's temporary directory, was not traced; M1 lets sandboxed commands write temporary directories.
+11. **I-8 is open** (5.1a). S3a closed three gaps on Linux: the capability exists, the filter is in every network mode, and undeclared descriptors are sealed. The probes of 2026-12-29 met the behaviour on AMD64 and, with two gaps, on ARM64, also through `omp adw run`. Still open: the two gaps on ARM64; the route does not request or record the capabilities; Seatbelt, which claims neither; the signal rule with an open network, which rests on the process namespace alone; and the six follow-ups listed in 5.1a.
 12. **A revocation is not instant.** Until the anchor is raised, an older registry restores the key (section 7).
 13. Not analysed: Windows; the relation of M8 to M2; the wire details of each authenticator backend; the guest image; remote attestation.
+14. **The retention files are not signed.** A process of the user outside the boundary can forge a retention record, remove a quarantine file or put back an older copy of the journal and the record together. Nothing in the files shows that (D6-G13 item 9). Only the write isolation protects them, and only from the paths of the run. The signed approval still binds one attempt, its evidence and its two times.
+15. **The justification leaves the host** when it is signed on a separate device. `omp` cannot delete it there (question 2 of section 16).
 
 ## 16. Questions
 
@@ -756,7 +818,7 @@ Accepted by the owner in the third form, and no longer questions: the default-of
 | 2. A PIN typed on the host | "A typed PIN counts only on a separate device" | C-2 (6.1), 6.3, T-5 (7) |
 | 3. "Linux as the default execution environment" | "'Linux by default' applies only to runs that may be overridden" | reading 4 of section 2a, R1 |
 | 4. Apple `container` | "Apple container is allowed as an option, never required" | reading 5 of section 2a, 5.3 |
-| 5. How long an approval may live | "At most 24 hours"; for the evidence, "At most 30 days" | C-6 (6.1), 10.3, 10.5, 10.7, section 11 |
+| 5. How long an approval may live | "At most 24 hours"; for the evidence, "At most 30 days" | C-6 (6.1), 10.3, 10.5, 10.7, section 11; the two starts: section 2c |
 | 6. The S1 change to ordinary workflows | "The journal protection already pushed stays for ordinary runs" | sections 13 and 14 |
 | 7. I-8 and the filter | "Isolation from host processes is required, with the system-call filter on in every network mode" | I-8 (5.1), 5.1a, 10.5 |
 | 8. An administrator act for each revocation | "Revoking a key is complete only after an administrator confirms it" | section 7, 10.7 |
@@ -769,14 +831,70 @@ Accepted by the owner in the third form, and no longer questions: the default-of
 | 2. Which authenticator backends first? | Q21 | FIDO2 with user verification, then Secure Enclave; TPM is not an authenticator | 3 to 0 |
 | 6. The registry and its anchor | Q22 | A signed registry under an anchor; the anchor is not written once. The revocation half is now the owner's rule (fourth form). | 3 to 0 that the text changes; 2 to 1 for this rule (Zoom: one root-owned file) |
 | 8. What a remote executor must prove | Q23 | Both proofs of section 8; excluded meanwhile | 2 to 1 (Zoom: exclude until a remote design is approved) |
-| 9. The signature envelope outside the ten-field digest | Q24 | Yes | 3 to 0; two points left OPEN for the ADR's author (10.3) |
+| 9. The signature envelope outside the ten-field digest | Q24 | Yes | 3 to 0; two points left OPEN (10.3; question 6 below) |
 | 11. The isolation profile and the "proven" bar | Q25 | As written | 2 to 1; I-8 is now a requirement by the owner's words, and unproven |
 
 **For the owner only, unanswered.**
 
-1. **The approval of this design, the RF-10 answer and the acceptance of a secret scanner.** The owner's answer of the fourth form: "Not yet: isolation is unproven and no scanner has been run". Recommendation: unchanged, none of the three now. What would change it: S3a built and its live tests passed on each combination that is to be proven (5.1a), and a scanner run on real evidence (section 11).
+1. **The approval of this design, the RF-10 answer and the acceptance of a secret scanner.** The owner's answer of the fourth form: "Not yet: isolation is unproven and no scanner has been run". Recommendation: unchanged, none of the three now. What would change it: the live tests passed on each combination that is to be proven, with the capability requested and recorded on the route (5.1a); a scanner run on real evidence (section 11); and the seven decisions below. S3a is built since then.
+
+**Open since the answers of 2026-12-29 (revision 8).** The owner's words do not settle these. Nothing is chosen here. While one is open, the part of the design that needs it is incomplete, and overrides stay off in any case.
+
+1. **When does the operator sign, and whose clock counts?** `granted_at` is inside the signed row, so it must be fixed before the signature. ADR 0053 takes `granted_at` at K5, just before it writes the row, and holds no lock while a person acts.
+   - A: two steps. `approve` makes its checks, stores the justification, fixes `granted_at` and `issued_at` from the host clock, writes a signing request and ends. A second call brings the signature, repeats every check with a new reading, and writes the row. K5 in OV-1 then has to be amended.
+   - B: one call that does the same and waits for the signature without a lock. The same amendment. The terminal must stay open until the device answers.
+   - C: as A, but `issued_at` comes from the clock of the signing device. A device clock that is behind makes the approval shorter; one that is ahead gets it refused.
+   - Recommendation: A. A separate device needs time, and one clock leaves nothing to compare.
+2. **How does a separate device show the justification, and what is signed?** The row holds only the hash of the sealed text. The device must show the words, and the ADR lets no hash of the plain words stand in the journal or in a row.
+   - A: the request carries the words. The challenge also covers a hash of the words with a random salt; the salt is sealed with the text in the store. The device shows the words and proves them against that hash. The copy on the device counts as an export that the user made, with the ADR's warning and its export event.
+   - B: the operator types the words on the device, and they come back with the signature. The governed host then seals them. The words exist on the device too, and OV-3, which reads them at the terminal of the host, has to be amended.
+   - C: no separate device for the first release; only a signed helper on the host (`exclusive-helper`). No words leave the host. That needs a signed build, which omp has only as a plan (ADR 0070 O3), and drops the recommended deployment of 6.2.
+   - Recommendation: A. It keeps the recommended deployment, and the operator sees what he signs.
+3. **What form has the dispatch identity record (10.4)?**
+   - A: optional fields on the dispatch record of today, as `confinement` is. Older builds still read ordinary runs. A dispatch without the fields gives no override.
+   - B: a new kind revision for every run. An older build then finds each new run unsupported.
+   - C: a new kind revision only while the switch of R4 is on.
+   - Recommendation: A. It follows what the owner chose for the file listing.
+4. **What is the default of the setting that lowers the 24 hours?** ADR 0053 leaves its name and its default open, and check 21 fails until both exist.
+   - A: 24 hours, the owner's limit. A user can lower it.
+   - B: a shorter time, for example 8 hours. A user can then raise it to 24.
+   - Recommendation: A. It is how he set the evidence period: the default is the upper limit.
+5. **What about a Linux host where no Secret Service answers, such as a server without a desktop session?** No key means no stored feedback, and so no override.
+   - A (follows from his answer on the key): no override on such a host.
+   - B: choose and build one headless key-management backend before the first override. He called such backends optional, and none is chosen.
+   - Recommendation: A for the first release, and B when such a host is needed.
+6. **What does the override settle keep of the signature, and what does a replay verify?** ADR 0053 OV-2, point (e).
+   - A: the settle carries the envelope and the public key. A replay verifies the signature from the journal alone. Whether the key was enrolled at that time stays as recorded. Check 4 of OV-4, the equality of the whole settle, needs a defined input for these fields.
+   - B: the settle keeps only `approval_digest`, and a replay reads the envelope in the approvals file. The audit then rests on that file.
+   - Recommendation: A. The envelope holds typed values only, so it may stand in the journal.
+7. **What does the later revocation of a key mean for an override that is already in the journal?** ADR 0053 OV-2, point (f).
+   - A: it stays, shown as approved by a key that was revoked later. This is the proposal of 10.7.
+   - B: it becomes void, and the run is no longer reported as accepted.
+   - Recommendation: A for a normal revocation. A key that was misused is another case: the override itself has to be judged then, and no command for that exists.
+
+One more question touches 10.7 and is asked in ADR 0053, not here: whether a finished acceptance falls when its evidence is shortened or purged on purpose.
 
 ## 17. Revisions
+
+**Revision 7 to 8: the owner's answers of 2026-12-29.** Compared with ADR 0053 at commit `e8fcd76171`.
+
+| Disagreement | Change |
+|---|---|
+| The 24 hours started at `issued_at` alone | The earlier of the two signed times; expired at the exact instant (2b, C-6, R3, 10.3, 10.5, 10.7) |
+| "After `retain_until`" released the bytes and ended the override | At the limit, that instant included; the limit is the earliest of the halt, the retention record and its `shortened` lines (10.3, section 11) |
+| The 30 days had no start and no default here | First storage of evidence; default 30; new runs only (2b, section 11) |
+| The signing component showed ten fields, of which the last is now a hash | It must show the words; how is question 2 (10.1) |
+| `decline` was a writer of the approvals file, and the revoke verb had its own name | `decline` appends to the journal only; the ADR's spelling (10.6, 10.7, S6) |
+| The writers did not include passes, repair, shorten, purge, the rewrite command and the export authorization, nor the files they write | The table of 10.6 |
+| The gate had a list and an order of its own, left the names open, and asked for a usable key before the halt | The checks of OV-1 (10.5) |
+| Nothing was said on a quarantine, a repair, a shortening or a newer journal | 10.5 to 10.7 |
+| Paths of the run could read the evidence store | I-9; Slice C of the ADR has to build it (5.1, section 15) |
+| A remote or delegated path could become eligible by the profile alone | It also has to meet the ADR's storage rule (section 8) |
+| A new kind revision for every dispatch | Withdrawn; question 3 (10.4) |
+| A failed scan was an exclusion, and the enum lacked `NotAllowlisted` | It forfeits the override; texts can be stored as `Unchecked` and then give none (section 11) |
+| A scanner could get a file that no list names | A pipe, or a listed copy (section 11) |
+| The slices did not name Slice C or the Linux key provider | Section 13 |
+| The state of S0, S1, S3a and I-8 was older than section 5.1a | Status, section 9, 12, 13 and 15. I-8 stays OPEN. |
 
 **Revision 1 to 2: the fresh-context review (NOT-READY, 8 findings).** Every finding was checked against the source and fixed.
 
