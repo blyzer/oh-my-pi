@@ -11,6 +11,7 @@ pub mod control;
 pub mod dial;
 pub mod dispatch;
 pub mod extensions;
+pub mod guards;
 pub mod lifecycle;
 pub mod params;
 pub mod presentation;
@@ -40,6 +41,8 @@ pub use extensions::{
 	SealedHookRegistration, SealedRegistryEvidence, SealedRegistryEvidenceError,
 	register_extension_setting_convars, seal_registry_evidence,
 };
+pub(crate) use guards::ExtensionGuards;
+pub use guards::{GuardCoverage, UnadmittedExtension};
 pub use lifecycle::{
 	ActivateReason, ActivationCause, ActivationDisposition, ActivationEvent, ActivationTrigger,
 	AvailabilityBatch, AvailabilitySink, ControlLifecycleHost, DeclarationDrift, DeclarationSet,

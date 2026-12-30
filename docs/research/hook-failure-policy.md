@@ -163,14 +163,40 @@ only pass the rules on.
   to the session and refuses `eval` before it starts ("not bound for this
   owner"), as before this change. Whoever makes `eval` work there must relay
   `authorize_call` to the session first.
-- An extension that fails to start, or whose registry is refused, has no hooks:
-  omp logs a warning and its calls run unguarded, those of the model and those of
-  a cell. `docs/py/05-hooks.md` (§3.13) promises a refusal from the manifest
-  declaration instead; it is not built (`activate_control_hosts` and `spawn`,
-  `crates/envd/src/worker.rs`).
 - `dyn <tool>` in a `bash` command, and `omp.devices.invoke` in an extension,
   reach a tool without the hooks of that tool, from the model's calls and from a
   cell alike. The `bash` call itself is judged.
+
+### An extension that cannot answer
+
+Owner decision of 2026-12-29: "Fail closed for every operation covered by an
+unavailable mandatory guard. Preserve unrelated tool execution. If guard coverage
+cannot be determined reliably, deny all potentially affected operations. Only
+trusted user authorization may disable optional guards; mandatory policies cannot
+be silently disabled."
+
+`crates/envd/src/exthost/guards.rs` builds the refusals that
+`docs/py/05-hooks.md` (§3.13) promises:
+
+1. The manifest names the guards. A gate event whose catalog class is `DENY` is a
+   guard whatever the manifest says; another event is one when its row says
+   `fail-closed`. Observers and domain hooks are not guards.
+2. The guards are closed before a host starts. Only a host that is activated, with
+   its hooks installed, opens them. A failed start, a refused registry, a failed
+   activation, a lost host, a failed reload and a quarantine close them.
+3. The hooks that the code registers are added before the registry is accepted or
+   refused, so a manifest cannot hide a guard.
+4. Coverage is unknown when the manifest cannot be read, when it names an event
+   that omp does not know, and for a module that may declare hooks at run time and
+   did not. Then every event of class `DENY` is refused.
+5. The refusal is made in the gate (`HookGate::close_guards`), so a call of the
+   model, a call of a cell and an agent start get the same one. It names the
+   extension, the hook, the cause and what the user can do. No message of an
+   extension opens a guard.
+6. The user disables an extension with `cl_disabled_extensions`. A project's
+   `config.cfg` cannot set it, a model cannot write it, and the exec sandbox
+   protects the file. With the sandbox off, a model's shell can edit that file as
+   it can edit every file of the user; the change counts from the next session.
 
 ## Sentences of ADR 0087 that change
 

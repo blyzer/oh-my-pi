@@ -28,8 +28,8 @@ use omp_ai::{
 use omp_cache::telemetry_cache::TelemetryIndex;
 use omp_catalog::ProviderId;
 use omp_contract::{
-	CallOrigin, GateDecision, GateEvent, GateOutcome, HookDispatch as AgentHookDispatch, HookGate,
-	HookPatch, HookPhase, OBSERVE_HANDLER_CAP,
+	CallOrigin, GateDecision, GateEvent, GateOutcome, HookDispatch as AgentHookDispatch,
+	HookEventDescriptor, HookGate, HookPatch, HookPhase, OBSERVE_HANDLER_CAP,
 };
 use omp_core::{ExposeSecret as _, InvocationPhase, LifecyclePhase, SecretString, Str, Ulid, sf};
 use omp_proto::{prost::Message as _, toolhost::v1::HookEventId};
@@ -1068,6 +1068,15 @@ impl HookControlFactory {
 				.and_then(|payload| payload.get("origin"))
 				.and_then(JsonValue::as_str)
 				== Some(<&str>::from(CallOrigin::Eval));
+		// An extension can ask for this decision over CONTROL, past the gate.
+		if let Some(reason) = arguments
+			.get("event")
+			.and_then(JsonValue::as_str)
+			.and_then(HookEventDescriptor::named)
+			.and_then(|event| self.admission_gate.closed_guard(event.id))
+		{
+			return Ok(json!({"kind": "deny", "reason": reason}));
+		}
 		let mut last = None;
 		let mut decision = self
 			.compose_rows(context, arguments, nested, &mut last)
@@ -1086,7 +1095,8 @@ impl HookControlFactory {
 		Ok(decision)
 	}
 
-	/// [`Self::compose`]; `last` is the hook asked last and its extension.
+	/// [`Self::compose`]; `last` is the hook asked last and its extension, unless
+	/// the decision names them.
 	async fn compose_rows(
 		&self,
 		context: &ControlRequestContext,
@@ -1161,7 +1171,7 @@ impl HookControlFactory {
 			let result = match result {
 				Ok(result) => result,
 				Err(error) => {
-					match hook_callback_failure(row.on_failure.unwrap_or(policy.on_failure), error) {
+					match failed_hook_decision(&row, &policy, error, last) {
 						None => continue,
 						Some(decision) => return Ok(decision),
 					}
@@ -1180,7 +1190,7 @@ impl HookControlFactory {
 					"HookContractError",
 					"hook callback returned a non-object decision",
 				);
-				match hook_callback_failure(row.on_failure.unwrap_or(policy.on_failure), error) {
+				match failed_hook_decision(&row, &policy, error, last) {
 					None => continue,
 					Some(decision) => return Ok(decision),
 				}
@@ -1191,7 +1201,7 @@ impl HookControlFactory {
 					"HookContractError",
 					"hook callback returned a decision illegal in its phase",
 				);
-				match hook_callback_failure(row.on_failure.unwrap_or(policy.on_failure), error) {
+				match failed_hook_decision(&row, &policy, error, last) {
 					None => continue,
 					Some(decision) => return Ok(decision),
 				}
@@ -1204,7 +1214,7 @@ impl HookControlFactory {
 							"HookContractError",
 							"approval decision omitted its specification",
 						);
-						match hook_callback_failure(row.on_failure.unwrap_or(policy.on_failure), error) {
+						match failed_hook_decision(&row, &policy, error, last) {
 							None => continue,
 							Some(decision) => return Ok(decision),
 						}
@@ -1226,7 +1236,7 @@ impl HookControlFactory {
 						&mut modification,
 						decision,
 					) {
-						match hook_callback_failure(row.on_failure.unwrap_or(policy.on_failure), error) {
+						match failed_hook_decision(&row, &policy, error, last) {
 							None => continue,
 							Some(decision) => return Ok(decision),
 						}
@@ -2140,6 +2150,27 @@ fn hook_callback_failure(
 			"code": error.code.as_str(),
 		})
 	})
+}
+
+/// [`hook_callback_failure`] for `row`, with a reason that names the hook and
+/// its extension. It clears `last`, so that nothing names them again.
+fn failed_hook_decision(
+	row: &HookSubscription,
+	policy: &HookEventPolicy,
+	error: ControlProtocolError,
+	last: &mut Option<(Str, Str)>,
+) -> Option<JsonValue> {
+	let reason = sf!(
+		"hook {} of extension {} could not judge this operation: {}",
+		row.name,
+		row.identity.extension,
+		error.message
+	);
+	let mut decision =
+		hook_callback_failure(row.on_failure.unwrap_or(policy.on_failure), error)?;
+	decision["reason"] = JsonValue::String(reason.to_string());
+	*last = None;
+	Some(decision)
 }
 
 fn hook_decision_is_legal(phase: &str, kind: Option<&str>) -> bool {

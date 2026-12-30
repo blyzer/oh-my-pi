@@ -2,6 +2,7 @@
 //! Subscription masks and the per-invocation hook decision procedure.
 
 use std::{
+	collections::BTreeMap,
 	sync::{
 		Arc,
 		atomic::{AtomicU64, Ordering},
@@ -1454,6 +1455,24 @@ impl Drop for PendingGuard<'_> {
 	}
 }
 
+/// One guard that nothing can answer for: every operation it covers is refused
+/// with `refusal`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ClosedGuard {
+	/// The event the guard decides about.
+	pub event:   HookEventId,
+	/// Why, and what the user can do. It names the extension and the hook.
+	pub refusal: Str,
+}
+
+/// The masks before [`ClosedGuard`]s are added, and those guards by owner.
+#[derive(Default)]
+struct GuardTable {
+	mask:        [u64; MASK_WORDS],
+	fail_closed: [u64; MASK_WORDS],
+	closed:      BTreeMap<Str, Box<[ClosedGuard]>>,
+}
+
 /// Core-owned subscription bitmap, dispatch queue, and pending reply table.
 ///
 /// Unsubscribed emission performs only one relaxed load, one bit-and, and a
@@ -1461,6 +1480,7 @@ impl Drop for PendingGuard<'_> {
 pub struct HookGate {
 	mask:              [AtomicU64; MASK_WORDS],
 	fail_closed:       [AtomicU64; MASK_WORDS],
+	guards:            Mutex<GuardTable>,
 	dispatch:          flume::Sender<HookDispatch>,
 	pending:           Mutex<omp_core::SparseMap<u64, Pending>>,
 	next_id:           AtomicU64,
@@ -1516,6 +1536,7 @@ impl HookGate {
 			Self {
 				mask: [const { AtomicU64::new(0) }; MASK_WORDS],
 				fail_closed: [const { AtomicU64::new(0) }; MASK_WORDS],
+				guards: Mutex::new(GuardTable::default()),
 				dispatch,
 				pending: Mutex::new(omp_core::SparseMap::new()),
 				next_id: AtomicU64::new(1),
@@ -1566,10 +1587,58 @@ impl HookGate {
 	/// outside [`HookPhase::Observe`] answers with [`OnFailure::Deny`]: an
 	/// observer decides nothing.
 	pub fn replace_masks(&self, mask: u128, fail_closed: u128) {
-		self.mask[0].store(mask as u64, Ordering::Release);
-		self.mask[1].store((mask >> 64) as u64, Ordering::Release);
-		self.fail_closed[0].store(fail_closed as u64, Ordering::Release);
-		self.fail_closed[1].store((fail_closed >> 64) as u64, Ordering::Release);
+		let mut guards = self.guards.lock();
+		guards.mask = [mask as u64, (mask >> 64) as u64];
+		guards.fail_closed = [fail_closed as u64, (fail_closed >> 64) as u64];
+		self.publish_masks(&guards);
+	}
+
+	/// Publishes what is subscribed plus every closed guard. The caller holds
+	/// the table, so two changes cannot publish out of order.
+	fn publish_masks(&self, guards: &GuardTable) {
+		let mut closed = [0_u64; MASK_WORDS];
+		for guard in guards.closed.values().flatten() {
+			let (word, bit) = event_position(guard.event);
+			closed[word] |= bit;
+		}
+		for (word, closed) in closed.into_iter().enumerate() {
+			self.mask[word].store(guards.mask[word] | closed, Ordering::Release);
+			self.fail_closed[word].store(guards.fail_closed[word] | closed, Ordering::Release);
+		}
+	}
+
+	/// Refuses every operation that `guards` cover, for every caller, until
+	/// [`Self::open_guards`]. Replaces what `owner` closed before.
+	///
+	/// This is the fail-closed stub of an extension that cannot answer
+	/// (`docs/py/05-hooks.md` §3.13). No extension reaches it: the CONTROL
+	/// protocol has no operation that opens a guard.
+	pub fn close_guards(&self, owner: Str, guards: Box<[ClosedGuard]>) {
+		let mut table = self.guards.lock();
+		table.closed.insert(owner, guards);
+		self.publish_masks(&table);
+	}
+
+	/// Lifts what `owner` closed: its hooks answer again.
+	pub fn open_guards(&self, owner: &str) {
+		let mut table = self.guards.lock();
+		table.closed.remove(owner);
+		self.publish_masks(&table);
+	}
+
+	/// The refusal of the first closed guard of `event`.
+	pub fn closed_guard(&self, event: HookEventId) -> Option<Str> {
+		if !self.guarded(event) {
+			return None;
+		}
+		self
+			.guards
+			.lock()
+			.closed
+			.values()
+			.flatten()
+			.find(|guard| guard.event == event)
+			.map(|guard| guard.refusal.clone())
 	}
 
 	/// Replaces one host's subscriptions and publishes their event bits.
@@ -1603,12 +1672,10 @@ impl HookGate {
 				guards[word] |= bit;
 			}
 		}
-		for (word, value) in self.mask.iter().zip(mask) {
-			word.store(value, Ordering::Release);
-		}
-		for (word, value) in self.fail_closed.iter().zip(guards) {
-			word.store(value, Ordering::Release);
-		}
+		let mut table = self.guards.lock();
+		table.mask = mask;
+		table.fail_closed = guards;
+		self.publish_masks(&table);
 		Ok(())
 	}
 
@@ -1735,6 +1802,9 @@ impl HookGate {
 		mut event: GateEvent,
 		voters: ExtensionVoters,
 	) -> GateOutcome {
+		if let Some(reason) = self.closed_guard(event_id) {
+			return GateOutcome::Deny { event, reason, policy: None, trail: Vec::new() };
+		}
 		if self.delegated {
 			return self.gate_delegated(event_id, event).await;
 		}
@@ -2481,6 +2551,69 @@ mod tests {
 			assert_eq!(decision.is_err(), guarded, "{origin:?}: {decision:?}");
 			assert_eq!(*asked.lock(), expected, "{origin:?}");
 		}
+	}
+
+	/// A closed guard refuses its event for every caller and asks no host, and
+	/// leaves every other event alone. A later subscription does not open it.
+	#[tokio::test]
+	async fn a_closed_guard_refuses_model_calls_and_nested_calls() {
+		struct Unrestricted;
+		impl super::CallRules<()> for Unrestricted {
+			fn check(&self, _: &str, _: &serde_json::Value) -> Result<(), ()> {
+				Ok(())
+			}
+		}
+		let (gate, receiver) = HookGate::channel();
+		let gate = Arc::new(gate);
+		let hooks = LifecycleHooks::new(Arc::clone(&gate));
+		let registry = omp_tool::Registry::new();
+		let decide = async |origin| {
+			hooks
+				.authorize_call(
+					&registry,
+					super::CallRequest {
+						origin,
+						session_id: "s",
+						turn_id: "t",
+						call_id: "c",
+						identity: omp_tool::ToolIdentity {
+							name: sf!("bash"),
+							rev:  omp_tool::Rev { family: Str::default(), n: 1 },
+						},
+						args: serde_json::json!({}),
+						raw_args: None,
+					},
+					&Unrestricted,
+				)
+				.await
+		};
+		let origins = [super::CallOrigin::Model, super::CallOrigin::Eval];
+		for origin in origins {
+			assert!(decide(origin).await.is_ok(), "control: nothing guards {origin:?}");
+		}
+		gate.close_guards(
+			sf!("acme"),
+			Box::new([super::ClosedGuard {
+				event:   HookEventId::HookEventToolCall,
+				refusal: sf!("acme is down"),
+			}]),
+		);
+		gate.replace_masks(0, 0);
+		gate.subscribe("test", []).unwrap();
+		for origin in origins {
+			match decide(origin).await {
+				Err(super::CallRefusal::Hook(reason)) => assert_eq!(reason, "acme is down"),
+				other => panic!("{origin:?}: {other:?}"),
+			}
+		}
+		assert!(!gate.subscribed(HookEventId::HookEventSubagentSpawn));
+		gate.open_guards("another");
+		assert!(decide(super::CallOrigin::Eval).await.is_err(), "only its owner opens a guard");
+		gate.open_guards("acme");
+		for origin in origins {
+			assert!(decide(origin).await.is_ok(), "{origin:?} after the guard is back");
+		}
+		assert!(receiver.is_empty(), "a closed guard asked a host");
 	}
 
 	/// A scripted in-process host recording what it saw.

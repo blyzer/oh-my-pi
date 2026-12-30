@@ -51,8 +51,8 @@ use crate::{
 	exthost::{
 		ActivationCause, ActivationEvent, ActivationTrigger, AvailabilityBatch, AvailabilitySink,
 		CallbackConcurrency, CancellationOutcome, ControlAuthority, ControlAuthorityFactory,
-		ControlCompositionError, ControlQuotaRuntime, EventDeadline, ExtensionManifest,
-		GenerationFence, HostControlAuthorityFactory, LifecycleHost, RunningHost, RunningHostError,
+		ControlCompositionError, ControlQuotaRuntime, EventDeadline, ExtensionGuards,
+		ExtensionManifest, GenerationFence, HostControlAuthorityFactory, LifecycleHost, RunningHost, RunningHostError,
 		ServiceBroker, ServiceKey, ServiceResponse, SpawnSpec, SpawnedHost,
 		control::{
 			ContributedValueDelivery, ControlAuthoritySnapshot, ControlConnectionIdentity,
@@ -1210,6 +1210,7 @@ struct PendingControlActivation {
 	hook_control:         Option<Arc<HookControlFactory>>,
 	quota_runtime:        ControlQuotaRuntime,
 	lifecycle_gate:       Option<Arc<HookGate>>,
+	guards:               Option<Arc<ExtensionGuards>>,
 	registered_ui:        Arc<RwLock<Option<RegisterUi>>>,
 	availability:         Arc<RwLock<AvailabilityBatch>>,
 	availability_sink:    Arc<Mutex<Option<Arc<dyn AvailabilitySink>>>>,
@@ -1226,6 +1227,30 @@ struct PendingControlActivation {
 	/// (ADR 0050 S4).
 	scheme_generation:    Option<Arc<crate::tool_url::scheme_generation::SchemeGeneration>>,
 }
+
+impl PendingControlActivation {
+	/// Refuses what this extension guards, because this host generation is down.
+	fn close_guards(&self, cause: &'static str) {
+		if let Some(guards) = &self.guards {
+			guards.close(self.identity.host_generation, cause);
+		}
+	}
+
+	/// The same, because this host generation could not start.
+	fn fail_guards(&self, cause: impl fmt::Display) {
+		if let Some(guards) = &self.guards {
+			guards.fail(self.identity.host_generation, cause);
+		}
+	}
+
+	/// Lets the hooks of this host generation answer again.
+	fn open_guards(&self, evidence: &SealedRegistryEvidence) {
+		if let Some(guards) = &self.guards {
+			guards.open(self.identity.host_generation, &evidence.hooks);
+		}
+	}
+}
+
 struct LiveControlRoute {
 	control:  RwLock<ControlHandle>,
 	identity: RwLock<Arc<ControlConnectionIdentity>>,
@@ -1488,6 +1513,7 @@ async fn freeze_control_registry(
 	settings: &serde_json::Map<String, serde_json::Value>,
 	timeout: Duration,
 	scheme_generation: Option<&Arc<crate::tool_url::scheme_generation::SchemeGeneration>>,
+	guards: Option<&ExtensionGuards>,
 ) -> Result<Arc<SealedRegistryEvidence>, ExtHostError> {
 	let mut authority = python_registration_authority(
 		&HostKey::new(identity.layer.clone(), identity.tier.clone(), identity.extension.clone()),
@@ -1508,6 +1534,9 @@ async fn freeze_control_registry(
 		})
 		.await
 		.map_err(ExtHostError::ControlRuntime)?;
+	if let Some(guards) = guards {
+		guards.learn(&payload);
+	}
 	normalize_control_availability(manifest, &mut payload)?;
 	if let Some(generation) = scheme_generation {
 		let fetch = scheme_fetch_capability(identity.capabilities.as_ref());
@@ -1638,6 +1667,7 @@ fn publish_availability(
 }
 
 fn publish_host_down(activation: &PendingControlActivation, reason: &'static str) {
+	activation.close_guards(reason);
 	// D6: schemes are not live while the host is down. Successful FREEZE
 	// re-folds via replace_owner with the advanced CONTROL identity.
 	if let Some(generation) = activation.scheme_generation.as_ref() {
@@ -1779,6 +1809,7 @@ pub struct ExtHostSupervisor {
 	watchers:             Vec<LinkWatcher>,
 	lifecycle_gate:       Option<Arc<HookGate>>,
 	lifecycle_manifests:  Arc<[ExtensionManifest]>,
+	guards:               BTreeMap<HostKey, Arc<ExtensionGuards>>,
 }
 impl ExtHostSupervisor {
 	/// Starts and verifies every configured active extension.
@@ -1795,6 +1826,15 @@ impl ExtHostSupervisor {
 		let quota_runtime = config.quota_runtime();
 		let authority_snapshot = initial_authority_snapshot(&config);
 		let lifecycle_gate = hook_control.as_ref().map(|hooks| hooks.admission_gate());
+		// Closed before anything starts, so no failure below can leave one open.
+		let guards = lifecycle_gate
+			.iter()
+			.flat_map(|gate| {
+				config.extensions.iter().map(|extension| {
+					(extension.key.clone(), ExtensionGuards::register(Arc::clone(gate), extension))
+				})
+			})
+			.collect::<BTreeMap<_, _>>();
 		let lifecycle_manifests = config
 			.extensions
 			.iter()
@@ -1866,6 +1906,9 @@ impl ExtHostSupervisor {
 				.copied()
 				.find(|trigger| trigger.requires_host())
 			else {
+				if let Some(guards) = guards.get(&extension.key) {
+					guards.fail(1, "its manifest has no activation trigger that starts a host");
+				}
 				continue;
 			};
 			let python_site = extension.python_site.as_ref().ok_or_else(|| {
@@ -1895,6 +1938,20 @@ impl ExtHostSupervisor {
 			modules.push(extension.manifest.entry.clone());
 			modules.extend(extension.manifest.declaration_modules.iter().cloned());
 			let manifest_snapshot = control_manifest_snapshot(extension)?;
+			let extension_guards = guards.get(&extension.key);
+			// One extension that does not start costs the session that extension and
+			// what it guards, nothing else.
+			let contain = |failure: &'static str, error: &dyn fmt::Display| {
+				tracing::warn!(
+					extension_id = %extension.key.extension(),
+					%error,
+					failure,
+					"Python extension did not start; containing failure",
+				);
+				if let Some(guards) = extension_guards {
+					guards.fail(1, format_args!("{failure}: {error}"));
+				}
+			};
 			let spawned = match spawn(SpawnSpec {
 				key: extension.key.clone(),
 				executable: extension
@@ -1922,30 +1979,29 @@ impl ExtHostSupervisor {
 			.await
 			{
 				Ok(spawned) => spawned,
-				Err(error @ crate::exthost::SpawnError::Python(_)) => {
-					tracing::warn!(
-						extension_id = %extension.key.extension(),
-						error = %error,
-						"Python extension child failed to load; containing failure",
-					);
+				Err(error) => {
+					contain("its host could not be started", &error);
 					continue;
 				},
-				Err(error) => {
-					return Err(ExtHostError::Spawn(error));
-				},
 			};
-			let running = spawned
+			let running = match spawned
 				.start_control((*identity).clone(), authority, &authority_snapshot)
 				.await
-				.map_err(ExtHostError::Restart)?;
+			{
+				Ok(running) => running,
+				Err(error) => {
+					contain("its host did not connect", &error);
+					continue;
+				},
+			};
 			let receipt = quota_runtime
 				.receipt(config.session_id.as_str(), &extension.key)
 				.map_err(ExtHostError::Quota)?;
-			running
-				.control()
-				.install_resource_receipt(&receipt)
-				.await
-				.map_err(ExtHostError::ControlRuntime)?;
+			if let Err(error) = running.control().install_resource_receipt(&receipt).await {
+				contain("its host stopped while it started", &error);
+				running.shutdown().await;
+				continue;
+			}
 			let evidence = match time::timeout(
 				config.spawn_timeout,
 				freeze_control_registry(
@@ -1956,17 +2012,14 @@ impl ExtHostSupervisor {
 					&extension.settings,
 					config.spawn_timeout,
 					config.scheme_generation.as_ref(),
+					extension_guards.map(Arc::as_ref),
 				),
 			)
 			.await
 			{
 				Ok(Ok(evidence)) => evidence,
 				Ok(Err(error)) => {
-					tracing::warn!(
-						extension_id = %extension.key.extension(),
-						error = %error,
-						"Python extension registry freeze failed; containing failure",
-					);
+					contain("its registry was refused", &error);
 					running.shutdown().await;
 					continue 'extension;
 				},
@@ -1981,6 +2034,9 @@ impl ExtHostSupervisor {
 						output_tail = %String::from_utf8_lossy(&tail[start..]).trim(),
 						"Python extension registry freeze timed out; containing failure",
 					);
+					if let Some(guards) = extension_guards {
+						guards.fail(1, "its host did not finish loading in time");
+					}
 					running.shutdown().await;
 					continue 'extension;
 				},
@@ -2014,6 +2070,7 @@ impl ExtHostSupervisor {
 				hook_control: hook_control.clone(),
 				quota_runtime: quota_runtime.clone(),
 				lifecycle_gate: hook_control.as_ref().map(|hooks| hooks.admission_gate()),
+				guards: extension_guards.cloned(),
 				registered_ui: Arc::new(RwLock::new(Some(evidence.ui_registration.clone()))),
 				availability: Arc::new(RwLock::new(evidence_availability(&evidence))),
 				availability_sink: Arc::clone(&availability_sink),
@@ -2202,6 +2259,7 @@ impl ExtHostSupervisor {
 			watchers,
 			lifecycle_gate,
 			lifecycle_manifests,
+			guards,
 		})
 	}
 
@@ -2239,6 +2297,8 @@ impl ExtHostSupervisor {
 							error = %error,
 							"Python extension hook registry was rejected; containing failure",
 						);
+						activation
+							.fail_guards(format_args!("its hook registry was refused: {error}"));
 						self.frozen_registry.lock().remove(&(
 							activation.identity.layer.clone(),
 							activation.identity.tier.clone(),
@@ -2248,23 +2308,23 @@ impl ExtHostSupervisor {
 						continue;
 					}
 					publish_host_availability(activation, &evidence);
+					activation.open_guards(&evidence);
 					activated.insert(activation.key.extension().clone());
 				},
-				Err(error @ ExtHostError::ExtensionLifecycle { .. }) => {
+				Err(error) => {
 					tracing::warn!(
 						extension_id = %activation.key.extension(),
 						error = %error,
 						"Python extension activation failed; containing failure",
 					);
+					activation.fail_guards(format_args!("its activation failed: {error}"));
 					self.frozen_registry.lock().remove(&(
 						activation.identity.layer.clone(),
 						activation.identity.tier.clone(),
 						activation.identity.extension.clone(),
 					));
 					publish_host_down(activation, "extension activation failed");
-					continue;
 				},
-				Err(error) => return Err(error),
 			}
 		}
 		if let Some(gate) = self.lifecycle_gate.as_deref() {
@@ -2832,6 +2892,13 @@ impl ExtHostSupervisor {
 	/// schemes owned by a quarantined extension are cleared before shutdown
 	/// (ADR 0050 S4 / D6); a refused co-claimant does not auto-inherit.
 	pub async fn quarantine(&self, extensions: &[Str]) {
+		for guards in self
+			.guards
+			.values()
+			.filter(|guards| extensions.contains(guards.extension()))
+		{
+			guards.quarantine("its installed version was revoked, so omp quarantined it");
+		}
 		for activation in &self.control_activations {
 			if extensions
 				.iter()
@@ -3486,9 +3553,6 @@ pub enum ExtHostError {
 	/// An authenticated extension-host contract was violated.
 	#[error("Python extension host protocol violation: {0}")]
 	Protocol(#[from] ProtocolViolation),
-	/// The extension-host child could not be spawned.
-	#[error("Python extension host could not be spawned")]
-	Spawn(#[source] crate::exthost::SpawnError),
 	/// The extension-host child could not be restarted.
 	#[error("Python extension host could not be restarted")]
 	Restart(#[source] crate::exthost::RunningHostError),
@@ -4189,6 +4253,9 @@ async fn run_control_supervisor(
 								%error,
 								"Python extension replacement failed verification",
 							);
+							activation.fail_guards(format_args!(
+								"its host was lost and the new one failed: {error}"
+							));
 						},
 					}
 				}
@@ -4397,6 +4464,9 @@ async fn run_control_supervisor(
 										%error,
 										"cancelled extension host could not install a verified replacement",
 									);
+									activation.fail_guards(format_args!(
+										"its host was stopped and the new one failed: {error}"
+									));
 									break;
 								}
 								breaker.restored();
@@ -4461,8 +4531,11 @@ async fn run_control_supervisor(
 				}
 				.await;
 				let failed = result.is_err();
-				if !failed {
-					breaker.restored();
+				match &result {
+					Ok(_) => breaker.restored(),
+					Err(error) => {
+						activation.fail_guards(format_args!("it could not be reloaded: {error}"));
+					},
 				}
 				let _ = reply.send(result);
 				if failed {
@@ -4521,6 +4594,7 @@ async fn refresh_control_generation(
 		&activation.settings,
 		activation.lifecycle_timeout,
 		activation.scheme_generation.as_ref(),
+		activation.guards.as_deref(),
 	)
 	.await?;
 	if let Some(previous) = frozen_registry.lock().get(&(
@@ -4572,6 +4646,7 @@ async fn refresh_control_generation(
 			)
 			.map_err(ExtHostError::Service)?;
 	}
+	activation.open_guards(&evidence);
 	if let Some(gate) = activation.lifecycle_gate.as_deref() {
 		notify_extension_load(gate, &activation.manifest.provenance, hot_reload);
 		notify_host_reconnect(
@@ -5443,6 +5518,7 @@ mod tests {
 			&manifest,
 			&serde_json::Map::new(),
 			budget,
+			None,
 			None,
 		)
 		.await;

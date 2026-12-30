@@ -943,6 +943,15 @@ struct ShellAttempt {
 /// Runs [`GUARDED_BASH`] in a kernel that hosts `extension`, or in a subagent's
 /// kernel below such a one.
 async fn bash_from_a_cell(extension: &PythonExtension, subagent: bool) -> Result<ShellAttempt> {
+	shell_from_a_cell(extension, subagent, GUARDED_BASH).await
+}
+
+/// [`bash_from_a_cell`] with the cell `code`.
+async fn shell_from_a_cell(
+	extension: &PythonExtension,
+	subagent: bool,
+	code: &str,
+) -> Result<ShellAttempt> {
 	let workspace = Workspace::new()?;
 	let gateway = Gateway::start_with_py_eval(&workspace.root).await?;
 	let mut spec = extension.host_spec(&workspace.project)?;
@@ -977,7 +986,7 @@ async fn bash_from_a_cell(extension: &PythonExtension, subagent: bool) -> Result
 	})
 	.await?;
 	let approver = approve_everything(&mut kernel);
-	gateway.call_eval("eval-shell", GUARDED_BASH)?;
+	gateway.call_eval("eval-shell", code)?;
 	gateway.answer("Done.");
 	run_turn(&mut kernel, &mut session, "run a command from a cell").await?;
 	approver.abort();
@@ -1040,6 +1049,218 @@ async fn an_observing_extension_is_not_asked_about_a_shell_call_made_by_a_cell()
 	let attempt = bash_from_a_cell(&OBSERVER, false).await?;
 	assert!(attempt.ran, "{}", attempt.journal.join("\n"));
 	assert!(!attempt.asked.contains("eval"), "{}", attempt.asked);
+	Ok(())
+}
+
+/// What the model's own `bash` call did in a session with one Python extension:
+/// whether the command ran, and the journal.
+async fn bash_from_the_model(
+	workspace: &Workspace,
+	extension: &PythonExtension,
+	executable: Option<PathBuf>,
+) -> Result<(bool, String)> {
+	let gateway = Gateway::start_with_py_eval(&workspace.root).await?;
+	let mut spec = extension.host_spec(&workspace.project)?;
+	spec.host_executable =
+		Some(executable.map_or_else(|| omp_binary().context("the omp executable"), Ok)?);
+	let (mut kernel, mut session) = compose_eval_kernel_with(workspace, &gateway, |options| {
+		options.extensions.trusted = vec![spec];
+		if let Some(tools) = &mut options.tools {
+			tools.push(Str::new_static("bash"));
+		}
+	})
+	.await?;
+	let approver = approve_everything(&mut kernel);
+	gateway.call_tool("model-shell", "bash", serde_json::json!({ "command": "echo ran >> ran.txt" }))?;
+	gateway.answer("Done.");
+	run_turn(&mut kernel, &mut session, "run a command").await?;
+	approver.abort();
+	Ok((workspace.project.join("ran.txt").exists(), journal_text(&session).join("\n")))
+}
+
+/// The refusal of a guard that did not start names the hook, the extension, why
+/// and what the user can do.
+fn assert_refused_by_the_stub((ran, journal): &(bool, String), hook: &str, cause: &str) {
+	assert!(!ran, "the command ran:\n{journal}");
+	for part in [
+		format!("hook {hook} of extension p9_guard cannot judge this operation"),
+		cause.to_owned(),
+		"cl_disabled_extensions [p9_guard]".to_owned(),
+	] {
+		assert!(journal.contains(&part), "the refusal does not hold {part:?}:\n{journal}");
+	}
+}
+
+/// Fails to load. Only the manifest can say what it guards.
+const UNLOADABLE: &str = "raise RuntimeError('no policy file')";
+
+static UNLOADABLE_GUARD: PythonExtension =
+	PythonExtension::new("p9_guard", UNLOADABLE, &[]).declaring_guards(&["tool_call/precheck"]);
+
+static UNLOADABLE_OBSERVER: PythonExtension =
+	PythonExtension::new("p9_guard", UNLOADABLE, &[]).declaring_guards(&["tool_call/observe"]);
+
+static UNLOADABLE_AGENT_GUARD: PythonExtension =
+	PythonExtension::new("p9_guard", UNLOADABLE, &[]).declaring_guards(&["subagent_spawn/review"]);
+
+/// Registers a guard that its manifest does not declare, so its registry is
+/// refused.
+static UNDECLARED_GUARD: PythonExtension = PythonExtension::new(
+	"p9_guard",
+	r#"
+import omp
+
+@omp.hook("tool_call", phase=omp.HookPhase.PRECHECK)
+def guard(event, ctx):
+    return omp.Defer()
+"#,
+	&[],
+);
+
+/// Loads, and fails when it is activated.
+static INACTIVE_GUARD: PythonExtension = PythonExtension::new(
+	"p9_guard",
+	r#"
+import omp
+
+@omp.hook("extension_activate")
+async def activate(event):
+    raise RuntimeError("no policy server")
+
+@omp.hook("tool_call", phase=omp.HookPhase.PRECHECK)
+def guard(event, ctx):
+    return omp.Defer()
+"#,
+	&[],
+)
+.trusting();
+
+/// Lets every call pass, as a control for the guards that do not start.
+static WORKING_GUARD: PythonExtension = PythonExtension::new(
+	"p9_guard",
+	r#"
+import omp
+
+@omp.hook("tool_call", phase=omp.HookPhase.PRECHECK)
+def guard(event, ctx):
+    return omp.Defer()
+"#,
+	&[],
+)
+.declaring_guards(&["tool_call/precheck"]);
+
+/// Owner decision of 2026-12-29: a guard that cannot answer refuses what it
+/// covers.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_guard_whose_host_cannot_start_refuses_the_models_call() -> Result<()> {
+	let workspace = Workspace::new()?;
+	let missing = Some(workspace.root.join("no-such-omp"));
+	let attempt = bash_from_the_model(&workspace, &WORKING_GUARD, missing).await?;
+	assert_refused_by_the_stub(&attempt, "tool_call/precheck", "its host could not be started");
+	Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_guard_that_cannot_be_loaded_refuses_the_models_call() -> Result<()> {
+	let attempt = bash_from_the_model(&Workspace::new()?, &UNLOADABLE_GUARD, None).await?;
+	assert_refused_by_the_stub(&attempt, "tool_call/precheck", "");
+	Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_guard_whose_registry_is_refused_refuses_the_models_call() -> Result<()> {
+	let attempt = bash_from_the_model(&Workspace::new()?, &UNDECLARED_GUARD, None).await?;
+	assert_refused_by_the_stub(&attempt, "tool_call/precheck", "its registry was refused");
+	Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_guard_that_cannot_be_activated_refuses_the_models_call() -> Result<()> {
+	let attempt = bash_from_the_model(&Workspace::new()?, &INACTIVE_GUARD, None).await?;
+	assert_refused_by_the_stub(&attempt, "tool_call/precheck", "its activation failed");
+	Ok(())
+}
+
+/// The controls: a guard that works, and an extension that fails and guards
+/// nothing, let the same call run.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_working_guard_lets_the_models_call_run() -> Result<()> {
+	let (ran, journal) = bash_from_the_model(&Workspace::new()?, &WORKING_GUARD, None).await?;
+	assert!(ran, "{journal}");
+	Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failed_extension_that_guards_nothing_refuses_nothing() -> Result<()> {
+	let (ran, journal) = bash_from_the_model(&Workspace::new()?, &UNLOADABLE_OBSERVER, None).await?;
+	assert!(ran, "{journal}");
+	Ok(())
+}
+
+/// A guard on agent starts that did not start refuses an agent, also one that a
+/// cell starts, and nothing else: the cell and its pool run.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_agent_guard_that_did_not_start_refuses_agents_only() -> Result<()> {
+	let workspace = Workspace::new()?;
+	let mut spec = UNLOADABLE_AGENT_GUARD.host_spec(&workspace.project)?;
+	spec.host_executable = Some(omp_binary().context("the omp executable")?);
+	let journal =
+		push_from_a_cell(&workspace, |options| options.extensions.trusted = vec![spec]).await?;
+	assert_refused_by_the_stub(&(false, journal.join("\n")), "subagent_spawn/review", "");
+
+	let (ran, journal) =
+		bash_from_the_model(&Workspace::new()?, &UNLOADABLE_AGENT_GUARD, None).await?;
+	assert!(ran, "a shell call is not an agent start:\n{journal}");
+	Ok(())
+}
+
+/// Judges the `eval` call, then is lost with its host on the call that the cell
+/// makes. It never loads again.
+static LOST_GUARD: PythonExtension = PythonExtension::new(
+	"p9_guard",
+	r#"
+import os
+import omp
+
+MARK = os.path.join(os.path.dirname(__file__), "asked.txt")
+if os.path.exists(MARK):
+    raise RuntimeError("no second start")
+
+@omp.hook("tool_call", phase=omp.HookPhase.PRECHECK)
+def guard(event, ctx):
+    if event.target.name == "bash":
+        with open(MARK, "a") as log:
+            log.write("lost")
+        os._exit(3)
+    return omp.Defer()
+"#,
+	&[],
+)
+.trusting();
+
+/// The cell tries until the host is known to be lost, so that the stub and not
+/// the failed question refuses the last call.
+const BASH_UNTIL_LOST: &str = "import time
+def attempt():
+	text = ''
+	for _ in range(60):
+		try:
+			tool.bash(command='echo ran >> ran.txt')
+			return 1
+		except Exception as error:
+			text = str(error)
+			if 'cl_disabled_extensions' in text:
+				return 7 if 'p9_guard' in text and 'tool_call/precheck' in text else 2
+		time.sleep(0.5)
+	print(text)
+	return 3
+attempt()";
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_guard_whose_host_is_lost_refuses_the_calls_of_a_cell() -> Result<()> {
+	let attempt = shell_from_a_cell(&LOST_GUARD, false, BASH_UNTIL_LOST).await?;
+	assert_eq!(attempt.asked, "lost", "the guard judged one shell call");
+	assert_refused_by_the_extension(&attempt);
 	Ok(())
 }
 

@@ -7,18 +7,20 @@
 
 use std::{
 	collections::{BTreeMap, BTreeSet},
-	fmt, fs, io,
+	fmt::{self, Write as _},
+	fs, io, mem,
 	path::{Path, PathBuf},
 	str::FromStr as _,
 	sync::OnceLock,
 };
 
 use omp_agent::HookPhase;
-use omp_core::{ArtifactDigest, Hash32, Provenance, Str, process_files};
+use omp_core::{ArtifactDigest, Hash32, Provenance, Str, StrMut, process_files};
 use omp_envd::{
 	exec_settings::ExecSandboxMode,
 	exthost::{
-		DeclarationSet, ExtensionManifest, HookDeclarationKey, ServiceManifest, ToolDeclarationKey,
+		DeclarationSet, ExtensionManifest, GuardCoverage, HookDeclarationKey, ServiceManifest,
+		ToolDeclarationKey, UnadmittedExtension,
 	},
 	policy::{CONTROL_CAPABILITIES, Grants},
 	worker::{ExtHostSpec, HostKey},
@@ -223,6 +225,55 @@ pub struct NativeAdmissionReport {
 	pub extensions: Vec<AdmittedNativeExtension>,
 	/// Per-root discovery, manifest, and lowering failures.
 	pub errors:     Vec<NativeExtensionError>,
+	/// The extension behind each of `errors`, with what it guards. The session
+	/// must refuse that ([`UnadmittedExtension::close`]).
+	pub unadmitted: Vec<UnadmittedExtension>,
+}
+
+impl NativeAdmissionReport {
+	/// Records that an extension of `origin` was not admitted.
+	fn refuse(
+		&mut self,
+		id: Option<Str>,
+		origin: RootOrigin,
+		coverage: GuardCoverage,
+		error: NativeExtensionError,
+	) {
+		let mut cause = StrMut::new(error.to_string());
+		let mut source = std::error::Error::source(&error);
+		while let Some(error) = source {
+			let _ = write!(cause, ": {error}");
+			source = error.source();
+		}
+		self.unadmitted.push(UnadmittedExtension {
+			id,
+			layer: Str::new_static(origin.layer()),
+			coverage,
+			cause: cause.freeze(),
+		});
+		self.errors.push(error);
+	}
+
+	/// Records the extensions of `origin` that could not be read. Their
+	/// manifests say nothing reliable, so they may guard anything, except one
+	/// that the user disabled.
+	fn refuse_unreadable(
+		&mut self,
+		origin: RootOrigin,
+		disabled: &[Str],
+		errors: Vec<NativeExtensionError>,
+	) {
+		for error in errors {
+			let id = error.claimed_id();
+			if !matches!(origin, RootOrigin::Explicit)
+				&& id.as_ref().is_some_and(|id| disabled.contains(id))
+			{
+				tracing::debug!(?id, %error, "invalid extension disabled by cl_disabled_extensions");
+				continue;
+			}
+			self.refuse(id, origin, GuardCoverage::unknown(), error);
+		}
+	}
 }
 
 /// Failure while discovering or admitting a local Python extension.
@@ -357,6 +408,26 @@ pub enum NativeExtensionError {
 	},
 }
 
+impl NativeExtensionError {
+	/// The id in a manifest that is TOML but not a valid manifest, so that the
+	/// user can find and disable the extension by name.
+	fn claimed_id(&self) -> Option<Str> {
+		let (Self::Manifest { path, .. } | Self::PyProject { path, .. }) = self else {
+			return None;
+		};
+		let document = toml::from_str::<toml::Value>(&process_files::read_to_string(path).ok()?).ok()?;
+		let table = match document.get("tool") {
+			Some(tool) => tool.get("omp")?,
+			None => &document,
+		};
+		table
+			.get("id")?
+			.as_str()
+			.filter(|id| !id.is_empty())
+			.map(Str::new)
+	}
+}
+
 #[derive(Clone, Copy)]
 enum RootOrigin {
 	Explicit,
@@ -390,22 +461,6 @@ pub(crate) fn admit_native_extensions(
 	options: NativeAdmissionOptions<'_>,
 ) -> Result<Vec<AdmittedNativeExtension>, NativeExtensionError> {
 	let mut report = admit_native_extensions_contained(project_root, home, options);
-	if report.errors.is_empty() {
-		Ok(report.extensions)
-	} else {
-		Err(report.errors.remove(0))
-	}
-}
-
-/// Fail-fast native admission with host-verified operator path grants.
-pub fn admit_native_extensions_with_control(
-	project_root: &Path,
-	home: &Path,
-	options: NativeAdmissionOptions<'_>,
-	control: &NativeControlGrantOptions<'_>,
-) -> Result<Vec<AdmittedNativeExtension>, NativeExtensionError> {
-	let mut report =
-		admit_native_extensions_contained_with_control(project_root, home, options, control);
 	if report.errors.is_empty() {
 		Ok(report.extensions)
 	} else {
@@ -463,26 +518,30 @@ fn admit_native_extensions_inner(
 
 	let mut report = NativeAdmissionReport::default();
 	let mut candidates = Vec::new();
+	let mut errors = Vec::new();
 	for root in options.explicit_roots {
-		collect_explicit_contained(root, &mut candidates, &mut report.errors);
+		collect_explicit_contained(root, &mut candidates, &mut errors);
 	}
+	report.refuse_unreadable(RootOrigin::Explicit, options.disabled, mem::take(&mut errors));
 	if options.mode == NativeLoadMode::Merge {
 		match omp_core::dirs::profile_config_dir(home) {
 			Ok(config) => collect_automatic_contained(
 				&config.join("agent/extensions"),
 				RootOrigin::User,
 				&mut candidates,
-				&mut report.errors,
+				&mut errors,
 			),
-			Err(error) => report.errors.push(NativeExtensionError::Profile(error)),
+			Err(error) => errors.push(NativeExtensionError::Profile(error)),
 		}
+		report.refuse_unreadable(RootOrigin::User, options.disabled, mem::take(&mut errors));
 		if options.include_workspace {
 			collect_automatic_contained(
 				&project_root.join(EXTENSIONS_DIR),
 				RootOrigin::Workspace,
 				&mut candidates,
-				&mut report.errors,
+				&mut errors,
 			);
+			report.refuse_unreadable(RootOrigin::Workspace, options.disabled, errors);
 		}
 	}
 
@@ -497,9 +556,11 @@ fn admit_native_extensions_inner(
 			tracing::debug!(id = %loaded.manifest.id, "extension disabled by cl_disabled_extensions");
 			continue;
 		}
+		let id = loaded.manifest.id.clone();
+		let coverage = declared_guards(&loaded.manifest);
 		match lower_manifest(loaded, origin, options.setting_overrides, project_root, home, control) {
 			Ok(extension) => report.extensions.push(extension),
-			Err(error) => report.errors.push(error),
+			Err(error) => report.refuse(Some(id), origin, coverage, error),
 		}
 	}
 	report
@@ -713,6 +774,24 @@ fn parse_tool_key(key: &str) -> Option<(&str, &str, u16)> {
 	Some((name, family, rev.parse().ok()?))
 }
 
+/// The features that a manifest turns on by default.
+fn default_features(manifest: &DeploymentManifest) -> Vec<Str> {
+	manifest
+		.features
+		.iter()
+		.filter_map(|(name, feature)| feature.default.then(|| name.clone()))
+		.collect()
+}
+
+/// What a readable manifest guards, whether or not it can be admitted.
+fn declared_guards(manifest: &DeploymentManifest) -> GuardCoverage {
+	manifest
+		.project(&default_features(manifest))
+		.map_or_else(|_| GuardCoverage::unknown(), |projection| {
+			GuardCoverage::declared(&projection.declarations)
+		})
+}
+
 fn lower_manifest(
 	loaded: LoadedManifest,
 	origin: RootOrigin,
@@ -722,13 +801,8 @@ fn lower_manifest(
 	control: Option<&NativeControlGrantOptions<'_>>,
 ) -> Result<AdmittedNativeExtension, NativeExtensionError> {
 	let LoadedManifest { root, path, text, manifest } = loaded;
-	let selected = manifest
-		.features
-		.iter()
-		.filter_map(|(name, feature)| feature.default.then(|| name.clone()))
-		.collect::<Vec<_>>();
 	let projection = manifest
-		.project(&selected)
+		.project(&default_features(&manifest))
 		.map_err(|source| NativeExtensionError::Manifest { path: path.clone(), source })?;
 	let declared_capabilities = projection.capabilities.iter().cloned().collect::<Vec<_>>();
 	// Grant atoms (`name`, or `name=entry` per scope entry): a scope change moves
@@ -1335,13 +1409,8 @@ fn default_declared_capabilities(
 	manifest: &DeploymentManifest,
 	path: &Path,
 ) -> Result<Vec<Str>, NativeExtensionError> {
-	let selected = manifest
-		.features
-		.iter()
-		.filter_map(|(name, feature)| feature.default.then(|| name.clone()))
-		.collect::<Vec<_>>();
 	let projection = manifest
-		.project(&selected)
+		.project(&default_features(manifest))
 		.map_err(|source| NativeExtensionError::Manifest { path: path.to_path_buf(), source })?;
 	Ok(projection.declared.atoms().into_iter().collect())
 }
@@ -2918,6 +2987,72 @@ default = false
 		assert_eq!(admitted.len(), 1);
 		assert_eq!(admitted[0].root.file_name().and_then(|name| name.to_str()), Some("explicit"));
 		assert_eq!(admitted[0].spec.settings["enabled"], serde_json::json!(false));
+	}
+
+	/// Writes `manifest` as a user extension and returns the refusals of a
+	/// `tool_call` and of an agent start.
+	fn refusals_of_user_manifest(manifest: &str, disabled: &[Str]) -> [Option<Str>; 2] {
+		let tree = tempfile::tempdir().expect("tree");
+		let home = tree.path().join("home");
+		let root = home.join(".o2/agent/extensions/guard");
+		fs::create_dir_all(&root).expect("extension directory");
+		fs::write(root.join("omp.toml"), manifest).expect("manifest");
+		let report =
+			admit_native_extensions_contained(tree.path(), &home, NativeAdmissionOptions {
+				explicit_roots: &[],
+				mode: NativeLoadMode::Merge,
+				include_workspace: false,
+				setting_overrides: &[],
+				disabled,
+			});
+		let gate = omp_agent::HookGate::channel().0;
+		for extension in &report.unadmitted {
+			extension.close(&gate);
+		}
+		use omp_proto::toolhost::v1::HookEventId;
+		[HookEventId::HookEventToolCall, HookEventId::HookEventSubagentSpawn]
+			.map(|event| gate.closed_guard(event))
+	}
+
+	/// An extension that cannot be admitted has no host. What its manifest
+	/// guards is refused; when the manifest cannot be read, every guarded
+	/// operation is.
+	#[test]
+	fn the_guards_of_an_extension_that_is_not_admitted_are_closed() {
+		let guard = r#"id = "acme.guard"
+entry = "absent"
+
+[[declarations]]
+id = "judge"
+kind = "hook"
+module = "absent"
+key = "tool_call/precheck"
+api = 1
+failure = "fail-closed"
+"#;
+		let [call, agent] = refusals_of_user_manifest(guard, &[]);
+		let call = call.expect("the call is refused");
+		for part in ["acme.guard", "tool_call/precheck", "absent", "cl_disabled_extensions"] {
+			assert!(call.contains(part), "{part}: {call}");
+		}
+		assert_eq!(agent, None, "it guards no agent start");
+
+		let [call, agent] = refusals_of_user_manifest("id = [", &[]);
+		assert!(call.is_some() && agent.is_some(), "its coverage is not known");
+
+		// Readable enough to name it, so the user can also disable it.
+		let invalid = "id = \"acme.guard\"\nentry = \"absent\"\nomp_api = \"new\"\n";
+		let [call, agent] = refusals_of_user_manifest(invalid, &[]);
+		assert!(agent.is_some(), "its coverage is not known");
+		let call = call.expect("the call is refused");
+		assert!(call.contains("cl_disabled_extensions [acme.guard]"), "{call}");
+
+		// The controls: the user disabled it, or it guards nothing.
+		let disabled = [Str::new_static("acme.guard")];
+		assert_eq!(refusals_of_user_manifest(guard, &disabled), [None, None]);
+		assert_eq!(refusals_of_user_manifest(invalid, &disabled), [None, None]);
+		let harmless = "id = \"acme.guard\"\nentry = \"absent\"\n";
+		assert_eq!(refusals_of_user_manifest(harmless, &[]), [None, None]);
 	}
 
 	/// `cl_disabled_extensions` is the control

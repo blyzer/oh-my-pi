@@ -2934,6 +2934,9 @@ pub async fn compose_kernel(
 	)
 	.await?;
 	let admission_gate = environment.admission_gate();
+	for extension in &native_extensions.unadmitted {
+		extension.close(&admission_gate);
+	}
 	let hub_environment = environment.client().clone();
 	let mut component_registry = ComponentRegistry::standard();
 	let mut director_registry = DirectorRegistry::standard();
