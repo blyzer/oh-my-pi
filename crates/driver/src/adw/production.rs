@@ -3060,6 +3060,10 @@ requires = { network = "disabled" }
 				.expect("sandbox");
 			let host = host(project.path(), ctx).with_home(home.path().to_path_buf());
 			if host.posture().expect("posture").write == WriteScope::Unconfined {
+				assert!(
+					std::env::var_os("OMP_REQUIRE_LIVE_BUBBLEWRAP").is_none(),
+					"OMP_REQUIRE_LIVE_BUBBLEWRAP is set but no sandbox is available"
+				);
 				eprintln!("NOT EXERCISED: this host has no sandbox");
 				return;
 			}
