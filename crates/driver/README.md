@@ -25,7 +25,8 @@ presentation adapter.
 - `adw::evidence` is the store for the unchecked texts of one ADW run (ADR 0053
   D6-G13): sealed with AES-256-GCM, private to the user, and bound to the
   retention record. When a protection is missing it stores nothing and names the
-  cause. `adw::key_provider` finds the key in the macOS Keychain, the Linux
+  cause. Only a run whose every dispatch was `omp-confined` stores text, and a
+  quarantined or purged run neither stores nor gives any. `adw::key_provider` finds the key in the macOS Keychain, the Linux
   Secret Service or the Windows Credential Manager, and never in a file. No
   phase writes to the store yet, and nothing here enables an override.
 - `headless::kernel` constructs the production kernel, `.oms` session,

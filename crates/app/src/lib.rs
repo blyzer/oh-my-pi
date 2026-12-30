@@ -39,6 +39,7 @@ pub mod diagnostics;
 pub mod dry_balance_cmd;
 pub mod endpoint;
 pub mod entry;
+mod evidence_cmd;
 pub mod exit_diagnostics;
 pub mod ext_cli;
 pub mod gallery_cmd;

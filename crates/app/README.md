@@ -65,6 +65,15 @@ those requests outside the sandbox. Without the requirement it keeps them and is
 reported as `[partly-confined; not confined: …]` with the names of the programs.
 In both cases its `bash` commands are sandboxed.
 
+Every start of `omp` deletes the stored evidence of ADW runs whose limit has
+passed, and a process that keeps running does it at least once a day. It prints
+what it deleted, how late, and what it could not delete; the daily pass writes
+that to the log. A pass never stops the command or changes its exit status.
+`omp adw evidence repair <run>` ends the quarantine of a run whose journal can be
+read again, `purge <run>` deletes its evidence now, and `shorten <run> --days <n>`
+keeps it for fewer days. The last two need a terminal and the typed run id;
+`--dry-run` shows the effect and changes nothing.
+
 `omp adw resume` does not count a phase with such a requirement as passed unless
 its journal says `omp-confined`. The run then stops with the reason and has to be
 started again.

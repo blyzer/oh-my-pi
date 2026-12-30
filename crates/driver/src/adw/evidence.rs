@@ -36,6 +36,7 @@ use omp_ai::auth::{
 use omp_core::{ExposeSecret as _, Hash32, SecretBox, Str, Ulid};
 use omp_journal::{
 	blob::{self, BlobRef, BlobStore},
+	cleanup::{self, LineError, Standing},
 	evidence::{EvidenceReference, NotStored, TextCheck, TextKind, TextRef, TextState},
 	retention::{RetentionError, RetentionRecord},
 	runlog::{Confinement, RunRecord},
@@ -54,6 +55,10 @@ pub enum EvidenceError {
 	/// The run has no usable retention record, so the text has no limit.
 	#[error("the run has no usable retention record")]
 	Retention(#[from] RetentionError),
+	/// A file beside the retention record cannot be read, so nobody knows
+	/// whether the evidence may still be used.
+	#[error("the state of the evidence of the run is unknown")]
+	Standing(#[from] LineError),
 	/// The limit of the run has passed.
 	#[error("the retention limit of the run has passed")]
 	Expired,
@@ -89,7 +94,7 @@ impl EvidenceError {
 	#[must_use]
 	pub const fn cause(&self) -> NotStored {
 		match self {
-			Self::Retention(_) => NotStored::NoRetentionRecord,
+			Self::Retention(_) | Self::Standing(_) => NotStored::NoRetentionRecord,
 			Self::Expired => NotStored::Expired,
 			Self::NotConfined => NotStored::NotConfined,
 			Self::Key(_) => NotStored::NoKey,
@@ -189,9 +194,13 @@ pub enum Resolution {
 	Damaged,
 }
 
-/// Whether every program that the dispatches in `records` could start on this
-/// machine ran inside omp's sandbox. Only then is the store closed to the run
-/// that it judges.
+/// Whether omp's own sandbox held every dispatch in `records`. Only then is the
+/// store closed to the run that it judges.
+///
+/// Only [`Confinement::OmpConfined`] says that. A partly confined phase does
+/// not count, also when its record names no program: an empty list shows that
+/// none was found, and not that nothing could act outside the sandbox. So no
+/// record of an older omp counts for more than it says.
 ///
 /// A command that was sent to a remote runner cannot reach the store, but it
 /// counts as not confined for now: its record does not say whether it fell back
@@ -202,9 +211,9 @@ pub fn wholly_confined(records: &[RunRecord]) -> bool {
 	records.iter().all(|record| match record {
 		RunRecord::Dispatch(dispatch) => match dispatch.confinement {
 			Some(Confinement::OmpConfined) => true,
-			Some(Confinement::PartlyConfined) => dispatch.unconfined_programs.is_empty(),
 			Some(
-				Confinement::IndependentlyConfined
+				Confinement::PartlyConfined
+				| Confinement::IndependentlyConfined
 				| Confinement::Unconfined
 				| Confinement::UnverifiedExternal,
 			)
@@ -216,9 +225,10 @@ pub fn wholly_confined(records: &[RunRecord]) -> bool {
 
 /// The evidence store of one run.
 pub struct EvidenceStore {
-	root:   PathBuf,
-	keys:   Option<Arc<dyn KeyProvider>>,
-	record: RetentionRecord,
+	root:     PathBuf,
+	keys:     Option<Arc<dyn KeyProvider>>,
+	record:   RetentionRecord,
+	standing: Standing,
 }
 
 impl EvidenceStore {
@@ -230,13 +240,17 @@ impl EvidenceStore {
 	///
 	/// [`EvidenceError::Retention`] when the run has no valid retention record
 	/// on disk. Without one the evidence has no limit, so there is no store.
+	/// [`EvidenceError::Standing`] when a file beside it cannot be read.
 	pub fn open(
 		runs_dir: &Path,
 		run: Ulid,
 		keys: Option<Arc<dyn KeyProvider>>,
 	) -> Result<Self, EvidenceError> {
 		let record = RetentionRecord::read(runs_dir, run)?;
-		Ok(Self { root: runs_dir.join(format!("{run}.blobs")), keys, record })
+		// A quarantine, a purge and a shortened limit count from here on. The
+		// journal lock that the caller holds keeps them from changing meanwhile.
+		let standing = cleanup::standing(runs_dir, &record)?;
+		Ok(Self { root: runs_dir.join(format!("{run}.blobs")), keys, record, standing })
 	}
 
 	/// The retention record that the store is bound to.
@@ -269,7 +283,7 @@ impl EvidenceStore {
 		if !wholly_confined(records) {
 			return Err(EvidenceError::NotConfined);
 		}
-		if self.record.expired_at(now_ms) {
+		if !self.standing.authorized || now_ms >= self.standing.limit_ms {
 			return Err(EvidenceError::Expired);
 		}
 		let keys = self.keys.as_ref().ok_or(KeyError::Unavailable)?;
@@ -301,8 +315,8 @@ impl EvidenceStore {
 			TextState::Stored { sha256, len } => BlobRef { hash: sha256, size: len },
 			TextState::NotStored { cause } => return Ok(Resolution::NotStored(cause)),
 		};
-		let at_ms = self.record.limit_ms().min(reference.limit_ms);
-		if now_ms >= at_ms {
+		let at_ms = self.standing.limit_ms.min(reference.limit_ms);
+		if !self.standing.authorized || now_ms >= at_ms {
 			return Ok(Resolution::Expired { at_ms });
 		}
 		if !self.root.try_exists().map_err(EvidenceError::Inspect)? {

@@ -265,6 +265,7 @@ fn missing_protection_stores_no_text() {
 		dispatch(Some(Confinement::UnverifiedExternal), &[]),
 		dispatch(Some(Confinement::IndependentlyConfined), &[]),
 		dispatch(Some(Confinement::PartlyConfined), &["MCP server files"]),
+		dispatch(Some(Confinement::PartlyConfined), &[]),
 	] {
 		// One such dispatch counts for the whole run, also when a later one was
 		// confined.
@@ -272,9 +273,8 @@ fn missing_protection_stores_no_text() {
 		assert_eq!(refused(key, &records, NOW), NotStored::NotConfined, "{open:?}");
 	}
 
-	let started_nothing = [ok, dispatch(Some(Confinement::PartlyConfined), &[])];
 	store(runs.path(), key)
-		.put(&place(), TEXT, &started_nothing, limit - 1)
+		.put(&place(), TEXT, &[ok.clone(), ok], limit - 1)
 		.expect("the control: with every protection it is stored");
 }
 
@@ -348,6 +348,27 @@ fn text_references_expire_with_the_run() {
 	assert!(matches!(store.resolve(&reference, limit), Ok(Resolution::Expired { .. })));
 	reference.limit_ms = NOW;
 	assert!(matches!(store.resolve(&reference, NOW), Ok(Resolution::Expired { at_ms: NOW })));
+}
+
+/// A quarantined run stores nothing and gives nothing back, before its limit
+/// too.
+#[test]
+fn a_quarantine_reaches_the_store() {
+	use omp_journal::cleanup::Cleaner;
+
+	let runs = runs();
+	let keys = TestKeys(Some(7));
+	let sound = store(runs.path(), keys);
+	let text = sound.put(&place(), TEXT, &confined(), NOW).expect("stored");
+	let reference = reference(&sound, text);
+	assert_eq!(text_of(sound.resolve(&reference, NOW).expect("the control")), TEXT);
+
+	// The run has no journal, so the pass quarantines it.
+	Cleaner::new(runs.path(), Some(NOW)).pass().expect("pass");
+	let quarantined = store(runs.path(), keys);
+	let refused = quarantined.put(&place(), TEXT, &confined(), NOW);
+	assert!(matches!(refused, Err(EvidenceError::Expired)), "{refused:?}");
+	assert!(matches!(quarantined.resolve(&reference, NOW), Ok(Resolution::Expired { .. })));
 }
 
 /// The seal covers the place: the same sealed bytes under another reference,

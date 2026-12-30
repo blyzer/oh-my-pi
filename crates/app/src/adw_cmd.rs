@@ -47,6 +47,7 @@ pub async fn run(command: AdwCommand) -> miette::Result<()> {
 			let data_dir = omp_core::dirs::data_dir(None).into_diagnostic()?;
 			resume(&journal, &project, data_dir, exec_policy).await
 		},
+		AdwCommand::Evidence { command } => crate::evidence_cmd::run(&command),
 	}
 }
 

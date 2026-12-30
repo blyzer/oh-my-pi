@@ -333,6 +333,12 @@ impl RetentionRecord {
 		self.limit_ms
 	}
 
+	/// Whether `entry` is the entry that ties the record to its journal.
+	#[must_use]
+	pub fn is_anchored_at(&self, entry: EntryId) -> bool {
+		self.anchor == entry
+	}
+
 	/// The digest of the six values. Evidence is sealed under it, so evidence
 	/// opens only under the record it was stored with.
 	#[must_use]
@@ -381,8 +387,11 @@ impl RetentionRecord {
 }
 
 /// Where a [`ReleaseLimit`] was read.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
 pub enum LimitSource {
+	/// A person shortened or purged the evidence of the run.
+	Shortened,
 	/// The retention record.
 	Record,
 	/// The time in the run id plus [`MAX_RETENTION`]: the record is absent or

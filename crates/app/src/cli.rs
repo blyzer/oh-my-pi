@@ -1105,6 +1105,46 @@ pub enum AdwCommand {
 		#[arg(long, value_name = "POLICY")]
 		exec_policy: Option<AdwExecPolicy>,
 	},
+	/// Repair, purge or shorten the stored evidence of one run.
+	Evidence {
+		/// The operation.
+		#[command(subcommand)]
+		command: EvidenceCommand,
+	},
+}
+
+/// Operations on the stored evidence of one ADW run. No operation makes a
+/// limit later.
+#[derive(Clone, Debug, Subcommand)]
+pub enum EvidenceCommand {
+	/// End the quarantine of a run whose journal can be read again.
+	Repair {
+		/// The run id.
+		#[arg(value_name = "RUN")]
+		run: Str,
+	},
+	/// Delete the stored evidence of a run now. The records stay.
+	Purge {
+		/// The run id.
+		#[arg(value_name = "RUN")]
+		run:     Str,
+		/// Show what would happen and change nothing.
+		#[arg(long)]
+		dry_run: bool,
+	},
+	/// Keep the evidence of a run for fewer days, counted from its first
+	/// storage.
+	Shorten {
+		/// The run id.
+		#[arg(value_name = "RUN")]
+		run:     Str,
+		/// Whole days from the first storage.
+		#[arg(long, value_name = "DAYS", value_parser = clap::value_parser!(u32).range(1..=30))]
+		days:    u32,
+		/// Show what would happen and change nothing.
+		#[arg(long)]
+		dry_run: bool,
+	},
 }
 
 /// Production application commands.
@@ -3248,6 +3288,8 @@ async fn dispatch_with_input(cli: OmpCli, piped_input: Option<Str>) -> miette::R
 	if let Some(cwd) = cli.cwd.as_deref() {
 		env::set_current_dir(cwd).into_diagnostic()?;
 	}
+	// Before the command and whatever it is; it cannot stop it (ADR 0053 D6-G13).
+	crate::evidence_cmd::at_start().await;
 	if let Some(journal) = cli.export.as_deref() {
 		let data_dir = omp_core::dirs::data_dir(None).into_diagnostic()?;
 		let cwd = env::current_dir().into_diagnostic()?;

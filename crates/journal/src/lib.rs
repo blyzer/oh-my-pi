@@ -6,12 +6,14 @@
 
 pub mod blob;
 mod chain;
+pub mod cleanup;
 pub mod data;
 mod entry;
 pub mod evidence;
 pub mod gc;
 pub mod idempotency;
 pub mod kind;
+mod linefile;
 pub mod retention;
 pub mod runlog;
 pub mod sse;
@@ -647,6 +649,35 @@ fn validate_genesis_version(entries: &[Entry]) -> Result<(), JournalError> {
 		return Err(JournalError::NewerGenesisVersion { found, supported: data::GENESIS_VERSION });
 	}
 	Ok(())
+}
+
+/// Whether the journal at `path` holds a frame of a newer build, also behind a
+/// damaged one. An older build cannot judge such a file, so it is not a
+/// damaged one either.
+pub(crate) fn holds_newer(path: &Path, vocabulary: &Vocabulary) -> io::Result<bool> {
+	let mut reader = BufReader::with_capacity(READ_BUFFER, File::open(path)?);
+	let mut block = Vec::new();
+	let mut first = true;
+	loop {
+		match read_block(&mut reader, &mut block)? {
+			Block::End | Block::Torn => return Ok(false),
+			// The line that reached the cap is still unread.
+			Block::TooLarge => {
+				reader.skip_until(b'\n')?;
+			},
+			Block::Complete if block == b"\n" || block == b"\r\n" => continue,
+			Block::Complete => match parse_frame_with(&block, vocabulary) {
+				Err(SseError::UnknownKind { .. }) => return Ok(true),
+				Ok(entry)
+					if first && validate_genesis_version(std::slice::from_ref(&entry)).is_err() =>
+				{
+					return Ok(true);
+				},
+				_ => {},
+			},
+		}
+		first = false;
+	}
 }
 
 /// Stable sidecar lock shared by journal writers and atomic replacement.
