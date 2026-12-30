@@ -573,7 +573,7 @@ Revision 2 excluded delegated executors, remote executors and tools that start a
 
 An excluded path makes its run ineligible for an override. The exclusion changes nothing else: the run executes as it does today.
 
-**A second bar, from ADR 0053 (revision 8).** Its evidence store keeps no text of a run from the first dispatch on that `omp` did not confine wholly (D6-G13 item 11, "Access-controlled"). Only `OmpConfined`, and `PartlyConfined` with no program named, count. A remote or a delegated dispatch counts as not confined today. Without the stored feedback check 14 of OV-1 fails. So a path that this section makes eligible still gives no override until its dispatch record shows a confinement that the ADR's rule accepts. The proofs in the table have to serve both rules; neither replaces the other.
+**A second bar, from ADR 0053 (revision 8).** Its evidence store keeps no text of a run from the first dispatch on that `omp` did not confine wholly (D6-G13 item 11, "Access-controlled"). Only `OmpConfined` counts. `PartlyConfined` never does, also with no program named (the owner, 2026-12-29: "Never allow partly-confined or unverified phases to satisfy full-confinement policies."; until revision 10 this file said otherwise). The value has to come from what the phase can effectively do and from a sandbox that was shown to stand, it is derived again when either changes, and an old record is never promoted. A remote or a delegated dispatch counts as not confined today. Without the stored feedback check 14 of OV-1 fails. So a path that this section makes eligible still gives no override until its dispatch record shows a confinement that the ADR's rule accepts. The proofs in the table have to serve both rules; neither replaces the other.
 
 ## 9. Recommendation
 
@@ -916,6 +916,8 @@ Accepted by the owner in the third form, and no longer questions: the default-of
 One more question touches 10.7 and is asked in ADR 0053, not here: whether a finished acceptance falls when its evidence is shortened or purged on purpose.
 
 ## 17. Revisions
+
+**Revision 9 to 10: the owner's answer on confinement (2026-12-29).** Section 8 counts only `OmpConfined`. The design is still neither independently reviewed nor approved.
 
 **Revision 8 to 9: the owner's answer on RF-10 (2026-12-29).** Section 2d is new. The council's principal for option D, the OS user, is named as ruled out. C-2 asks for presence beside verification, C-9 names the OS account, T-6 stops a first key that rests on an administrator alone, and questions 8 to 10 are added. Section 12 puts the independent review before the approval. Three tests are added.
 

@@ -148,12 +148,13 @@ The owner decided four follow-ups to the nested-call amendment:
   or a read-only ceiling runs inside a write scope, and the environment's writers refuse every
   change the scope does not admit, with a typed error. The dispatch check stays: it gives the
   model-visible message, and the environment is the safety net.
-- **Hooks on nested calls are not implemented.** Pre- and post-tool hooks fire only for the outer
-  `eval` call, not for nested `tool.<name>()` calls inside a cell, because `omp-envd` dispatches
-  no tool hooks. They will be addressed together with per-call admission (the proposed
-  `sv_eval_nested_approval`) once route- or session-scoped approvals exist.
-  SUPERSEDED 2026-12-29 for approved, blocking `PreToolUse` hooks, by the amendment below; it stays
-  true for every other hook.
+- **Hooks on nested calls.** Every fail-closed hook judges them: blocking `PreToolUse` hooks and
+  extension `tool_call` hooks outside `OBSERVE` (amendment of 2026-12-29 below, rule 2). Every other
+  hook fires only for the outer `eval` call.
+  SUPERSEDED 2026-12-29, kept as history: "Hooks on nested calls are not implemented. Pre- and
+  post-tool hooks fire only for the outer `eval` call, not for nested `tool.<name>()` calls inside a
+  cell, because `omp-envd` dispatches no tool hooks. They will be addressed together with per-call
+  admission (the proposed `sv_eval_nested_approval`) once route- or session-scoped approvals exist."
 
 ### Amendment (2026-12-29): blocking hooks judge nested tool calls
 
@@ -165,7 +166,9 @@ Owner decision of 2026-12-29, given on a form in which nothing was preselected. 
 > fail-closed behavior, prevent recursive hook loops, and verify that invocation origin cannot
 > weaken security policy.
 
-The rules below are the drafter's wording of that decision, and are built (`c7769dfda4`):
+The rules below are the drafter's wording of that decision. They are built: `c7769dfda4` for
+`PreToolUse` hooks, `cd2ba57228` for the `tool_call` hooks of extensions, and `237638fad6` for running
+exactly the call that was judged. What is not built yet is in the table after the rules.
 
 1. **One decision.** `LifecycleHooks::authorize_call` (`crates/contract/src/hooks.rs`) decides for
    the model's calls and for a cell's calls: the caller's rules (roster, and for a nested call the
@@ -193,10 +196,63 @@ The rules below are the drafter's wording of that decision, and are built (`c776
    opens one. The deferral of `sv_eval_nested_approval` stands.
 
 Where this record says elsewhere that no hook fires for a nested call, or that hooks on nested calls
-are deferred, that is true from now on only for the hooks that rule 2 excludes. Open: `dyn <tool>` in
-a `bash` command and `omp.devices.invoke` in an extension reach a tool without that tool's hooks; the
-`bash` call itself is judged. Whether this decision also covers `__dispatch__` (ADR 0087) is for the
-owner.
+are deferred, that is true from now on only for the hooks that rule 2 excludes.
+
+#### Owner answers of 2026-12-29 on which hooks judge what
+
+Three notes from two later forms of the same day, with nothing preselected. Each is OWNER-CONFIRMED and
+verbatim. The readings are the drafter's.
+
+On direct and nested calls:
+
+> Mandatory blocking security hooks apply equally to direct and nested eval tool calls. Non-blocking
+> observational hooks remain excluded from nested calls. Security hooks must fail closed and cannot be
+> bypassed through recursion or alternative dispatch paths. Preserve historical decisions only as
+> explicitly superseded history.
+
+On an extension with a guard that fails to start (he chose to build the refusal that
+`docs/py/05-hooks.md`, section 3.13, promises):
+
+> Fail closed for every operation covered by an unavailable mandatory guard. Preserve unrelated tool
+> execution. If guard coverage cannot be determined reliably, deny all potentially affected operations.
+> Only trusted user authorization may disable optional guards; mandatory policies cannot be silently
+> disabled.
+
+On the flat form of `task` (he chose that guards always see the `tasks[]` shape):
+
+> Normalize all accepted task argument forms into a single canonical typed representation before guard
+> evaluation. Preserve model-facing compatibility. Reject ambiguous or conflicting representations.
+> Revalidate effective arguments after guard modifications and ensure execution corresponds to the
+> authorized representation. Add property-based tests proving equivalent inputs produce equivalent
+> authorization decisions.
+
+They add these rules:
+
+7. **An unavailable guard refuses.** A guard is unavailable when its extension did not start, its
+   registry was refused, its activation failed, its host was lost, or it is in quarantine. Every
+   operation that it covers is then refused, for the model's calls, a cell's calls and agent starts.
+   Operations that no unavailable guard covers go on. When the coverage cannot be known, every operation
+   that it could cover is refused. Only the user can disable the extension; a project file, a model, a
+   shell command in the sandbox and the extension itself cannot.
+8. **One shape for `task`.** The model may still send either form, `{agent, task}` or
+   `{context, tasks[]}`. The host turns both into the `tasks[]` form before any hook sees the call, and
+   refuses arguments that mix the two. A changed call is checked again, and what runs is what was
+   judged. Equal inputs in the two forms get the same decision.
+9. **No other way around.** Every path by which a model, a cell, a `bash` command or an extension
+   reaches a tool is judged by the blocking hooks of that tool. That includes `dyn <tool>`,
+   `omp.devices.invoke` and, when it exists, `__dispatch__` (ADR 0087). SUPERSEDED: until 2026-12-29
+   this record left the first two open and `__dispatch__` to the owner.
+
+| Part | State on 2026-12-29 |
+|---|---|
+| Rules 1 to 6 | built (`c7769dfda4`, `cd2ba57228`, `237638fad6`) |
+| Rule 2, "a subscription cannot lower that" | in part: the Python library refuses a lower policy (`crates/py/python/omp/hooks.py`). The host does not check it: it accepts `defer` for a `tool_call` hook (`seal_hook`, `crates/envd/src/exthost/extensions.rs`) and then leaves the hook out of nested calls. |
+| Rule 7 for a `PreToolUse` hook that is missing or changed | built (rule 2) |
+| Rule 7 for an extension | being built on the branch `fix/guard-gaps`, not on `omp2`. Until it lands, omp logs a warning and the calls run unguarded. |
+| Rule 8 for an agent start from a cell | built (`237638fad6`, `crates/envd/src/eval/agent_start.rs`) |
+| Rule 8 for the model's own `task` call | not built; the next stage of the same branch. Until it lands, a hook sees the form that the model sent, so a guard that reads only `tasks[]` misses the flat one. |
+| Rule 9, `dyn <tool>` in a `bash` command and `omp.devices.invoke` | being built on `fix/guard-gaps` (third stage, with the host check of rule 7). Until it lands, both reach a tool without that tool's hooks; a hook on `bash` sees only the command. This breaks his rule today. |
+| Rule 9, `__dispatch__` | the operation is not built. It must not be built without this rule. |
 
 ## Status in omp
 
@@ -215,7 +271,7 @@ owner.
 - Agent-side dispatch check (the guard `crates/agent/src/directors/plan.rs` refers to): `Dispatcher::check_roster*` against the request's snapshot, at `ToolCallStarted` (before an execution unit opens, so a refused `edit` never previews), at the non-streamed `ToolCallReady`, after a `tool_call` hook rewrites the target, on `retry_tool_tail`, for provider workflow actions, and before inline sloppy-edit recovery. It covers native, session and host tools. A refused call is journaled faithfully and settles as `CallOutcome::policy_denied` with code `tool.roster.restricted` (`Dispatcher::deny_prepared`). Plan's `write` opens no unit until its committed `path` passes the plan-file check (`omp_tool::plan_target_matches`: lexical, fail-closed; `..`, backslashes, percent escapes, absolute-vs-relative mismatches and any other spelling are refused).
 - Verified (by reading, unless a test is named):
   1. `bash` through the bridge: the exec sandbox applies, because `ExecHost` compiles it from host settings for every shell session it opens (`crates/envd/src/exec.rs`, `active_sandbox`), whoever calls the tool. The per-invocation command approval does not apply: it is the server's `AdmissionGate` for an `InvokeTool`, and a bridged call has none; the `eval` admission stands in for it. A nested call runs with the approval relay of the invocation that started the cell. The cell captures `tools::invocation_approvals()` beside `write_scope::current_invocation()`, and each bridge task re-enters it (`with_invocation_approvals`), so a sandbox-amendment prompt from a bridged `bash` reaches the connection that issued the `eval`. If that connection relays no approvals, the existing order applies: the host route if one is bound, otherwise fail closed. A session-scoped network grant stays with the deciding relay or route (see 0028). This prompt is an environment sandbox amendment, not a per-call admission; "eval-level approval is the unit of prompts" is unchanged.
-  2. Pre- and post-tool hooks: none fire for nested calls. `tool_call` (gate and transform), `call_open`, `tool_execution_start`/`_end` and `tool_result` are fired by the agent loop and dispatcher for the enclosing `eval` call only, and `omp-envd` dispatches no tool hooks at all. Not implemented, by decision: they come with per-call admission (amendment above).
+  2. Pre- and post-tool hooks (updated 2026-12-29): for a nested call the fail-closed hooks run, which are blocking `PreToolUse` hooks and extension `tool_call` hooks outside `OBSERVE` (`LifecycleHooks::authorize_call`; `c7769dfda4`, `cd2ba57228`). `call_open`, `tool_execution_start`/`_end`, `tool_result`, observers and hooks that fail open run for the enclosing `eval` call only. The table in the amendment of 2026-12-29 says what is not built yet. SUPERSEDED, kept as history: "none fire for nested calls [...] and `omp-envd` dispatches no tool hooks at all. Not implemented, by decision: they come with per-call admission".
   3. Plan and `write`. Dispatch confines `write` to the plan file while Plan is active (agent test `plan_mode_refuses_hidden_tools_and_off_plan_writes_at_dispatch`, envd tests `nested_calls_obey_the_invocation_roster_and_plan_file_scope` and `cell_nested_calls_obey_the_invocation_roster`); `edit`, `ast_edit`, `bash` and `eval` are not in `PLAN_TOOLS` and are refused by name. `hub`, which is in `PLAN_TOOLS`, could start, restart and feed input to processes; while plan mode or the read-only ceiling applies it keeps its peer and observation operations only (rule `director:plan/processes`, agent test `plan_mode_keeps_hub_off_processes`). `write` to `local://` was refused by the tool itself before this change (`reject_uri_like_target`: "local:// targets are not supported yet", reproduced by running `local_targets_reach_the_documents_as_plain_writes` against the old tool), so Plan could not write its default plan file; it now resolves inside the invoking session's scratch root (`crates/envd/src/tool_url/local.rs`, envd tests `write_creates_the_local_plan_file_in_the_session_scratch_root`, `local_writes_refuse_symlinks_that_leave_the_scratch_root`). That root is now the directory beside the session's journal (`<sessions>/<stem>/local`), which the app's plan review, session deletion and `omp gc` use; before, `local://` was keyed by the dispatcher's principal (the SHA-256 of the journal path), so the plan review could not see a plan the agent wrote and `omp gc` treated the directory as orphaned (envd test `a_journaled_session_writes_its_plan_beside_its_journal`).
   3a. Environment write scope (`crates/envd/src/write_scope.rs`). The two guards found dead are resolved. The `InvocationExecutionPolicy` plan denial (`crates/envd/src/server/mod.rs`, `server/dispatch.rs`) no longer reads the untyped `omp/execution-mode` and `omp/plan-yolo` props, which no client set: it derives a `WriteScope` from the typed `InvokeTool.restrictions` the agent already sends (`plan_file`, and the new `read_only_ceiling`), runs the native executor inside it, and at `ArgsCommitted` refuses a tool that could write around the scoped writers (a tool whose processes the exec sandbox confines, `Confinement::ExecSandbox`, since its declaration leaves those effects out; or an envelope that runs commands, spawns subagents, or writes documents through anything but `write`, `edit` and `lsp`). Its old exemption of every `local://`, `vault://` and `sandbox://` target and the yolo prop are removed: the scope admits the plan file only, and the yolo hand-off exits Plan, so the next request carries no plan file. `omp_edit::PathPolicy::plan_active` and `enforce_write` are removed: they belonged to the `omp_edit::Session` pipeline, which no production writer uses, and their rule (any `local://` file writable) was looser than the plan-file rule. Inside the scope, every write the environment owns is admitted only for the plan file: the document authority client (`crates/envd/src/docs.rs`: text, create, delete and move transactions, including lease-addressed ones, which fail closed; directory, removal, rename, copy, link and permission requests) and the tool document host's direct writers (`crates/envd/src/tool_document.rs`: plain writes outside the workspace, `local://` included, before any parent directory is created; archive members; SQLite rows; SSH, vault and RPC-host resources). The refusal is the typed `omp_tool::WriteScopeDenied`: `DocumentError::WriteScope` at the authority client, and the write tool journals it as its durable `Fault::WriteScope` (special writes through `backends::Fault::WriteScope`), not as `Fault::Document` text (omp-tools test `write_scope_denials_are_durable_typed_faults`). The scope is per invocation, so it clears when Plan ends. `run_cell` hands the bridge task of each nested `tool.<name>()` call the scope it finds on its own task (envd test `cell_nested_calls_run_in_the_invocations_write_scope`, which calls `run_cell` inside a scope), but `ProcessEvalExec::start_run` runs every cell on a task it spawns, which inherits no task-local, so in production a cell's nested calls see no scope (found 2026-11-04, by reading; not changed). No production path reaches that gap: `eval` is refused at the boundary while a scope applies, and a forwarded eval-defined tool at dispatch (item 4). Joined proofs over the environment wire: `plan_mode_invocations_change_only_the_plan_file` (off-plan writes refused, the plan file written, `ast_edit` refused at the boundary, an unscoped write after Plan succeeds; `bash` is covered by the server unit test `write_scopes_refuse_tools_that_write_around_the_scoped_writers`, which feeds it the production `bash@2` spec) and `read_only_subagent_invocations_change_nothing`. Writers that bypass the scope: processes (`bash`, `eval`, `hub start`, `dyn` devices; refused by name at dispatch and, for envd invocations, at the boundary: `bash` and `hub` by their `ExecSandbox` confinement marker, since `bash@2` declares no effects and was not refused there before the typed confinement marker amendment of 0028, and `eval` by its declared commands); `ast_edit`, which stages and applies with `std::fs` (refused by name and at the boundary); the eval prelude's own `write()` helper, which writes from the Python worker (eval is refused); the privileged mutation intent (`PrivilegedMutationIntent`, a human-approved, ticketed connection request outside any invocation); language-server-initiated edits (`workspace/applyEdit`) and DAP sessions inside the document server; extension-host (worker-route) tools, which the boundary refuses only when their declared envelope writes; and user or editor writes, which are deliberately outside any invocation.
   4. Other paths that reach a tool without the request's roster: RPC host tools (`set_host_tools`) and session tools are dispatched by the agent loop and are covered. Provider workflow actions, `retry_tool_tail` and inline sloppy-edit recovery were in the same class and are fixed. Subagent compositions (`task`, `hub`, workpool workers) run child kernels with their own composed roster. Verified: `Ctx::seed_child` seeded the parent's effective `sv_tools` (Plan's bind included, `write` with it) as a plain inherited allowlist, and the child's class cfg replaces it (driver test `children_of_a_plan_mode_parent_inherit_a_read_only_ceiling`); Plan's plan-file rule never reached the child. Now every child of a plan-mode parent, and every descendant of a read-only child, carries `sv_tools_read_only` (`configure_child`, `crates/driver/src/subagent/spawn.rs`), set after its cfgs and script read-only, and its kernel caps the advertised roster and dispatch at `PLAN_READ_ONLY_TOOLS` (rule `parent:plan/read_only`, agent test `a_read_only_subagent_cannot_write_whatever_its_allowlist_says`); its `InvokeTool.restrictions` carry the ceiling, so the environment refuses its writes too. A child revived after the parent left Plan is not read-only. Eval-defined tools forwarded to workpool workers, formerly open (their handler's cell ran with no roster, so only explicit `deny` applied to its nested calls), now obey the calling request's roster. The call itself is an ordinary call of the worker's model: the worker's dispatch checks it against the worker's roster and admits it at the `exec` tier its undeclared envelope registers. `Registry::invoke_host` hands every host tool executor the request's restrictions (`HostToolInvocation::restrictions`, `crates/tool/src/registry.rs`), as the environment receives them on `InvokeTool.restrictions`; the executor `EvalSessionControl::host_tools` installs in a worker's registry (`crates/tools/src/eval.rs`, called by `KernelWorkpoolLauncher`) passes them to `EvalSessionControl::invoke_tool`, and the handler's cell takes them at `EvalExec::runtime_snapshot`, so its nested calls meet the same `SessionBridgeHost::admit_nested` as a direct cell's (envd test `forwarded_eval_tool_calls_obey_the_calling_requests_roster`: the nested `read` the roster allows runs, the nested `write` it forbids is refused and never runs). The roster is the worker's request's, not the parent's, because the worker's model named the call. No forwarded cell runs under a write scope: Plan binds `sv_tools` to `PLAN_TOOLS` and the read-only ceiling caps calls at `PLAN_READ_ONLY_TOOLS`, neither of which names an eval-defined tool, so the worker's dispatch refuses such a call by name before any cell starts, as it refuses `eval` (by reading). Not implemented, by decision: per-call admission of a forwarded handler's nested calls, as of every nested call (amendment above). The privileged bridge operations (`__workpool__` and the others) and prelude helpers are not roster tool names and are not roster-checked. `dyn` builtin devices keep their own `DynamicAdmission` (explicit deny plus prompt) and are reachable whenever `bash` is. Extension-host connections call tools through `InvokeTool` with an `AdmissionGate` but carry no agent roster, because they are not model calls. The standalone CLI tool command (`crates/app/src/standalone_tool_cmd.rs`) is user-invoked, not a model call. Also found: the `ResourceMaterializer` and MCP manager key their `local://` root by the composition's runtime id, a third root unrelated to the session's.
@@ -264,7 +320,7 @@ A nested call runs with the approval relay of the invocation that started the ce
 
 ## Council ruling 2026-12-16 (EGM, under the 2026-12-14 owner delegation): O-11
 
-The 2026-10-04 deferral of per-call admission (`sv_eval_nested_approval`) and of hooks on nested calls stands. Session-scoped approvals now exist (`ApprovalScope::Session`), so that precondition is met. It is necessary but not sufficient. The deferral is reopened only by a named consumer: an extension or hook that must observe nested calls, or a reported case where a nested call needed its own prompt. No slice follows.
+The 2026-10-04 deferral of per-call admission (`sv_eval_nested_approval`) and of hooks on nested calls stands. Session-scoped approvals now exist (`ApprovalScope::Session`), so that precondition is met. It is necessary but not sufficient. The deferral is reopened only by a named consumer: an extension or hook that must observe nested calls, or a reported case where a nested call needed its own prompt. No slice follows. [SUPERSEDED 2026-12-29 by the owner as to hooks: fail-closed hooks judge nested calls. The deferral of per-call admission stands.]
 
 ## Amendment (2026-12-27): `__dispatch__`
 
@@ -283,7 +339,7 @@ Until ADR 0087's dispatch slice lands, the name is sealed and nothing is built, 
 
 ### Per-call admission (O-11), reopened for `__dispatch__` only
 
-**Per-call admission (O-11), reopened for `__dispatch__` only.** The named consumer is the owner decision of 2026-12-25 on ADR 0084 placement 2. Under an orchestration grant the host decides each nested call against the envelope admitted once for the enclosing `eval`. The decision is made on the host and never opens a prompt, so "Eval-level approval is the unit of prompts" is unchanged. For ordinary nested `tool.<name>()` calls the deferral of `sv_eval_nested_approval` and of hooks stands. `invocation_builtins` still does not travel (R6).
+**Per-call admission (O-11), reopened for `__dispatch__` only.** The named consumer is the owner decision of 2026-12-25 on ADR 0084 placement 2. Under an orchestration grant the host decides each nested call against the envelope admitted once for the enclosing `eval`. The decision is made on the host and never opens a prompt, so "Eval-level approval is the unit of prompts" is unchanged. For ordinary nested `tool.<name>()` calls the deferral of `sv_eval_nested_approval` and of hooks stands. [SUPERSEDED 2026-12-29 by the owner as to fail-closed hooks, for ordinary nested calls and for `__dispatch__`: amendment of 2026-12-29, rules 2 and 9.] `invocation_builtins` still does not travel (R6).
 
 This supersedes the council ruling of 2026-12-16 on O-11 for `__dispatch__` only. The minority variant (keep O-11 closed and name phase 3 `bash` as the consumer) was not adopted; ADR 0087 records it.
 
