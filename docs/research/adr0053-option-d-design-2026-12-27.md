@@ -2,7 +2,7 @@
 
 **Status: PROPOSED design. Not approved. No override is activated and no approval is honored.** Three slices have an owner go-ahead and nothing else: S0 and S1, which are pushed, and S3a, which the owner authorized in the fourth form of 2026-12-27. S0 and S1 landed as `2d2b412828` and S3a as `312a1f23b0`. None of them turns an override on. I-8 stays OPEN.
 
-**PARKED (the owner, 2026-12-30; section 2f).** Work on option D stops with revision 16, after one targeted independent re-check of its fix (7a, L-6 and L-14). That re-check has not been made yet.
+**PARKED (the owner, 2026-12-30; section 2f).** Work on option D stops with revision 16, after one targeted independent re-check of its fix (7a, L-6 and L-14). That re-check was made at `4ca3b0312d` and **failed**, and the design is parked with the point open: an `omp` that does not know the ledger cannot register a check or cancel a challenge (see 9's "closed to an older `omp`" rule, which says the ledger is unknown to it). So such a version can meet an unreadable journal, the files can be put back, and a waiting approval can still be granted. The statements that every resume registers, and that an older `omp`'s reading cancels live challenges (7a; section 12), hold only for versions that know the ledger. This must be resolved, or accepted by the owner as a limit, before option D is unparked.
 
 - The nine open questions of section 16 stay open: 2, 4, 5, 9, 10, 13, 14, 15 and 16. The rule that each names as in force holds.
 - Before any implementation is authorized or any override is enabled, a complete security review is required. The targeted re-check is not that review.
