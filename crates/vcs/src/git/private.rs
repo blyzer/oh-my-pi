@@ -19,6 +19,7 @@
 
 use std::{
 	collections::{BTreeMap, BTreeSet, HashSet},
+	fmt::Write as _,
 	fs, io,
 	panic::{self, AssertUnwindSafe},
 	path::{Path, PathBuf},
@@ -222,7 +223,7 @@ impl PrivateRepo {
 		write("HEAD", head_text(&self.head).as_bytes())?;
 		let mut refs = String::new();
 		for (name, id) in &self.refs {
-			refs.push_str(&format!("{id} {name}\n"));
+			let _ = writeln!(refs, "{id} {name}");
 		}
 		write("packed-refs", refs.as_bytes())?;
 		write("config", self.settings(real).as_bytes())?;
