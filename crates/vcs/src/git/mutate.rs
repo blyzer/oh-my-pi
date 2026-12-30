@@ -115,6 +115,20 @@ impl GitRepo {
 			.map_err(|err| Error::backend("git reset", err))
 	}
 
+	/// Takes the submodules at `paths` out of the index. The worktree stays as
+	/// it is.
+	pub fn drop_gitlinks(&self, paths: &BTreeSet<String>) -> Result<()> {
+		let repo = self.gix_fresh()?;
+		let mut index = load_index(&repo)?;
+		index.remove_entries(|_, path, entry| {
+			entry.mode == gix::index::entry::Mode::COMMIT
+				&& paths.contains(path.to_str_lossy().as_ref())
+		});
+		index
+			.write(INDEX_WRITE)
+			.map_err(|err| Error::backend("git rm --cached", err))
+	}
+
 	/// Create a commit and return its object id.
 	pub fn commit_create(&self, message: &str, options: &CommitOptions) -> Result<String> {
 		let repo = self.gix()?;

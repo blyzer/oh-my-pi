@@ -28,6 +28,7 @@ use omp_env::EnvClient;
 use omp_envd::{
 	admission::{SandboxState, probe_sandbox},
 	exec_settings::{ExecSandboxMode, NetworkConfinement, SV_SANDBOX_MODE, network_confinement},
+	git_access::GitHold,
 };
 use omp_exec::{
 	BackendId, Eligibility, EnvEntry, ExecHost as _, ExecutionBackend, ExecutionError,
@@ -43,7 +44,8 @@ use omp_ext::{
 	workspace_trust::{TrustDecision, WorkspaceTrust},
 };
 use omp_journal::runlog::{
-	Confinement, IndependenceCause, IndependenceReason, IndependenceRecord, IndependenceValue,
+	CapabilityRefusal, Confinement, IndependenceCause, IndependenceReason, IndependenceRecord,
+	IndependenceValue,
 };
 use omp_session::{ComponentRegistry, Session, SessionError};
 use omp_tool_settings::ToolSettings;
@@ -291,13 +293,34 @@ impl ProductionAdwHost {
 	async fn granted_environment(
 		&self,
 		held: &PhaseCapabilities,
+		hold: Option<&GitHold>,
 	) -> Result<omp_envd::ProjectEnvironment, ProductionError> {
 		let state_dir = omp_env::project_state::directory(&self.data_dir, &self.root)?;
 		fs::create_dir_all(&state_dir)?;
 		let mut options = attach_options(&self.root, &self.ctx, self.workspace_trust.trust());
 		options.bridges.selected_roster = Some(omp_tools::roster::SelectedRoster::confined());
-		options.bridges.sandbox_grant = capabilities::sandbox_grant(held);
+		options.bridges.sandbox_grant = capabilities::sandbox_grant(held, hold);
 		Ok(omp_envd::ProjectEnvironment::attach(&self.root, &state_dir, options).await?)
+	}
+
+	/// Prepares the repository for a phase that may commit, before its sandbox
+	/// is built. `None` for a phase that may not.
+	fn hold_git(
+		&self,
+		held: Option<&PhaseCapabilities>,
+	) -> Result<Result<Option<GitHold>, RefusedCommand>, ProductionError> {
+		let Some(granted) = held.and_then(|held| held.git.as_deref()) else {
+			return Ok(Ok(None));
+		};
+		let state_dir = omp_env::project_state::directory(&self.data_dir, &self.root)?;
+		fs::create_dir_all(&state_dir)?;
+		Ok(GitHold::take(&self.root, granted, &state_dir)
+			.map(Some)
+			.map_err(|error| RefusedCommand {
+				refusal: git_refusal(granted),
+				// lintx-allow: error-format the refusal is shown as text
+				text:    sf!("it needs git, but {error}"),
+			}))
 	}
 
 	/// The rejection of a phase whose command was refused, with the key of the
@@ -378,6 +401,7 @@ impl ProductionAdwHost {
 		prompt: Str,
 		phase: &Phase,
 		held: Option<&PhaseCapabilities>,
+		hold: Option<&GitHold>,
 		cancel: &CancellationToken,
 	) -> Result<(Str, Option<Str>), ProductionError> {
 		let (model, model_override) = self.model_phase_selector_for(phase.kind);
@@ -389,7 +413,9 @@ impl ProductionAdwHost {
 				no_tools: self.gateway.is_some(),
 				confined: needs_isolation(phase.requires) || held.is_some(),
 				offline: bounds_network(phase.requires),
-				sandbox_grant: held.map(capabilities::sandbox_grant).unwrap_or_default(),
+				sandbox_grant: held
+					.map(|held| capabilities::sandbox_grant(held, hold))
+					.unwrap_or_default(),
 				..child_kernel_options(&self.workspace_trust, model_override)
 			})
 			.await?;
@@ -403,8 +429,11 @@ impl ProductionAdwHost {
 				omp_agent::TurnInput { text: prompt, attachments: Vec::new() },
 				omp_agent::RunControl::new(cancel.clone(), None),
 			)
-			.await?;
-		Ok((outcome.assistant_text, dispatched))
+			.await;
+		if let Some(hold) = hold {
+			end_all(kernel.inference().environment(), hold).await;
+		}
+		Ok((outcome?.assistant_text, dispatched))
 	}
 
 	/// Whether `command` of a phase goes to the remote runner. omp verifies
@@ -591,6 +620,13 @@ impl ProductionAdwHost {
 		} else if !held.write.is_empty() {
 			posture.write = posture.write.max(WriteScope::WorkspaceWrite);
 		}
+		if let Some(git) = &held.git {
+			posture.write = posture.write.max(if git.starts_with(&self.root) {
+				WriteScope::WorkspaceWrite
+			} else {
+				WriteScope::Unconfined
+			});
+		}
 		if !held.network.is_empty() {
 			posture.network = posture.network.max(NetworkScope::Scoped);
 		}
@@ -611,6 +647,37 @@ impl ProductionAdwHost {
 		{
 			return Ok(unstarted(refused));
 		}
+		let hold = match self.hold_git(held)? {
+			Ok(hold) => hold,
+			Err(refused) => return Ok(unstarted(refused)),
+		};
+		let private = match held {
+			Some(held) => Some(self.granted_environment(held, hold.as_ref()).await?),
+			None => None,
+		};
+		let result = self
+			.run_command_in(private.as_ref(), held, phase, binary, args, cwd, cancel)
+			.await;
+		let Some(hold) = hold else {
+			return result;
+		};
+		if let Some(private) = private {
+			end_all(&private, &hold).await;
+		}
+		released(hold).map_or(result, |refused| Ok(unstarted(refused)))
+	}
+
+	#[allow(clippy::too_many_arguments, reason = "one command with what its phase was granted")]
+	async fn run_command_in(
+		&self,
+		private: Option<&omp_envd::ProjectEnvironment>,
+		held: Option<&PhaseCapabilities>,
+		phase: &Phase,
+		binary: &str,
+		args: &[Str],
+		cwd: Option<&str>,
+		cancel: &CancellationToken,
+	) -> Result<PhaseResult, ProductionError> {
 		let policy = self.exec_policy();
 		// Remote-only: eligible phases must go remote; LocalRequired phases cannot.
 		// Remote-preferred: eligible phases go remote first; on a fallback-eligible
@@ -646,12 +713,8 @@ impl ProductionAdwHost {
 			.resolver
 			.resolve(&[binary])
 			.ok_or_else(|| ProductionError::UnresolvedBinary { binary: Str::new(binary) })?;
-		let private;
-		let environment = match held {
-			Some(held) => {
-				private = self.granted_environment(held).await?;
-				&private
-			},
+		let environment = match private {
+			Some(private) => private,
 			None => self.environment_owner().await?,
 		};
 		let platform = local_platform();
@@ -808,6 +871,42 @@ impl ProductionAdwHost {
 			}
 		}
 	}
+}
+
+/// Ends every process of a phase that may commit, before omp looks at the
+/// repository.
+async fn end_all(environment: &omp_envd::ProjectEnvironment, hold: &GitHold) {
+	if !environment.exec_host().end_all().await {
+		hold.outlived();
+	}
+}
+
+fn git_refusal(target: &Path) -> CapabilityRefusal {
+	CapabilityRefusal {
+		capability:  Str::new_static("git"),
+		target:      Some(Str::from(target.to_string_lossy())),
+		enforced_by: Str::new_static("host"),
+		key:         None,
+	}
+}
+
+/// Gives the repository back after a phase. Returns the refusal of a phase that
+/// left something behind which would run a program later.
+fn released(hold: GitHold) -> Option<RefusedCommand> {
+	let seized = hold.settle();
+	let first = seized.first()?;
+	let mut text = StrMut::new(
+		"the phase left something in the repository that would make a later git command run a 		 \
+		 program. omp took it back, but not out of commits that the phase made: look at them before 		 \
+		 you use them.",
+	);
+	for seized in &seized {
+		text.push_str(&sf!("\n  {}: {}", seized.path.display(), seized.why));
+		if let Some(aside) = &seized.moved_to {
+			text.push_str(&sf!("; now {}", aside.display()));
+		}
+	}
+	Some(RefusedCommand { refusal: git_refusal(&first.path), text: text.freeze() })
 }
 
 /// The rejection of a phase that its host did not start.
@@ -1095,12 +1194,16 @@ impl AdwHost for ProductionAdwHost {
 			}
 		}
 		if let Some(held) = self.granted(phase) {
+			let hold = match self.hold_git(Some(held))? {
+				Ok(hold) => hold,
+				Err(refused) => return Ok(Some(refused)),
+			};
 			// Without a sandbox the environment below would not open at all.
 			let shared = self.environment_owner().await?.exec_host();
 			let refusal = match shared.command_refusal() {
 				Some(refusal) => Some(refusal),
 				None => self
-					.granted_environment(held)
+					.granted_environment(held, hold.as_ref())
 					.await?
 					.exec_host()
 					.command_refusal(),
@@ -1252,7 +1355,16 @@ impl AdwHost for ProductionAdwHost {
 						{
 							return Ok(unstarted(refused));
 						}
-						Box::pin(self.run_child(prompt, phase, held, cancel)).await?
+						let hold = match self.hold_git(held)? {
+							Ok(hold) => hold,
+							Err(refused) => return Ok(unstarted(refused)),
+						};
+						let answer =
+							Box::pin(self.run_child(prompt, phase, held, hold.as_ref(), cancel)).await;
+						if let Some(refused) = hold.and_then(released) {
+							return Ok(unstarted(refused));
+						}
+						answer?
 					},
 				};
 				let judge_model = dispatched.clone();

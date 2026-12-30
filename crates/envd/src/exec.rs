@@ -2935,6 +2935,43 @@ impl ExecHost {
 		})
 	}
 
+	/// Ends every session, run and process of this host, detached ones too, and
+	/// waits for them. For the owner of a private environment that has to look
+	/// at what was left behind. Returns whether all of them have ended.
+	pub async fn end_all(&self) -> bool {
+		let mut runs = self
+			.inner
+			.runs
+			.lock()
+			.values()
+			.filter_map(Weak::upgrade)
+			.collect::<Vec<_>>();
+		for process in self.inner.processes.lock().values() {
+			process.stopping.store(true, Ordering::Release);
+			runs.push(Arc::clone(&process.control));
+		}
+		let sessions = std::mem::take(&mut *self.inner.sessions.lock());
+		for run in &runs {
+			if !run.finished.load(Ordering::Acquire) {
+				run.cancel(CANCEL_GRACE);
+			}
+		}
+		// Ends the jobs that a finished run left in the background.
+		drop(sessions);
+		time::sleep(CANCEL_GRACE).await;
+		let deadline = Instant::now() + Duration::from_secs(5);
+		while runs.iter().any(|run| !run.finished.load(Ordering::Acquire)) {
+			if Instant::now() >= deadline {
+				return false;
+			}
+			time::sleep(Duration::from_millis(10)).await;
+		}
+		for run in &runs {
+			run.end.kill();
+		}
+		true
+	}
+
 	/// Gracefully stops every managed process except a verified detached,
 	/// persistent generation that can be safely re-adopted, then waits for
 	/// every stopped group leader to be reaped.

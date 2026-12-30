@@ -14,6 +14,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
 	admission::{Provenance, SandboxState},
+	git_access::GitAccess,
 	path_deny::{lies_within, on_disk},
 };
 
@@ -441,13 +442,16 @@ pub struct SandboxGrant {
 	pub write:   Vec<PathBuf>,
 	/// Exact hosts, in lower case, each with one TCP port.
 	pub network: Vec<(Str, u16)>,
+	/// What a commit writes in the project's repository. A
+	/// [`crate::git_access::GitHold`] must stand while the session lives.
+	pub git:     Option<GitAccess>,
 }
 
 impl SandboxGrant {
 	/// Whether the grant opens nothing.
 	#[must_use]
 	pub const fn is_empty(&self) -> bool {
-		self.write.is_empty() && self.network.is_empty()
+		self.write.is_empty() && self.network.is_empty() && self.git.is_none()
 	}
 }
 
@@ -551,7 +555,8 @@ impl SandboxSettings {
 		if grant.is_empty() {
 			return;
 		}
-		if !grant.write.is_empty() && self.mode == ExecSandboxMode::ReadOnly {
+		if (!grant.write.is_empty() || grant.git.is_some()) && self.mode == ExecSandboxMode::ReadOnly
+		{
 			self.mode = ExecSandboxMode::WorkspaceWrite;
 			self.unscoped_writes = UnscopedWrites::Deny;
 			self.grant_writes_only = true;

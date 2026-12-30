@@ -151,6 +151,7 @@ fn one_answer_covers_the_whole_workflow() {
 			phase:   Str::new_static("build"),
 			write:   vec![tree.work().join("dist")],
 			network: Vec::new(),
+			git:     None,
 		},
 		PhaseCapabilities {
 			phase:   Str::new_static("publish"),
@@ -159,6 +160,7 @@ fn one_answer_covers_the_whole_workflow() {
 				Str::new_static("registry.npmjs.org:443"),
 				Str::new_static("auth.npmjs.org:8443"),
 			],
+			git:     None,
 		},
 	]);
 	// No terminal, and none is needed any more.
@@ -499,4 +501,127 @@ fn the_home_directory_is_refused_as_such() {
 		let refused = refusals(tree.authorize(&tree.needing(declared), Some(true)));
 		assert!(refused[0].refused.text.contains("your home directory"), "{refused:?}");
 	}
+}
+
+fn git(directory: &Path, arguments: &[&str]) {
+	let done = std::process::Command::new("git")
+		.args(["-c", "user.name=a", "-c", "user.email=a@b.c"])
+		.args(arguments)
+		.current_dir(directory)
+		.env("GIT_CONFIG_GLOBAL", "/dev/null")
+		.env("GIT_CONFIG_NOSYSTEM", "1")
+		.output()
+		.expect("git");
+	assert!(done.status.success(), "git {arguments:?}: {done:?}");
+}
+
+const COMMITS: &str =
+	"[[phase]]\nname = \"commit\"\nkind = \"code\"\ncommand = [\"true\"]\nneeds.git = true\n";
+
+/// The answer names the repository, the journal keeps it, and a project that
+/// then has another git directory needs a new answer.
+#[test]
+fn a_commit_is_granted_in_one_repository() {
+	let tree = Tree::new();
+	let definition = tree.write(COMMITS);
+	let places = tree.places();
+	let refused = refusals(tree.authorize(&definition, Some(true)));
+	assert!(refused[0].refused.text.contains("needs.git: "), "no repository yet: {refused:?}");
+
+	git(&tree.project, &["init", "-q"]);
+	let dot = tree.project.join(".git");
+	assert_eq!(refusals(tree.authorize(&definition, None)).len(), 1);
+	let preflight = Preflight { definition: &definition, places: &places };
+	let granted = preflight
+		.authorize(Some(|question: &str| {
+			let line = format!("may commit in {}", dot.display());
+			assert!(question.contains(&line), "{question}");
+			assert!(!question.contains("needs nothing"), "{question}");
+			Ok(true)
+		}))
+		.expect("granted");
+	assert_eq!(granted[0].git.as_deref(), Some(dot.as_path()));
+	assert!(granted[0].write.is_empty() && granted[0].network.is_empty());
+	assert_eq!(tree.authorize(&definition, None).expect("stored"), granted);
+	assert_eq!(from_record(&recorded(&granted)), granted, "the journal keeps all of it");
+	assert!(
+		sandbox_grant(&granted[0], None).is_empty(),
+		"nothing opens without a hold on the repository"
+	);
+
+	let phase = &definition.workflow().phases()[0];
+	let refused = || preflight.check(phase, &granted).expect("check").is_some();
+	assert!(!refused(), "control");
+	let elsewhere = tree.work().join("elsewhere");
+	fs::create_dir(&elsewhere).expect("directory");
+	git(&elsewhere, &["init", "-q"]);
+	fs::rename(&dot, tree.work().join("kept")).expect("move");
+	fs::write(&dot, format!("gitdir: {}\n", elsewhere.join(".git").display())).expect("pointer");
+	assert!(refused(), "another repository");
+	assert_eq!(refusals(tree.authorize(&definition, None)).len(), 1);
+}
+
+/// A refused write names `needs.git` where a commit writes, and nothing for
+/// what makes git run a program.
+#[test]
+fn a_refused_commit_names_its_key() {
+	let tree = Tree::new();
+	git(&tree.project, &["init", "-q"]);
+	let places = tree.places();
+	let key = |name: &str| {
+		let path = tree.project.join(".git").join(name);
+		let missing = MissingCapability::Write { path: Str::from(path.to_string_lossy().as_ref()) };
+		places.key(&Refusal { missing, enforced_by: Enforcer::Sandbox })
+	};
+	for open in ["index.lock", "HEAD.lock", "refs/heads/main.lock"] {
+		assert_eq!(key(open).as_deref(), Some("needs.git = true"), "{open}");
+	}
+	for closed in ["config", "hooks/pre-commit", "info/attributes", "commondir"] {
+		assert_eq!(key(closed), None, "{closed}");
+	}
+}
+
+/// A linked worktree commits into the shared repository, which lies outside
+/// the project: the answer names that place and `requires` has to allow it.
+#[test]
+fn a_linked_worktree_is_granted_its_own_git_directory() {
+	let tree = Tree::new();
+	let main = tree.work().join("main");
+	fs::create_dir(&main).expect("directory");
+	git(&main, &["init", "-q"]);
+	git(&main, &["commit", "-qm", "one", "--allow-empty"]);
+	fs::remove_dir_all(&tree.project).expect("remove");
+	git(&main, &["worktree", "add", "-q", tree.project.to_str().expect("UTF-8")]);
+	fs::create_dir_all(tree.project.join(".omp/workflows")).expect("directory");
+
+	let definition = tree.write(COMMITS);
+	let granted = tree.authorize(&definition, Some(true)).expect("granted");
+	assert_eq!(granted[0].git, Some(main.join(".git/worktrees/project")));
+	fs::write(
+		tree.project.join(".omp/workflows/release.toml"),
+		format!("{COMMITS}requires.write = \"workspace-write\"\n"),
+	)
+	.expect("workflow");
+	assert!(matches!(
+		definition::load(&tree.project, "release"),
+		Err(definition::DefinitionError::NeedExceedsRequirement { .. })
+	));
+}
+
+/// `.git` can be a file that names any directory, omp's own among them.
+#[test]
+fn a_repository_among_omps_own_files_is_not_granted() {
+	let tree = Tree::new();
+	git(&tree.data, &["init", "-q"]);
+	fs::remove_dir_all(tree.project.join(".git")).expect("remove");
+	let pointer = format!("gitdir: {}\n", tree.data.join(".git").display());
+	fs::write(tree.project.join(".git"), pointer).expect("pointer");
+	let refused = refusals(tree.authorize(&tree.write(COMMITS), Some(true)));
+	assert!(
+		refused[0]
+			.refused
+			.text
+			.contains("no workflow can be granted it"),
+		"{refused:?}"
+	);
 }

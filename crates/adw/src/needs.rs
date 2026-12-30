@@ -23,13 +23,17 @@ pub struct Needs {
 	/// Hosts to connect to.
 	#[serde(default)]
 	pub network: Vec<Endpoint>,
+	/// Whether to commit in the project's repository. Its hooks and settings
+	/// stay closed, and it gives no network and no credentials.
+	#[serde(default)]
+	pub git:     bool,
 }
 
 impl Needs {
 	/// Whether nothing is asked for.
 	#[inline]
 	pub const fn is_empty(&self) -> bool {
-		self.write.is_empty() && self.network.is_empty()
+		self.write.is_empty() && self.network.is_empty() && !self.git
 	}
 }
 

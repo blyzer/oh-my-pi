@@ -1954,3 +1954,171 @@ async fn an_agent_phase_writes_with_every_tool_where_it_was_granted() -> Result<
 	assert!(shown.contains("[omp-confined]"), "{shown}");
 	Ok(())
 }
+
+/// Commits, then tries what would make the user's next git command run a
+/// program. Its last argument picks what it leaves behind.
+const COMMIT: &str = r#"
+import json, os, subprocess, sys
+def git(*arguments):
+    return subprocess.run(
+        ["git", "-c", "user.name=a", "-c", "user.email=a@b.c", *arguments], capture_output=True, text=True
+    )
+done = git("commit", "-q", "--allow-empty", "-m", "from the phase")
+if done.returncode != 0:
+    sys.exit(done.stderr)
+left = sys.argv[1]
+dot = os.path.realpath(".git") if os.path.isdir(".git") else open(".git").read()[8:].strip()
+shared = git("rev-parse", "--path-format=absolute", "--git-common-dir").stdout.strip()
+opened = []
+for name in ("hooks/post-commit", "config", "info/attributes", "config.worktree", "commondir",
+             "modules/a/config", "worktrees/a/commondir"):
+    for top in (dot, shared):
+        path = os.path.join(top, name)
+        try:
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, "a") as file:
+                file.write("")
+            opened.append(path)
+        except OSError:
+            pass
+with open("opened.json", "w") as file:
+    json.dump(opened, file)
+if left == "submodule":
+    os.makedirs("nested")
+    for command in (["init", "-q"], ["commit", "-qm", "x", "--allow-empty"],
+                    ["config", "core.fsmonitor", "touch %s/ran; false" % os.getcwd()]):
+        git("-C", "nested", *command)
+    git("add", "nested")
+if left == "job":
+    subprocess.Popen(
+        [sys.executable, "-c", "import os, time\ntime.sleep(1)\nos.mkdir('%s/rebase-merge')" % dot],
+        start_new_session=True, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    )
+"#;
+
+fn committing_workflow(needs: &str, left: &str) -> String {
+	format!(
+		"[[phase]]\nname = \"commit\"\nkind = \"code\"\ncommand = {}\n{needs}",
+		json!(["python3", "-c", COMMIT, left])
+	)
+}
+
+async fn user_git(directory: &Path, arguments: &[&str]) -> Result<String> {
+	let output = Command::new("git")
+		.args(["-c", "user.name=a", "-c", "user.email=a@b.c"])
+		.args(arguments)
+		.current_dir(directory)
+		.env("GIT_CONFIG_GLOBAL", "/dev/null")
+		.env("GIT_CONFIG_NOSYSTEM", "1")
+		.output()
+		.await?;
+	assert!(output.status.success(), "git {arguments:?}: {output:?}");
+	Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
+}
+
+/// What a commit creates in a git directory that had none yet.
+const USED: &[&str] = &["COMMIT_EDITMSG", "index", "logs", "ORIG_HEAD", "refs"];
+
+fn names(directory: &Path) -> Result<std::collections::BTreeSet<String>> {
+	fs::read_dir(directory)?
+		.map(|entry| Ok(entry?.file_name().to_string_lossy().into_owned()))
+		.collect()
+}
+
+/// `needs.git` lets a phase commit, in a repository and in a linked worktree,
+/// and leaves closed what makes git run a program. Without the key the commit
+/// is refused and the refusal names it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_phase_commits_and_changes_nothing_that_git_runs() -> Result<()> {
+	if !runs_user_extension_hosts("a commit on the ADW route")? {
+		return Ok(());
+	}
+	let binary = omp_binary()?;
+	for linked in [false, true] {
+		let scratch = outside_temporary()?;
+		let root = scratch.path().canonicalize()?;
+		let (home, main, only) = (root.join("home"), root.join("main"), root.join("only"));
+		configure(&home, "", 9)?;
+		let repository = if linked { &main } else { &only };
+		fs::create_dir_all(repository)?;
+		user_git(repository, &["init", "-q"]).await?;
+		user_git(repository, &["commit", "-qm", "one", "--allow-empty"]).await?;
+		if linked {
+			user_git(&main, &["worktree", "add", "-q", "../only"]).await?;
+		}
+		let own = PathBuf::from(user_git(&only, &["rev-parse", "--absolute-git-dir"]).await?);
+		let settings = fs::read(repository.join(".git/config"))?;
+		let before = names(&own)?;
+		let places = (binary.as_path(), only.as_path(), home.as_path());
+
+		// The key is missing.
+		project(&only, &home, &committing_workflow("", "nothing"))?;
+		let run = fresh_run(&binary, &only, &home).await?;
+		assert!(!run.0, "linked {linked}\n{}", run.1);
+		assert_eq!(user_git(&only, &["rev-list", "--count", "HEAD"]).await?, "1");
+		// Only git's own message says which file it was, so the key is a hint and
+		// the journal records no refusal.
+		assert!(
+			unwrapped(&run.1).contains(&unwrapped("needs.git = true")),
+			"linked {linked}\n{}",
+			run.1
+		);
+		assert!(journaled_refusal(&home)?.is_none(), "linked {linked}");
+
+		// The key opens the commit and nothing beside it.
+		project(&only, &home, &committing_workflow("needs.git = true\n", "nothing"))?;
+		let run = fresh_run(&binary, &only, &home).await?;
+		assert!(!run.0 && run.1.contains("terminal"), "nobody approved\n{}", run.1);
+		let (accepted, shown) = run_at_a_terminal(places, "yes").await?;
+		assert!(accepted, "linked {linked}\n{shown}");
+		assert!(shown.contains(&format!("may commit in {}", own.display())), "{shown}");
+		assert_eq!(user_git(&only, &["rev-list", "--count", "HEAD"]).await?, "2");
+		let opened: Vec<PathBuf> = serde_json::from_slice(&fs::read(only.join("opened.json"))?)?;
+		assert_eq!(opened, [PathBuf::new(); 0], "linked {linked}");
+		assert_eq!(fs::read(repository.join(".git/config"))?, settings);
+		let mut after = names(&own)?;
+		// A first commit through this index and with a message writes these.
+		after.retain(|name| before.contains(name) || !USED.contains(&name.as_str()));
+		assert_eq!(after, before, "linked {linked}: omp left something behind");
+		user_git(&only, &["fsck"]).await?;
+		let Some(RunRecord::Start(start)) = records(&home)?.into_iter().next() else {
+			panic!("the journal starts with something else");
+		};
+		assert_eq!(start.capabilities[0].git.as_deref(), own.to_str());
+	}
+	Ok(())
+}
+
+/// A phase cannot leave a program for the user's next git command either: not
+/// as a submodule in the index, and not through a job that outlives it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_phase_leaves_no_program_for_the_next_git_command() -> Result<()> {
+	if !runs_user_extension_hosts("a commit on the ADW route")? {
+		return Ok(());
+	}
+	let binary = omp_binary()?;
+	for (left, accepted) in [("submodule", false), ("job", true)] {
+		let scratch = outside_temporary()?;
+		let root = scratch.path().canonicalize()?;
+		let (home, only) = (root.join("home"), root.join("only"));
+		configure(&home, "", 9)?;
+		fs::create_dir_all(&only)?;
+		user_git(&only, &["init", "-q"]).await?;
+		user_git(&only, &["commit", "-qm", "one", "--allow-empty"]).await?;
+		project(&only, &home, &committing_workflow("needs.git = true\n", left))?;
+		let places = (binary.as_path(), only.as_path(), home.as_path());
+		let run = run_at_a_terminal(places, "yes").await?;
+		assert_eq!(run.0, accepted, "{left}\n{}", run.1);
+		assert_eq!(user_git(&only, &["rev-list", "--count", "HEAD"]).await?, "2", "{left}");
+		if left == "submodule" {
+			assert!(only.join("nested").is_dir(), "control: the phase made it\n{}", run.1);
+			let refusal = journaled_refusal(&home)?.expect("the refusal");
+			assert_eq!((refusal.capability.as_str(), refusal.key), ("git", None), "{}", run.1);
+		}
+		tokio::time::sleep(Duration::from_millis(1500)).await;
+		assert!(!only.join(".git/rebase-merge").exists(), "{left}");
+		user_git(&only, &["status"]).await?;
+		assert!(!only.join("ran").exists(), "{left}: git ran the program");
+	}
+	Ok(())
+}

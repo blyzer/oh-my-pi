@@ -108,7 +108,7 @@ impl WorkflowDefinition {
 	/// What one phase needs beyond the user's sandbox settings. Declaring it
 	/// grants nothing ([`crate::adw::capabilities`]).
 	pub fn needs(&self, phase: &PhaseName<str>) -> &Needs {
-		static NOTHING: Needs = Needs { write: Vec::new(), network: Vec::new() };
+		static NOTHING: Needs = Needs { write: Vec::new(), network: Vec::new(), git: false };
 		self.needs.get(phase).unwrap_or(&NOTHING)
 	}
 
@@ -448,6 +448,19 @@ fn check_needs(
 			});
 		}
 	}
+	if needs.git
+		&& let Some(scope) = requires.write
+		&& match scope {
+			WriteScope::ReadOnly => true,
+			WriteScope::WorkspaceWrite => git_leaves_project(project_root),
+			WriteScope::Unconfined => false,
+		} {
+		return Err(DefinitionError::NeedExceedsRequirement {
+			phase:    phase.clone(),
+			need:     Str::new_static("needs.git"),
+			requires: sf!("requires.write = \"{scope}\""),
+		});
+	}
 	if let Some(endpoint) = needs.network.first()
 		&& requires.network == Some(NetworkScope::Disabled)
 	{
@@ -458,6 +471,15 @@ fn check_needs(
 		});
 	}
 	Ok(())
+}
+
+/// Whether a commit writes outside the project, as in a linked worktree.
+fn git_leaves_project(project_root: &Path) -> bool {
+	leaves_project(project_root, ".git")
+		|| super::capabilities::git_directories(project_root)
+			.iter()
+			.filter_map(|path| path.to_str())
+			.any(|path| leaves_project(project_root, path))
 }
 
 /// Whether `declared` lies outside the project, links followed. A path that
@@ -955,6 +977,28 @@ verification = { packages = ["omp-core"] }
 			assert_eq!(needs.write, ["../dist"]);
 			assert_eq!(needs.network.len(), 1);
 			assert_eq!(needs.network[0].to_string(), "registry.npmjs.org:443");
+		}
+	}
+
+	/// A commit writes, so a phase that says it only reads cannot declare one.
+	#[test]
+	fn a_commit_exceeds_a_phase_that_only_reads() {
+		let scratch = tempfile::tempdir().expect("scratch");
+		let workflows = scratch.path().join(".omp/workflows");
+		fs::create_dir_all(&workflows).expect("directory");
+		fs::create_dir(scratch.path().join(".git")).expect("directory");
+		for (scope, loads) in [("read-only", false), ("workspace-write", true), ("unconfined", true)]
+		{
+			let text = format!(
+				"[[phase]]\nname = \"p\"\nkind = \"code\"\ncommand = [\"true\"]\nneeds.git = \
+				 true\nrequires.write = \"{scope}\"\n"
+			);
+			fs::write(workflows.join("probe.toml"), text).expect("workflow");
+			let loaded = load(scratch.path(), "probe");
+			assert_eq!(loaded.is_ok(), loads, "{scope}: {loaded:?}");
+			if !loads {
+				assert!(matches!(loaded, Err(DefinitionError::NeedExceedsRequirement { .. })));
+			}
 		}
 	}
 

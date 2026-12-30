@@ -209,7 +209,12 @@ impl AdwResolver {
 				.network
 				.iter()
 				.map(|endpoint| format!("network {endpoint}"));
-			let granted = write.chain(network).collect::<Vec<_>>().join(", ");
+			let git = held.git.iter().map(|path| format!("commit in {path}"));
+			let granted = write
+				.chain(network)
+				.chain(git)
+				.collect::<Vec<_>>()
+				.join(", ");
 			let _ = writeln!(out, "- Granted to phase {}: {}", held.phase, one_line(&granted));
 		}
 		let _ = writeln!(

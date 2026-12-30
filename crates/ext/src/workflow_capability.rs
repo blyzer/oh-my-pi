@@ -34,6 +34,9 @@ pub struct PhaseCapabilities {
 	/// Endpoints that it may connect to, as `host:port`.
 	#[serde(default, skip_serializing_if = "Vec::is_empty")]
 	pub network: Vec<Str>,
+	/// The canonical git directory that it may commit in.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub git:     Option<PathBuf>,
 }
 
 /// One `[[workflow_capability]]` row of the local grant file.
@@ -129,11 +132,13 @@ mod tests {
 				phase:   Str::new_static("build"),
 				write:   vec!["/work/dist".into()],
 				network: Vec::new(),
+				git:     None,
 			},
 			PhaseCapabilities {
 				phase:   Str::new_static("publish"),
 				write:   Vec::new(),
 				network: vec![Str::new_static("registry.npmjs.org:443")],
+				git:     None,
 			},
 		]
 	}

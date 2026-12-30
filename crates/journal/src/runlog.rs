@@ -122,6 +122,9 @@ pub struct GrantedPhase {
 	/// Endpoints that it may connect to, as `host:port`.
 	#[serde(default, skip_serializing_if = "Vec::is_empty")]
 	pub network: Vec<Str>,
+	/// The canonical git directory that it may commit in.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub git:     Option<Str>,
 }
 
 /// An input version a dispatched attempt consumed.

@@ -19,9 +19,12 @@ use std::{
 
 use omp_adw::{Phase, Requirement, WriteScope};
 use omp_core::{Str, StrMut, sf};
-use omp_envd::exec_settings::{
-	SV_SANDBOX_WRITABLE_ROOTS, SandboxGrant, canonical_protected_location, protected_write_paths,
-	refuse_protected_write,
+use omp_envd::{
+	exec_settings::{
+		SV_SANDBOX_WRITABLE_ROOTS, SandboxGrant, canonical_protected_location, protected_write_paths,
+		refuse_protected_write,
+	},
+	git_access::{GitAccess, GitAccessError, GitHold},
 };
 use omp_exec::{MissingCapability, Refusal};
 use omp_ext::{
@@ -110,6 +113,8 @@ enum DirectoryError {
 	NotUtf8,
 	#[error("{rule}; no workflow can be granted it")]
 	Never { rule: &'static str },
+	#[error(transparent)]
+	Git(#[from] GitAccessError),
 	#[error(
 		"it leads to {}, outside the project, but the phase requires write = \"workspace-write\"",
 		canonical.display()
@@ -123,9 +128,11 @@ pub struct Places {
 	root:     PathBuf,
 	data_dir: PathBuf,
 	home:     CanonicalHome,
-	/// Directories of omp, of git and of the system. Neither they nor what
-	/// holds one of them can be granted.
+	/// Directories of omp and of the system. Neither they nor what holds one of
+	/// them can be granted.
 	owned:    Vec<PathBuf>,
+	/// The project's git directories outside of it. Only a commit writes there.
+	git:      Vec<PathBuf>,
 	/// Where commands can write under the user's settings.
 	writable: Vec<PathBuf>,
 }
@@ -144,22 +151,24 @@ impl Places {
 			owned.extend(protected_write_paths(data_dir, &home));
 			owned.extend([".omp", ".agents", ".claude"].map(|name| home.join(name)));
 		}
-		owned.extend(git_directories(root));
 		owned.extend(SYSTEM_DIRECTORIES.map(PathBuf::from));
-		let owned = owned
-			.into_iter()
-			.map(|path| canonical_protected_location(&path).unwrap_or(path))
-			.collect();
+		let canonical = |paths: Vec<PathBuf>| {
+			paths
+				.into_iter()
+				.map(|path| canonical_protected_location(&path).unwrap_or(path))
+				.collect()
+		};
 		let configured = SV_SANDBOX_WRITABLE_ROOTS
 			.get(ctx)
 			.iter()
 			.map(|root| PathBuf::from(root.as_str()))
 			.collect::<Vec<_>>();
 		Self {
-			root: root.to_path_buf(),
+			root:     root.to_path_buf(),
 			data_dir: data_dir.to_path_buf(),
-			home: CanonicalHome::current(),
-			owned,
+			home:     CanonicalHome::current(),
+			owned:    canonical(owned),
+			git:      canonical(git_directories(root)),
 			writable: exec_writable_roots(root, &configured),
 		}
 	}
@@ -184,12 +193,33 @@ impl Places {
 		}) {
 			return Some("it lies in a directory that git or omp takes instructions from");
 		}
-		if self.owned.iter().any(|owned| owned.starts_with(path))
-			|| refuse_protected_write(path, &self.owned).is_err()
+		if [&self.owned, &self.git]
+			.into_iter()
+			.any(|owned| overlaps(owned, path))
 		{
 			return Some("it belongs to omp, git or the system, or holds something that does");
 		}
 		None
+	}
+
+	/// Finds the git directory that a phase with `needs.git` commits in.
+	fn resolve_git(&self, requires: Requirement) -> Result<PathBuf, DirectoryError> {
+		let access = GitAccess::of(&self.root)?;
+		for path in access.open() {
+			if path.to_str().is_none() {
+				return Err(DirectoryError::NotUtf8);
+			}
+			// `.git` can be a file that names any directory.
+			if self.home.subtree_too_broad(path) || overlaps(&self.owned, path) {
+				return Err(DirectoryError::Never {
+					rule: "its git directory belongs to something else",
+				});
+			}
+			if requires.write == Some(WriteScope::WorkspaceWrite) && !path.starts_with(&self.root) {
+				return Err(DirectoryError::OutsideProject { canonical: path.clone() });
+			}
+		}
+		Ok(access.directory().to_path_buf())
 	}
 
 	/// Resolves one declared directory to the one that the user is asked about.
@@ -256,9 +286,14 @@ impl Places {
 		let moved = held.write.iter().find(|path| {
 			fs::canonicalize(path).ok().as_ref() != Some(path) || self.never(path).is_some()
 		});
-		Ok(moved.map(|path| {
+		if let Some(path) = moved {
 			let reason = sf!("{} is not the directory that was granted any more", path.display());
-			lacking(text, held, &reason)
+			return Ok(Some(lacking(text, held, &reason)));
+		}
+		Ok(held.git.as_ref().and_then(|git| {
+			let now = self.resolve_git(Requirement::default());
+			(now.ok().as_ref() != Some(git))
+				.then(|| lacking(text, held, "the project has another git directory now"))
 		}))
 	}
 
@@ -297,6 +332,11 @@ impl Places {
 		// What lies in a protected directory of the project stays closed also
 		// when the directory above it is granted.
 		let target = directory.join(path.file_name()?);
+		if GitAccess::of(&self.root).is_ok_and(|git| git.opens(&target))
+			&& self.resolve_git(Requirement::default()).is_ok()
+		{
+			return Some(Str::new_static("needs.git = true"));
+		}
 		if self.never(&directory).is_some() || self.never(&target).is_some() {
 			return None;
 		}
@@ -305,9 +345,14 @@ impl Places {
 	}
 }
 
+/// Whether `path` lies in one of the `owned` places or holds one.
+fn overlaps(owned: &[PathBuf], path: &Path) -> bool {
+	owned.iter().any(|owned| owned.starts_with(path)) || refuse_protected_write(path, owned).is_err()
+}
+
 /// The real git directories of a project whose `.git` is a file, as in a linked
 /// worktree or a submodule.
-fn git_directories(root: &Path) -> Vec<PathBuf> {
+pub(super) fn git_directories(root: &Path) -> Vec<PathBuf> {
 	let link = root.join(".git");
 	let Some(target) = fs::read_to_string(&link)
 		.ok()
@@ -368,6 +413,15 @@ impl Preflight<'_> {
 				let endpoint = sf!("{endpoint}");
 				if !capabilities.network.contains(&endpoint) {
 					capabilities.network.push(endpoint);
+				}
+			}
+			if needs.git {
+				match self.places.resolve_git(phase.requires) {
+					Ok(path) => capabilities.git = Some(path),
+					Err(error) => {
+						// lintx-allow: error-format the refusal is shown as text
+						problems.push_str(&sf!("\n  needs.git: {error}"));
+					},
 				}
 			}
 			if problems.is_empty() {
@@ -504,6 +558,13 @@ impl Preflight<'_> {
 					for endpoint in &held.network {
 						let _ = writeln!(question, "    may connect to {endpoint}");
 					}
+					if let Some(git) = &held.git {
+						let _ = writeln!(
+							question,
+							"    may commit in {}, and not change its hooks or settings",
+							shown(&git.to_string_lossy(), usize::MAX)
+						);
+					}
 				},
 				None => question.push_str("    needs nothing\n"),
 			}
@@ -585,6 +646,12 @@ fn lacking(text: &WorkflowText, asked: &PhaseCapabilities, reason: &str) -> Refu
 				.iter()
 				.map(|endpoint| format!("network {endpoint}")),
 		)
+		.chain(
+			asked
+				.git
+				.iter()
+				.map(|path| format!("git {}", shown(&path.to_string_lossy(), usize::MAX))),
+		)
 		.collect::<Vec<_>>()
 		.join(", ");
 	if target.is_empty() {
@@ -619,6 +686,10 @@ pub fn recorded(phases: &[PhaseCapabilities]) -> Vec<GrantedPhase> {
 				.map(|path| Str::from(path.to_string_lossy()))
 				.collect(),
 			network: held.network.clone(),
+			git:     held
+				.git
+				.as_ref()
+				.map(|path| Str::from(path.to_string_lossy())),
 		})
 		.collect()
 }
@@ -637,14 +708,17 @@ pub fn from_record(phases: &[GrantedPhase]) -> Vec<PhaseCapabilities> {
 				.map(|path| PathBuf::from(path.as_str()))
 				.collect(),
 			network: held.network.clone(),
+			git:     held.git.as_deref().map(PathBuf::from),
 		})
 		.collect()
 }
 
-/// The grant of one phase as its sandbox takes it.
+/// The grant of one phase as its sandbox takes it. A phase that may commit
+/// needs the `hold` on its repository; without one the repository stays closed.
 #[must_use]
-pub fn sandbox_grant(held: &PhaseCapabilities) -> SandboxGrant {
+pub fn sandbox_grant(held: &PhaseCapabilities, hold: Option<&GitHold>) -> SandboxGrant {
 	SandboxGrant {
+		git:     hold.map(|hold| hold.access().clone()),
 		write:   held.write.clone(),
 		network: held
 			.network

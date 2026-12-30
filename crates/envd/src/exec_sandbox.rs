@@ -31,8 +31,8 @@ use crate::{
 	admission::{SandboxState, SandboxUnavailable},
 	exec_network_diag::is_network_url,
 	exec_settings::{
-		EnvironmentInheritance, ExecSandboxMode, NetworkConfinement, ReadMode, SandboxSettings,
-		UnscopedWrites, is_credential_store_path,
+		EnvironmentInheritance, ExecSandboxMode, NetworkConfinement, ReadMode, SandboxGrant,
+		SandboxSettings, UnscopedWrites, is_credential_store_path,
 	},
 	path_deny::{lies_within, on_disk},
 	sandbox_proxy::{BrokerDenial, BrokerRefusal, EgressGrants, ScopedProxy, domain_matches},
@@ -2291,8 +2291,12 @@ fn policy_parts(
 
 /// Refuses a granted directory that is gone or that a link now leads
 /// elsewhere: the user approved the directory, not the name.
-fn verify_granted_directories(granted: &[PathBuf]) -> Result<(), SandboxError> {
-	for path in granted {
+fn verify_grant(grant: &SandboxGrant) -> Result<(), SandboxError> {
+	if let Some(git) = &grant.git {
+		git.verify()
+			.map_err(|(path, source)| SandboxError::Canonicalize { path, source })?;
+	}
+	for path in &grant.write {
 		let refuse = |source| SandboxError::Canonicalize { path: path.clone(), source };
 		if fs::canonicalize(path).map_err(refuse)? != *path || !path.is_dir() {
 			return Err(refuse(io::Error::other(
@@ -2474,8 +2478,14 @@ fn policy_parts_with_approved_scope(
 				configured.push((PathBuf::from("/tmp"), false));
 			}
 		}
-		verify_granted_directories(&settings.grant.write)?;
+		verify_grant(&settings.grant)?;
 		configured.extend(settings.grant.write.iter().map(|root| (root.clone(), true)));
+		let git = settings.grant.git.as_ref();
+		configured.extend(
+			git.iter()
+				.flat_map(|git| git.open())
+				.map(|path| (path.clone(), false)),
+		);
 
 		let mut roots = Vec::with_capacity(configured.len());
 		for (root, protect_carve_outs) in configured {
@@ -2506,13 +2516,21 @@ fn policy_parts_with_approved_scope(
 					carve_out_paths(&logical_root, &canonical_root, name).map_err(|source| {
 						SandboxError::Canonicalize { path: logical_root.join(name), source }
 					})? {
-					if !lifted(&carve_out) {
+					// What a phase may commit in has closed entries of its own.
+					let opened = git.is_some_and(|git| {
+						resolve_write_path(&carve_out).is_ok_and(|path| git.open().contains(&path))
+					});
+					if !opened && !lifted(&carve_out) {
 						spec.default_deny(&carve_out)?;
 						record_write_deny(&mut spec, &writable, &mut denied, write, carve_out)?;
 					}
 				}
 			}
 		}
+	}
+	for closed in settings.grant.git.iter().flat_map(|git| git.closed()) {
+		spec.default_deny(closed)?;
+		record_write_deny(&mut spec, &writable, &mut denied, write, closed.clone())?;
 	}
 	if settings.mode == ExecSandboxMode::Off && write == WriteMode::Scoped {
 		spec.allow_write(Path::new("/"))?;
@@ -2615,7 +2633,7 @@ fn policy_parts_with_approved_scope(
 
 	// The spec resolved the granted directories itself. What it found must be
 	// what the user saw.
-	verify_granted_directories(&settings.grant.write)?;
+	verify_grant(&settings.grant)?;
 
 	// The rules above name paths, and so does the kernel. Another name that a
 	// denied file has gets a rule of its own.
@@ -2790,6 +2808,13 @@ pub(crate) fn named_locations(
 			.chain(settings.grant.write.iter().map(PathBuf::as_path))
 			.chain([workspace_root]);
 		write.extend(roots.flat_map(|root| CARVE_OUTS.map(|name| root.join(name))));
+		write.extend(
+			settings
+				.grant
+				.git
+				.iter()
+				.flat_map(|git| git.closed().iter().cloned()),
+		);
 	}
 	(read, write)
 }

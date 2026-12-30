@@ -299,6 +299,10 @@ fn show_capabilities(path: &Path, workspace: &Path, out: &mut impl Write) -> Res
 			for endpoint in &held.network {
 				writeln!(out, "  phase `{phase}` may connect to {endpoint}").into_diagnostic()?;
 			}
+			if let Some(path) = &held.git {
+				writeln!(out, "  phase `{phase}` may commit in {}", path.display())
+					.into_diagnostic()?;
+			}
 		}
 	}
 	Ok(())
