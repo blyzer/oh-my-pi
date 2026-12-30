@@ -9,6 +9,7 @@ use std::{fmt, str::FromStr};
 
 use omp_core::Str;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use strum::{Display, EnumString, IntoStaticStr};
 
 /// The port of an [`Endpoint`] that names none.
 const DEFAULT_PORT: u16 = 443;
@@ -41,9 +42,22 @@ impl Needs {
 	}
 }
 
-/// A tool that `needs.cache` can name.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+/// A tool that `needs.cache` can name. The name is also that of its directory.
+#[derive(
+	Debug,
+	Clone,
+	Copy,
+	PartialEq,
+	Eq,
+	Hash,
+	Display,
+	EnumString,
+	IntoStaticStr,
+	Serialize,
+	Deserialize,
+)]
 #[serde(rename_all = "lowercase")]
+#[strum(serialize_all = "lowercase")]
 pub enum ToolCache {
 	/// The registries and sources of Cargo.
 	Cargo,
@@ -52,24 +66,6 @@ pub enum ToolCache {
 }
 
 impl ToolCache {
-	/// Every tool with a cache.
-	pub const ALL: [Self; 2] = [Self::Cargo, Self::Npm];
-
-	/// The tool's name in a workflow file, which is also that of its directory.
-	#[must_use]
-	pub const fn name(self) -> &'static str {
-		match self {
-			Self::Cargo => "cargo",
-			Self::Npm => "npm",
-		}
-	}
-
-	/// The tool with the exact name `name`.
-	#[must_use]
-	pub fn named(name: &str) -> Option<Self> {
-		Self::ALL.into_iter().find(|tool| tool.name() == name)
-	}
-
 	/// The environment variables that tell the tool where its cache is. npm
 	/// ignores the case of a name, so the user's own spelling must not remain.
 	#[must_use]
@@ -78,12 +74,6 @@ impl ToolCache {
 			Self::Cargo => &["CARGO_HOME"],
 			Self::Npm => &["npm_config_cache", "NPM_CONFIG_CACHE"],
 		}
-	}
-}
-
-impl fmt::Display for ToolCache {
-	fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-		formatter.write_str(self.name())
 	}
 }
 
@@ -201,12 +191,12 @@ mod tests {
 			let text: value::StrDeserializer<'_, value::Error> = name.into_deserializer();
 			ToolCache::deserialize(text).ok()
 		};
-		for tool in ToolCache::ALL {
-			assert_eq!(read(tool.name()), Some(tool));
-			assert_eq!(ToolCache::named(tool.name()), Some(tool));
+		for tool in [ToolCache::Cargo, ToolCache::Npm] {
+			let name = tool.into();
+			assert_eq!((read(name), name.parse()), (Some(tool), Ok(tool)), "{name}");
 		}
 		for name in ["", "pip", "Cargo", "../cargo", "cargo/.."] {
-			assert_eq!((read(name), ToolCache::named(name)), (None, None), "{name:?}");
+			assert!(read(name).is_none() && name.parse::<ToolCache>().is_err(), "{name:?}");
 		}
 	}
 

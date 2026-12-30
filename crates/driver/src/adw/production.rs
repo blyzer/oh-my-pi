@@ -675,9 +675,9 @@ impl ProductionAdwHost {
 			Some(held) => Some(self.granted_environment(held, hold.as_ref()).await?),
 			None => None,
 		};
-		let result = self
-			.run_command_in(private.as_ref(), held, phase, binary, args, cwd, cancel)
-			.await;
+		let result =
+			Box::pin(self.run_command_in(private.as_ref(), held, phase, binary, args, cwd, cancel))
+				.await;
 		let Some(hold) = hold else {
 			return result;
 		};

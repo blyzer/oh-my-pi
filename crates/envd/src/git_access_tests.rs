@@ -7,7 +7,7 @@ use std::{collections::BTreeMap, process::Command};
 use super::*;
 
 /// Git as the user runs it, without the settings of this machine.
-pub(crate) fn git(directory: &Path, arguments: &[&str]) -> (bool, String) {
+pub fn git(directory: &Path, arguments: &[&str]) -> (bool, String) {
 	let output = Command::new("git")
 		.args(["-c", "user.name=a", "-c", "user.email=a@b.c"])
 		.args(["-c", "protocol.file.allow=always", "-c", "init.defaultBranch=main"])
@@ -29,7 +29,7 @@ fn done(directory: &Path, arguments: &[&str]) -> String {
 }
 
 /// Makes `directory` a repository with one commit.
-pub(crate) fn repository(directory: &Path) {
+pub fn repository(directory: &Path) {
 	fs::create_dir_all(directory).expect("directory");
 	done(directory, &["init", "-q"]);
 	fs::write(directory.join("file"), "one\n").expect("file");

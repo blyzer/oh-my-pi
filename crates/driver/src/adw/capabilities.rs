@@ -433,7 +433,7 @@ impl Preflight<'_> {
 				}
 			}
 			for tool in &needs.cache {
-				let tool = Str::new_static(tool.name());
+				let tool = Str::new_static(tool.into());
 				if !capabilities.cache.contains(&tool) {
 					capabilities.cache.push(tool);
 				}
@@ -749,14 +749,16 @@ pub fn cache_directories(held: &PhaseCapabilities, caches: &Path) -> Vec<(ToolCa
 	held
 		.cache
 		.iter()
-		.filter_map(|name| ToolCache::named(name))
-		.map(|tool| (tool, caches.join(tool.name())))
+		.filter_map(|name| name.parse::<ToolCache>().ok())
+		.map(|tool| (tool, caches.join(tool.to_string())))
 		.collect()
 }
 
-/// The grant of one phase as its sandbox takes it. A phase that may commit
-/// needs the `hold` on its repository; without one the repository stays closed.
-/// The tool caches of the project lie in `caches`, see [`cache_directories`].
+/// The grant of one phase as its sandbox takes it.
+///
+/// A phase that may commit needs the `hold` on its repository; without one the
+/// repository stays closed. The tool caches of the project lie in `caches`, see
+/// [`cache_directories`].
 #[must_use]
 pub fn sandbox_grant(
 	held: &PhaseCapabilities,

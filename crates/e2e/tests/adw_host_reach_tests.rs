@@ -2074,7 +2074,7 @@ async fn a_phase_commits_and_changes_nothing_that_git_runs() -> Result<()> {
 		assert!(shown.contains(&format!("may commit in {}", own.display())), "{shown}");
 		assert_eq!(user_git(&only, &["rev-list", "--count", "HEAD"]).await?, "2");
 		let opened: Vec<PathBuf> = serde_json::from_slice(&fs::read(only.join("opened.json"))?)?;
-		assert_eq!(opened, [PathBuf::new(); 0], "linked {linked}");
+		assert!(opened.is_empty(), "linked {linked}: {opened:?}");
 		assert_eq!(fs::read(repository.join(".git/config"))?, settings);
 		let mut after = names(&own)?;
 		// A first commit through this index and with a message writes these.
