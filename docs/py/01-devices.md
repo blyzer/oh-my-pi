@@ -222,6 +222,10 @@ Four properties of that diagram are load-bearing:
    unchanged ([docs/py/04-placement.md](04-placement.md),
    [docs/py/11-env.md](11-env.md)).
 
+   A non-observer `tool_call` hook can never invoke a device through
+   `omp.devices.invoke`: it is itself a guard, and the host refuses the call.
+   An observer hook is also refused while any tool-call guard is active.
+
    An earlier revision of this passage called Agent
    Core "a pure courier"; that is retracted here rather than silently
    edited, because it over-read D6. `PLAN.md` §D6 (D6, *One

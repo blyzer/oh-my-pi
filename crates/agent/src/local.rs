@@ -71,6 +71,106 @@ impl LocalRun {
 }
 
 impl<C: Inference> Kernel<C> {
+	/// Input guards run before a turn or an executor starts. Unsubscribed input
+	/// has exactly the old arguments and does not construct a hook payload.
+	async fn judge_local(
+		&self,
+		session: &Session,
+		run: &LocalRun,
+		control: &RunControl,
+	) -> Result<(Box<RawValue>, LocalRun), KernelError> {
+		use omp_proto::toolhost::v1::HookEventId;
+		use serde_json::{Value as Json, json};
+		let event = match run.kind {
+			LocalRunKind::Bash => HookEventId::HookEventUserBash,
+			LocalRunKind::Eval => HookEventId::HookEventUserEval,
+		};
+		let Some(hooks) = self.lifecycle_hooks() else {
+			return Ok((run.args(), run.clone()));
+		};
+		if !hooks.hook_gate().subscribed(event) && !hooks.hook_gate().native_subscribed(event) {
+			return Ok((run.args(), run.clone()));
+		}
+		let meta = session.dom().get(session.dom().meta());
+		let facts =
+			meta.and_then(|node| node.prop(&PropKey::Custom(Str::new_static("prompt-facts"))));
+		let cwd = match facts {
+			Some(Value::Json(raw)) => serde_json::from_str::<Json>(raw.get())
+				.ok()
+				.and_then(|facts| facts["cwd"].as_str().map(str::to_owned)),
+			_ => None,
+		}
+		.unwrap_or_else(|| {
+			std::env::current_dir()
+				.map_or_else(|_| String::from("."), |path| path.to_string_lossy().into_owned())
+		});
+		let sent = match run.kind {
+			LocalRunKind::Bash => {
+				json!({"command":run.input, "cwd":cwd, "exclude_from_context":run.exclude, "bash":null, "env_overrides":{}})
+			},
+			LocalRunKind::Eval => {
+				json!({"code":run.input, "language":"py", "cwd":cwd, "exclude_from_context":run.exclude})
+			},
+		};
+		let effective = tokio::select! {
+			biased;
+			() = control.cancelled() => return Err(crate::LifecycleHookError::Denied { event, reason: Str::new_static("local input cancelled") }.into()),
+			result = hooks.gate(event, sent.clone()) => result?,
+		};
+		let refused = || crate::LifecycleHookError::Denied {
+			event,
+			reason: Str::new_static("input hook returned malformed effective execution arguments"),
+		};
+		let text = match run.kind {
+			LocalRunKind::Bash => "command",
+			LocalRunKind::Eval => "code",
+		};
+		let input = effective[text].as_str().ok_or_else(refused)?;
+		let exclude = effective["exclude_from_context"]
+			.as_bool()
+			.ok_or_else(refused)?;
+		let effective_run = LocalRun { kind: run.kind, input: Str::from(input), exclude };
+		let unsupported =
+			|reason| crate::LifecycleHookError::Denied { event, reason: Str::new_static(reason) };
+		let object = effective.as_object().ok_or_else(refused)?;
+		let allowed: &[&str] = match run.kind {
+			LocalRunKind::Bash => &["command", "cwd", "exclude_from_context", "bash", "env_overrides"],
+			LocalRunKind::Eval => &["code", "language", "cwd", "exclude_from_context"],
+		};
+		if object.keys().any(|key| !allowed.contains(&key.as_str())) {
+			return Err(unsupported("input hook returned unsupported field").into());
+		}
+		let mut args: Json = serde_json::from_str(run.args().get())?;
+		args[text] = input.into();
+		if run.kind == LocalRunKind::Bash {
+			match effective.get("bash") {
+				Some(&Json::Null) => {},
+				Some(_) => return Err(unsupported("input hook bash IR rewrite is unsupported").into()),
+				None => return Err(refused().into()),
+			}
+			let env = effective["env_overrides"].as_object().ok_or_else(refused)?;
+			if env
+				.values()
+				.any(|value| !value.is_null() && !value.is_string())
+			{
+				return Err(refused().into());
+			}
+			args["env"] = Json::Object(env.clone());
+			let next_cwd = effective["cwd"].as_str().ok_or_else(refused)?;
+			if next_cwd != cwd {
+				args["cwd"] = next_cwd.into();
+			}
+		} else {
+			if effective["language"].as_str().ok_or_else(refused)? != "py" {
+				return Err(unsupported("input hook eval language rewrite is unsupported").into());
+			}
+			if effective["cwd"].as_str().ok_or_else(refused)? != cwd {
+				return Err(unsupported("input hook eval cwd rewrite is unsupported").into());
+			}
+		}
+		Ok((serde_json::value::to_raw_value(&args)?, effective_run))
+	}
+
 	/// Runs one user-local command as its own turn: no user message and no
 	/// inference. The tool executor and cancellation scope are reused, while
 	/// the journaled DOM identity remains `presentation=local-run`.
@@ -89,7 +189,7 @@ impl<C: Inference> Kernel<C> {
 			.registry()
 			.resolved_identity(name)
 			.ok_or_else(|| RegistryError::UnknownTool { name: Str::new_static(name) })?;
-		let args = run.args();
+		let (args, run) = self.judge_local(session, &run, &control).await?;
 		let turn_cancel = self.cancel.begin_turn();
 		session.begin_turn()?;
 		self.apply_live_components(session)?;
