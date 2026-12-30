@@ -60,6 +60,24 @@ pub fn isolation(confinement: Confinement, agent: Option<&str>) -> RefusedComman
 	}
 }
 
+/// The refusal of a phase that omp does not confine while texts of the run are
+/// still stored: a program of the phase could read them.
+pub fn stored_evidence() -> RefusedCommand {
+	RefusedCommand {
+		refusal:  CapabilityRefusal {
+			capability:  Str::new_static("stored-evidence"),
+			target:      None,
+			enforced_by: Str::new_static("host"),
+			key:         None,
+		},
+		text:     Str::new_static(
+			"omp does not confine it fully, and texts that this run stored could not be deleted. A \
+			 program of the phase could read them.",
+		),
+		guidance: None,
+	}
+}
+
 /// How a phase gets what it lacked, given the `key` that declares it.
 pub fn declare(key: &str) -> Str {
 	sf!(

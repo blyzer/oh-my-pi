@@ -660,8 +660,9 @@ async fn drive<H: AdwHost>(
 				failpoint::crash::<H::Error>(failpoints, Failpoint::BeforeDispatchAppend)?;
 				if !confinement.isolates()
 					&& let Some(held) = log.as_deref().and_then(|log| Held::new(log, &evidence))
+					&& !held.remove()
 				{
-					held.remove();
+					return cannot_run(&mut log, records, &phase, crate::refusal::stored_evidence());
 				}
 				let effects = effect_keys(log.as_deref(), definition, &phase.name, attempt);
 				append(&mut log, || {
@@ -704,7 +705,8 @@ async fn drive<H: AdwHost>(
 					if evidence.exposed
 						&& let Some(held) = log.as_deref().and_then(|log| Held::new(log, &evidence))
 					{
-						held.remove();
+						// A failure is logged. It stops the next unconfined phase.
+						let _ = held.remove();
 					}
 				}
 				let stopped =

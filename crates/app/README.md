@@ -74,7 +74,8 @@ as the gate that failed or the exit code, and a reference to the text. The text 
 journal. Its key is only in the credential store of the system: the macOS Keychain, the Linux Secret Service or the
 Windows Credential Manager. omp keeps the text only when every phase so far is `[omp-confined]`, a key can be read and
 the run has a limit. Otherwise the text is gone when the run ends, and the output says why and what the workflow can
-declare. `sv_adw_evidence_days` (1 to 30, default 30) sets the limit of new runs. It counts from the first text that
+declare. Before a phase that is not `[omp-confined]`, omp deletes the texts that the run stored; when it cannot, the
+phase does not start and the run stops. `sv_adw_evidence_days` (1 to 30, default 30) sets the limit of new runs. It counts from the first text that
 is stored, and nothing extends it.
 
 `omp adw run`, `omp adw resume` and `adw://` print the same diagnostic with and without a terminal, and never the text.

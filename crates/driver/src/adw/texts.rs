@@ -287,16 +287,26 @@ impl Held {
 		Cleaner::new(&self.runs, (self.config.clock)())
 	}
 
-	/// Removes the stored texts before a phase that omp does not confine.
-	pub(super) fn remove(&self) {
-		let left = self.cleaner().remove_held(self.run, self.last_ms);
-		if !matches!(left, Ok(0)) {
-			tracing::warn!(
+	/// Removes the stored texts before a phase that omp does not confine, and
+	/// says whether none is left. While one is, no such phase may start.
+	#[must_use]
+	pub(super) fn remove(&self) -> bool {
+		match self.cleaner().remove_held(self.run, self.last_ms) {
+			Ok(0) => return true,
+			Ok(left) => tracing::warn!(
 				target: "omp::adw::evidence",
 				run = %self.run,
-				"stored evidence could not be removed before a phase that omp does not confine"
-			);
+				left,
+				"stored evidence could not be removed"
+			),
+			Err(error) => tracing::warn!(
+				target: "omp::adw::evidence",
+				run = %self.run,
+				%error,
+				"stored evidence could not be removed"
+			),
 		}
+		false
 	}
 
 	/// Removes the stored texts when the limit has passed.

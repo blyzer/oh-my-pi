@@ -217,6 +217,9 @@ pub enum Guidance {
 	CompareRequirement,
 	/// The phase left something in the repository.
 	ReviewRepository,
+	/// Texts of the run could not be deleted before a phase that omp does not
+	/// confine.
+	DeleteEvidence,
 	/// Nothing more is known.
 	ReviewCommand,
 }
@@ -236,6 +239,7 @@ impl Guidance {
 			"external-agent" => Self::ReviewExternalAgent,
 			"write-scope" | "network-scope" | "approval-scope" | "posture" => Self::CompareRequirement,
 			"git" => Self::ReviewRepository,
+			"stored-evidence" => Self::DeleteEvidence,
 			_ => Self::ReviewCommand,
 		}
 	}
@@ -279,6 +283,10 @@ impl Guidance {
 				"Compare the `requires` of the phase with the sandbox settings of this machine."
 			},
 			Self::ReviewRepository => "Look at the commits and the git settings that the phase left.",
+			Self::DeleteEvidence => {
+				"Read what omp reports at its start about the evidence of this run, use `omp adw \
+				 evidence repair` or `purge` for it, then resume."
+			},
 			Self::ReviewCommand => "Check whether the command of the phase needs this access.",
 		}
 	}

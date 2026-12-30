@@ -855,3 +855,35 @@ fn rewrite_of_an_unverified_run_stores_nothing_and_drops_after_the_limit() {
 	assert!(done.dropped > 0);
 	assert_eq!(world.leaks(), Vec::<PathBuf>::new());
 }
+
+/// A phase that omp does not confine could read the stored texts, so it does
+/// not start while they cannot be deleted.
+#[tokio::test]
+async fn an_unconfined_phase_waits_until_the_stored_texts_are_gone() {
+	for damaged in [true, false] {
+		let world = World::one_phase();
+		world.rejected_once(&world.host([rejected()])).await;
+		let stored = world.sealed();
+		assert_ne!(stored, 0);
+		if damaged {
+			let quarantine = world.runs().join(format!("{}.quarantine", world.run));
+			fs::write(quarantine, "damaged\n").expect("damage");
+		}
+		let host = world.host([accepted()]);
+		host
+			.confinement
+			.lock()
+			.extend([Confinement::PartlyConfined; 2]);
+		let exit = world.resume(&host).await;
+		let started = host.corrections.lock().len();
+		if damaged {
+			assert!(matches!(exit.status, RunStatus::Blocked) && started == 0, "{exit:?}");
+			assert_eq!(world.sealed(), stored);
+			let shown = world.diagnostic();
+			assert!(shown.contains("omp adw evidence repair"), "{shown}");
+		} else {
+			assert_eq!((exit.code, started), (0, 1), "control: {exit:?}");
+			assert_eq!(world.sealed(), 0);
+		}
+	}
+}
