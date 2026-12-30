@@ -78,6 +78,12 @@ declare. Before a phase that is not `[omp-confined]`, omp deletes the texts that
 phase does not start and the run stops. `sv_adw_evidence_days` (1 to 30, default 30) sets the limit of new runs. It counts from the first text that
 is stored, and nothing extends it.
 
+The encryption does not protect a stored text against a program that runs as you outside omp's sandbox. Such a program
+can read the encrypted files of every run and ask the credential store for the key. An unlocked Secret Service gives it
+to any program of yours. Language servers, MCP servers and extension hosts of an ordinary phase are such programs, also
+when they belong to another run than the one that stored the text. omp deletes only the texts of their own run first.
+To rule this out, use `omp adw evidence purge` before you start such a run, or `shorten`.
+
 `omp adw run`, `omp adw resume` and `adw://` print the same diagnostic with and without a terminal, and never the text.
 `omp adw evidence export <run> --phase <phase> --attempt <n>` shows it, or writes it to a file with `--output`, after
 a warning and the typed run id.

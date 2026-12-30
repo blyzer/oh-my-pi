@@ -306,6 +306,11 @@ fn reason_guidance(code: &str) -> &'static str {
 	}
 }
 
+/// What the encryption of a stored text does not prevent.
+const STORE_LIMIT: &str = "a program that runs as you outside the sandbox, also in another run. \
+                           It can read the encrypted file and ask the credential store for its \
+                           key.";
+
 fn evidence_lines(
 	record: &RunRecord,
 	texts: &[TextRef],
@@ -354,6 +359,13 @@ fn evidence_lines(
 		lines.push(
 			"  evidence: text of an older omp in the run journal, not checked for secrets".to_owned(),
 		);
+	}
+	if texts
+		.iter()
+		.any(|text| matches!(text.state, TextState::Stored { .. }))
+		&& stored
+	{
+		lines.push(format!("  not protected against: {STORE_LIMIT}"));
 	}
 	if stored {
 		lines.push(format!(

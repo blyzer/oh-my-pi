@@ -887,3 +887,16 @@ async fn an_unconfined_phase_waits_until_the_stored_texts_are_gone() {
 		}
 	}
 }
+
+/// The person who has a stored text also learns what does not protect it.
+#[tokio::test]
+async fn a_stored_text_comes_with_the_limit_of_its_protection() {
+	for (state, stored) in [(Confinement::OmpConfined, true), (Confinement::PartlyConfined, false)] {
+		let world = World::one_phase();
+		let host = world.host([rejected()]);
+		host.confinement.lock().extend([state; 2]);
+		world.rejected_once(&host).await;
+		let shown = world.diagnostic();
+		assert_eq!(shown.contains("also in another run"), stored, "{shown}");
+	}
+}
