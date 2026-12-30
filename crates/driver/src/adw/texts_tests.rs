@@ -683,7 +683,10 @@ async fn resume_without_feedback_gives_a_notice_and_runs_every_gate_again() {
 
 /// Writes a journal as an older omp did, with the texts in its fields.
 fn legacy_world(confinement: Confinement) -> World {
-	let world = World::one_phase();
+	legacy_in(World::one_phase(), confinement)
+}
+
+fn legacy_in(world: World, confinement: Confinement) -> World {
 	let mut log = world.create();
 	log.append(&RunRecord::Dispatch(omp_journal::runlog::PhaseDispatch {
 		phase:               Str::new_static("build"),
@@ -918,4 +921,25 @@ async fn a_resume_waits_briefly_for_a_held_lock() {
 	let refused = super::resume::open_log(&world.journal(), digest).await;
 	assert!(refused.is_err_and(|error| error.is_locked()), "control: a run in flight stays locked");
 	drop(held);
+}
+
+/// The last entry of the journal is later than the limit, whatever the clock
+/// says now.
+#[test]
+fn a_clock_set_back_opens_no_expired_text() {
+	for (age, open) in [(31, false), (1, true)] {
+		let mut world = World::one_phase();
+		let began = system_clock().expect("clock") - age * DAY_MS;
+		let mut id = [7; 16];
+		id[..6].copy_from_slice(&began.to_be_bytes()[2..]);
+		world.run = Ulid::from_bytes(id);
+		let world = legacy_in(world, Confinement::OmpConfined);
+		world.clock.store(began + DAY_MS / 2, Ordering::SeqCst);
+		let found = legacy::attempt_texts(&world.runs(), world.run, "build", 1, &world.config())
+			.expect("texts");
+		assert!(!found.is_empty());
+		for text in found {
+			assert_eq!(text.text.is_ok(), open, "{age} days: {:?}", text.text);
+		}
+	}
 }

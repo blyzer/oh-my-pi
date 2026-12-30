@@ -813,6 +813,19 @@ impl RunLog {
 		decode_records(&Journal::scan_with(path, &vocabulary())?)
 	}
 
+	/// As [`Self::read`], with the time of the last entry in Unix milliseconds.
+	///
+	/// # Errors
+	///
+	/// As [`Self::read`].
+	pub fn read_with_time(path: impl AsRef<Path>) -> Result<(Vec<RunRecord>, u64), RunLogError> {
+		let entries = Journal::scan_with(path, &vocabulary())?;
+		let last_ms = entries
+			.last()
+			.map_or(0, |entry| entry.id.as_ulid().timestamp_ms());
+		Ok((decode_records(&entries)?, last_ms))
+	}
+
 	/// The records of this run: those it was created or opened with, then
 	/// each appended record once its journal write succeeded.
 	#[must_use]

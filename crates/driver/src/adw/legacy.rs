@@ -269,8 +269,9 @@ pub fn attempt_texts(
 	config: &EvidenceConfig,
 ) -> Result<Vec<AttemptText>, LegacyError> {
 	let path = runs.join(format!("{run}.{}", omp_journal::FILE_EXTENSION));
-	let records = RunLog::read(&path)?;
-	let now_ms = (config.clock)().unwrap_or(u64::MAX);
+	let (records, last_ms) = RunLog::read_with_time(&path)?;
+	// A clock that went back behind the journal opens nothing again.
+	let now_ms = (config.clock)().unwrap_or(u64::MAX).max(last_ms);
 	let record = RetentionRecord::read(runs, run);
 	let mut limit_ms = release_limit(run, &record).map_or(0, |limit| limit.at_ms);
 	if let Ok(record) = &record {
