@@ -365,6 +365,8 @@ ci-format-steps:
     python3 scripts/check-editing-discipline.py
     python3 scripts/check-e2e-wiring.py
     python3 scripts/test_check_e2e_wiring.py
+    python3 scripts/test_check_async_executors.py
+    python3 scripts/check-async-executors.py
     python3 scripts/test_ff_merge.py
     python3 scripts/test_check_adr_bookkeeping.py
     python3 scripts/test_check_adr_seals.py
