@@ -16,11 +16,15 @@
 
 use std::{
 	collections::BTreeSet,
-	fs::{self, File},
-	io,
+	ffi::OsStr,
+	fs, io,
 	path::{Path, PathBuf},
 };
 
+use cap_std::{
+	ambient_authority,
+	fs::{Dir, Metadata},
+};
 use omp_core::{Hash32, Str, Ulid};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -54,7 +58,7 @@ const DAY_MS: u64 = 24 * 60 * 60 * 1000;
 /// `blobs/<2>/<2>/<hash>` is the deepest that a store goes.
 const MAX_DEPTH: usize = 8;
 
-/// Why the journal of a run cannot be used.
+/// Why a run cannot be judged.
 #[derive(
 	Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, strum::Display, strum::EnumIter,
 )]
@@ -73,6 +77,9 @@ pub enum Damage {
 	OtherRun,
 	/// The journal does not hold the anchor of the retention record.
 	OtherAnchor,
+	/// A symbolic link stands in the evidence store. omp makes none, so another
+	/// program did, and what it leads to is not evidence.
+	LinkedStore,
 }
 
 /// What the read of a run gives.
@@ -343,8 +350,8 @@ pub enum CleanupError {
 	/// The run is quarantined.
 	#[error("the run is quarantined; repair or purge it first")]
 	Quarantined,
-	/// The journal still cannot be used.
-	#[error("the run journal still cannot be used: {0}")]
+	/// The journal or the store still cannot be used.
+	#[error("the run still cannot be used: {0}")]
 	StillDamaged(Damage),
 	/// The journal can be read again, so the evidence can be saved.
 	#[error("the run journal can be read again; repair the run instead of purging it")]
@@ -417,7 +424,7 @@ pub struct ActionReport {
 pub struct Cleaner<'a> {
 	runs:   &'a Path,
 	now_ms: Option<u64>,
-	remove: fn(&Path) -> io::Result<()>,
+	remove: fn(&Dir, &Path) -> io::Result<()>,
 }
 
 impl<'a> Cleaner<'a> {
@@ -425,7 +432,7 @@ impl<'a> Cleaner<'a> {
 	/// read.
 	#[must_use]
 	pub fn new(runs_dir: &'a Path, now_ms: Option<u64>) -> Self {
-		Self { runs: runs_dir, now_ms, remove: |path| fs::remove_file(path) }
+		Self { runs: runs_dir, now_ms, remove: |parent, name| parent.remove_file(name) }
 	}
 
 	/// Examines every run that has evidence, a retention record or a file of
@@ -470,7 +477,7 @@ impl<'a> Cleaner<'a> {
 					limit,
 					expired: self.expired(limit),
 					delay_ms: self.delay(limit),
-					left: files.objects().map_or(0, |objects| objects.len()),
+					left: files.objects().map_or(0, |found| found.objects),
 					finding: match error {
 						CleanupError::Unsupported => Finding::Unsupported,
 						error => Finding::Failed(error),
@@ -503,7 +510,7 @@ impl<'a> Cleaner<'a> {
 		}
 		let limit = facts.limit().ok_or(CleanupError::Unsupported)?;
 		*seen = Some(limit);
-		let state = files.journal_state(facts.record.as_ref().ok());
+		let state = files.state(facts.record.as_ref().ok())?;
 		let mut reports = Vec::new();
 		if facts.damaged != 0 && state != JournalState::Unsupported {
 			reports.push(RunReport {
@@ -521,7 +528,7 @@ impl<'a> Cleaner<'a> {
 				limit:    Some(limit),
 				expired:  self.expired(Some(limit)),
 				delay_ms: self.delay(Some(limit)),
-				left:     files.objects()?.len(),
+				left:     files.objects()?.objects,
 				finding:  Finding::Quarantined { cause, unsaved },
 			})
 		};
@@ -565,7 +572,7 @@ impl<'a> Cleaner<'a> {
 		limit_ms: u64,
 		now_ms: u64,
 	) -> Result<Removal, CleanupError> {
-		let removal = self.remove_all(files, now_ms)?;
+		let removal = self.remove_all(files, now_ms, false)?;
 		let pending = |objects: &[ObjectLine]| -> Vec<ObjectLine> {
 			objects
 				.iter()
@@ -591,29 +598,39 @@ impl<'a> Cleaner<'a> {
 		Ok(removal)
 	}
 
-	fn remove_all(&self, files: &Files<'_>, now_ms: u64) -> io::Result<Removal> {
+	/// Removes every object. With `links` also the symbolic links themselves,
+	/// never what they lead to; without it a link stays and is pending.
+	fn remove_all(&self, files: &Files<'_>, now_ms: u64, links: bool) -> io::Result<Removal> {
 		let mut removal = Removal::default();
-		let mut parents = BTreeSet::new();
-		for (path, sha256, len) in files.objects()? {
-			let object = match (self.remove)(&path) {
+		files.walk(&mut |parent, found| {
+			let done = if found.link && !links {
+				Err(io::Error::other("symbolic link"))
+			} else {
+				(self.remove)(parent, found.name)
+			};
+			let object = match done {
 				Err(error) if error.kind() != io::ErrorKind::NotFound => {
-					let cause = Str::from(error.kind().to_string());
+					let cause = if found.link {
+						Str::new_static("symbolic link")
+					} else {
+						Str::from(error.kind().to_string())
+					};
 					removal.left += 1;
 					removal.cause.get_or_insert_with(|| cause.clone());
 					ObjectState::Pending { cause }
 				},
 				_ => {
 					removal.objects += 1;
-					removal.bytes += len;
-					parents.extend(path.parent().map(Path::to_path_buf));
+					removal.bytes += found.len;
 					ObjectState::Deleted { at_ms: now_ms }
 				},
 			};
-			removal.lines.push(ObjectLine { sha256, len, object });
-		}
-		for parent in parents {
-			File::open(parent)?.sync_all()?;
-		}
+			let removed = matches!(object, ObjectState::Deleted { .. });
+			removal
+				.lines
+				.push(ObjectLine { sha256: found.sha256, len: found.len, object });
+			removed
+		})?;
 		Ok(removal)
 	}
 
@@ -638,6 +655,7 @@ impl<'a> Cleaner<'a> {
 		if now < limit.at_ms {
 			return Ok(None);
 		}
+		files.refuse_links(now, limit)?;
 		let done = self.release(&files, &facts, limit.at_ms, now)?;
 		let finding = match done.cause {
 			Some(cause) => Finding::Pending { cause },
@@ -665,7 +683,7 @@ impl<'a> Cleaner<'a> {
 	/// [`CleanupError`] when the files of the run cannot be used.
 	pub fn remove_held(&self, run: Ulid, last_ms: u64) -> Result<usize, CleanupError> {
 		let files = Files { runs: self.runs, run };
-		if files.objects()?.is_empty() {
+		if files.objects()?.objects == 0 {
 			return Ok(0);
 		}
 		let facts = files.facts()?;
@@ -673,7 +691,8 @@ impl<'a> Cleaner<'a> {
 			return Err(CleanupError::Quarantined);
 		}
 		let now = self.now_ms.unwrap_or(0).max(last_ms);
-		let done = self.remove_all(&files, now)?;
+		files.refuse_links(now, facts.limit().ok_or(CleanupError::Unsupported)?)?;
+		let done = self.remove_all(&files, now, false)?;
 		if facts.record.is_ok() {
 			files
 				.retention()
@@ -690,7 +709,7 @@ impl<'a> Cleaner<'a> {
 	pub fn may_rewrite(&self, run: Ulid) -> Result<(), CleanupError> {
 		let files = Files { runs: self.runs, run };
 		let facts = files.facts()?;
-		match files.journal_state(facts.record.as_ref().ok()) {
+		match files.state(facts.record.as_ref().ok())? {
 			JournalState::Unsupported => Err(CleanupError::Unsupported),
 			JournalState::Damaged(cause) => Err(CleanupError::StillDamaged(cause)),
 			JournalState::Readable { .. } => match facts.quarantine {
@@ -787,7 +806,7 @@ impl<'a> Cleaner<'a> {
 		};
 		let facts = files.facts()?;
 		let limit = facts.limit().ok_or(CleanupError::Unsupported)?;
-		let state = files.journal_state(facts.record.as_ref().ok());
+		let state = files.state(facts.record.as_ref().ok())?;
 		if facts.quarantine == Quarantine::Purged {
 			return Err(CleanupError::Purged);
 		}
@@ -795,7 +814,7 @@ impl<'a> Cleaner<'a> {
 		let objects = files.objects()?;
 		let mut report =
 			ActionReport { run, limit, limit_after_ms: limit.at_ms, objects: 0, bytes: 0, left: 0 };
-		let all = (objects.len(), objects.iter().map(|object| object.2).sum::<u64>());
+		let all = (objects.objects, objects.bytes);
 		let active = matches!(facts.quarantine, Quarantine::Active(_));
 		let last = match state {
 			JournalState::Readable { last } => last,
@@ -808,7 +827,7 @@ impl<'a> Cleaner<'a> {
 							if !active {
 								files.quarantine(cause, self.now_ms, limit)?;
 							}
-							let done = self.remove_all(&files, clock)?;
+							let done = self.remove_all(&files, clock, true)?;
 							(report.objects, report.bytes, report.left) = done.counts();
 							// Until everything is gone the run stays quarantined.
 							if done.left == 0 {
@@ -976,8 +995,10 @@ impl Files<'_> {
 		for extension in
 			[STORE_EXTENSION, RETENTION_EXTENSION, QUARANTINE_EXTENSION, PURGED_EXTENSION]
 		{
-			if self.path(extension).try_exists()? {
-				return Ok(true);
+			match fs::symlink_metadata(self.path(extension)) {
+				Ok(_) => return Ok(true),
+				Err(error) if error.kind() == io::ErrorKind::NotFound => {},
+				Err(error) => return Err(error),
 			}
 		}
 		Ok(false)
@@ -1048,6 +1069,24 @@ impl Files<'_> {
 		})
 	}
 
+	/// What the journal and the store together say of the run.
+	fn state(&self, record: Option<&RetentionRecord>) -> io::Result<JournalState> {
+		let state = self.journal_state(record);
+		if matches!(state, JournalState::Readable { .. }) && self.objects()?.linked {
+			return Ok(JournalState::Damaged(Damage::LinkedStore));
+		}
+		Ok(state)
+	}
+
+	/// Quarantines the run when a link stands in its store.
+	fn refuse_links(&self, now_ms: u64, limit: ReleaseLimit) -> Result<(), CleanupError> {
+		if self.objects()?.linked {
+			self.quarantine(Damage::LinkedStore, Some(now_ms), limit)?;
+			return Err(CleanupError::StillDamaged(Damage::LinkedStore));
+		}
+		Ok(())
+	}
+
 	/// Reads the journal. It cuts no torn tail and writes nothing.
 	fn journal_state(&self, record: Option<&RetentionRecord>) -> JournalState {
 		let path = self.path(crate::FILE_EXTENSION);
@@ -1098,46 +1137,141 @@ impl Files<'_> {
 		JournalState::Damaged(damage)
 	}
 
-	/// Every file of the store: its path, its hash and its length. An absent
-	/// store has none.
-	fn objects(&self) -> io::Result<Vec<(PathBuf, Option<Hash32>, u64)>> {
-		let mut objects = Vec::new();
-		let root = self.path(STORE_EXTENSION);
-		for leaf in ["blobs", "tmp"] {
-			walk(&root.join(leaf), 0, &mut objects)?;
+	/// How much lies in the store, and whether a link does.
+	fn objects(&self) -> io::Result<Inventory> {
+		let mut inventory = Inventory::default();
+		self.walk(&mut |_, found| {
+			inventory.objects += 1;
+			inventory.bytes += found.len;
+			inventory.linked |= found.link;
+			false
+		})?;
+		Ok(inventory)
+	}
+
+	/// Gives `visit` every file of the store and every symbolic link that stands
+	/// where a file or a directory should. No link is followed. `visit` says
+	/// whether it removed the entry. An absent store has none.
+	fn walk(&self, visit: &mut Visit<'_>) -> io::Result<()> {
+		match fs::symlink_metadata(self.runs) {
+			Ok(metadata) if metadata.is_symlink() => {
+				return Err(io::Error::other("the directory of the runs is a symbolic link"));
+			},
+			Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+			Err(error) => return Err(error),
+			Ok(_) => {},
 		}
-		objects.sort();
-		Ok(objects)
+		let runs = Dir::open_ambient_dir(self.runs, ambient_authority())?;
+		let name = format!("{}.{STORE_EXTENSION}", self.run);
+		let Some(store) = enter(&runs, name.as_ref(), visit)? else {
+			return Ok(());
+		};
+		for leaf in ["blobs", "tmp"] {
+			if let Some(directory) = enter(&store, leaf.as_ref(), visit)? {
+				walk(&directory, 0, visit)?;
+			}
+		}
+		Ok(())
 	}
 }
 
-/// Lists the files below `directory` without following a symbolic link.
-fn walk(
-	directory: &Path,
-	depth: usize,
-	objects: &mut Vec<(PathBuf, Option<Hash32>, u64)>,
-) -> io::Result<()> {
+/// What a store holds.
+#[derive(Clone, Copy, Debug, Default)]
+struct Inventory {
+	objects: usize,
+	bytes:   u64,
+	linked:  bool,
+}
+
+/// One entry of the store that is no directory, by its name in its directory.
+struct Found<'a> {
+	name:   &'a Path,
+	sha256: Option<Hash32>,
+	len:    u64,
+	link:   bool,
+}
+
+type Visit<'a> = dyn FnMut(&Dir, &Found<'_>) -> bool + 'a;
+
+/// Opens the directory `name` of `parent`. When a symbolic link stands there,
+/// `visit` gets the link and there is no directory.
+fn enter(parent: &Dir, name: &Path, visit: &mut Visit<'_>) -> io::Result<Option<Dir>> {
+	let seen = match parent.symlink_metadata(name) {
+		Ok(seen) => seen,
+		Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+		Err(error) => return Err(error),
+	};
+	if seen.is_symlink() {
+		if visit(parent, &Found { name, sha256: None, len: 0, link: true }) {
+			sync(parent)?;
+		}
+		return Ok(None);
+	}
+	let directory = parent.open_dir(name)?;
+	// The open could have followed a link that came after the look. Then it is
+	// another directory.
+	if !is_same(&seen, &directory.dir_metadata()?) {
+		return Err(io::Error::other("a directory of the evidence store was replaced"));
+	}
+	Ok(Some(directory))
+}
+
+#[cfg(unix)]
+fn is_same(one: &Metadata, other: &Metadata) -> bool {
+	use cap_std::fs::MetadataExt as _;
+	(one.dev(), one.ino()) == (other.dev(), other.ino())
+}
+
+/// Here the handle of the parent alone keeps the open inside the store.
+#[cfg(not(unix))]
+const fn is_same(_: &Metadata, _: &Metadata) -> bool {
+	true
+}
+
+/// Makes the removal of an entry of `directory` durable.
+fn sync(directory: &Dir) -> io::Result<()> {
+	#[cfg(unix)]
+	directory.open(".")?.sync_all()?;
+	#[cfg(not(unix))]
+	let _ = directory;
+	Ok(())
+}
+
+/// Visits everything below `directory`. At most one handle for each level is
+/// open.
+fn walk(directory: &Dir, depth: usize, visit: &mut Visit<'_>) -> io::Result<()> {
 	if depth > MAX_DEPTH {
 		return Err(io::Error::other("the evidence store is nested too deeply"));
 	}
-	let entries = match fs::read_dir(directory) {
-		Ok(entries) => entries,
-		Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
-		Err(error) => return Err(error),
-	};
-	for entry in entries {
-		let entry = entry?;
-		if entry.file_type()?.is_dir() {
-			walk(&entry.path(), depth + 1, objects)?;
+	let mut names = directory
+		.entries()?
+		.map(|entry| entry.map(|entry| entry.file_name()))
+		.collect::<io::Result<Vec<_>>>()?;
+	names.sort_unstable();
+	let mut removed = false;
+	for name in &names {
+		let path = Path::new(name);
+		let metadata = match directory.symlink_metadata(path) {
+			Ok(metadata) => metadata,
+			Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+			Err(error) => return Err(error),
+		};
+		if metadata.is_dir() {
+			if let Some(below) = enter(directory, path, visit)? {
+				walk(&below, depth + 1, visit)?;
+			}
 			continue;
 		}
-		let len = entry.metadata()?.len();
-		let hash = entry
-			.file_name()
-			.to_str()
+		let link = metadata.is_symlink();
+		let len = if link { 0 } else { metadata.len() };
+		let sha256 = OsStr::to_str(name)
+			.filter(|_| !link)
 			.and_then(|name| BlobRef::parse_hex(name, len).ok())
 			.map(|reference| reference.hash);
-		objects.push((entry.path(), hash, len));
+		removed |= visit(directory, &Found { name: path, sha256, len, link });
+	}
+	if removed {
+		sync(directory)?;
 	}
 	Ok(())
 }

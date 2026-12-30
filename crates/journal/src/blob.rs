@@ -1337,9 +1337,7 @@ mod tests {
 		assert!(store.path(&before).is_file(), "control: a blob before it is a file");
 
 		store.keep_in_memory();
-		let mut stage = clone.begin_put().unwrap();
-		stage.write_all(b"after").unwrap();
-		let after = stage.finish().unwrap();
+		let after = clone.put(b"after").unwrap();
 
 		assert!(!store.path(&after).exists());
 		assert_eq!(store.get(&after).unwrap(), b"after".as_slice());

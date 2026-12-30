@@ -69,7 +69,7 @@ impl Stored {
 	}
 
 	fn objects(&self) -> usize {
-		self.files().objects().expect("objects").len()
+		self.files().objects().expect("objects").objects
 	}
 
 	/// Every file and its bytes, without the empty lock files.
@@ -118,7 +118,7 @@ impl Stored {
 	}
 }
 
-fn refuse(_: &Path) -> io::Result<()> {
+fn refuse(_: &Dir, _: &Path) -> io::Result<()> {
 	Err(io::ErrorKind::PermissionDenied.into())
 }
 
@@ -256,6 +256,8 @@ fn unreadable_journal_quarantines_its_evidence() {
 				let mut log = RunLog::create_private(&journal, start(id)).expect("journal");
 				log.append(&dispatch()).expect("dispatch");
 			},
+			// Its own tests cover every place of a link.
+			Damage::LinkedStore => continue,
 		}
 		let before = run.bytes();
 		for now in [run.limit - 1, run.limit + DAY_MS] {
@@ -588,4 +590,126 @@ fn quarantine_and_purge_end_the_use_of_the_evidence() {
 	run.break_journal();
 	run.at(0).act(run.run, Action::Purge, true).expect("purge");
 	assert!(!usable());
+}
+
+/// Where a link can stand in a store, and what it leads to.
+#[cfg(unix)]
+fn linked(level: &str) -> (Stored, TempDir) {
+	let run = Stored::new();
+	let target = tempfile::tempdir().expect("target");
+	let deep = target.path().join("blobs/ab/cd");
+	fs::create_dir_all(&deep).expect("target directories");
+	for directory in [target.path(), &target.path().join("blobs"), &deep] {
+		fs::write(directory.join("thesis.txt"), b"of the user").expect("file of the user");
+	}
+	let store = run.path(STORE_EXTENSION);
+	let shard = fs::read_dir(store.join("blobs"))
+		.expect("shards")
+		.next()
+		.expect("one shard")
+		.expect("shard")
+		.path();
+	let (link, to) = match level {
+		"store" => (store, target.path().to_path_buf()),
+		"blobs" => (store.join("blobs"), target.path().to_path_buf()),
+		"tmp" => (store.join("tmp"), target.path().to_path_buf()),
+		"shard" => (shard, target.path().to_path_buf()),
+		"file" => (store.join("blobs/link"), target.path().join("thesis.txt")),
+		_ => unreachable!("{level}"),
+	};
+	if link.is_dir() {
+		fs::remove_dir_all(&link).expect("make room");
+	}
+	std::os::unix::fs::symlink(to, link).expect("link");
+	(run, target)
+}
+
+#[cfg(unix)]
+fn survives(target: &TempDir) -> bool {
+	["thesis.txt", "blobs/thesis.txt", "blobs/ab/cd/thesis.txt"]
+		.iter()
+		.all(|name| fs::read(target.path().join(name)).is_ok_and(|bytes| bytes == b"of the user"))
+}
+
+#[cfg(unix)]
+const LEVELS: [&str; 5] = ["store", "blobs", "tmp", "shard", "file"];
+
+/// A link in the store is damage: a pass at the limit, the release and the
+/// removal of a running host remove nothing, and nothing goes behind the link.
+#[cfg(unix)]
+#[test]
+fn no_removal_follows_a_link_and_a_link_is_damage() {
+	for level in LEVELS {
+		let (run, target) = linked(level);
+		let left = run.objects();
+		let reports = run.pass(run.limit);
+		assert!(
+			matches!(reports[0].finding, Finding::Quarantined {
+				cause:   Some(Damage::LinkedStore),
+				unsaved: None,
+			}),
+			"{level}: {reports:?}"
+		);
+		assert_eq!(run.objects(), left, "{level}: a person has to look first");
+		assert!(survives(&target), "{level}");
+
+		let (run, target) = linked(level);
+		let left = run.objects();
+		let held = run.at(run.limit).release_held(run.run, run.limit);
+		assert!(
+			matches!(held, Err(CleanupError::StillDamaged(Damage::LinkedStore))),
+			"{level}: {held:?}"
+		);
+		assert_eq!(run.objects(), left, "{level}");
+		assert!(survives(&target), "{level}");
+
+		let (run, target) = linked(level);
+		let held = run.at(run.limit - 1).remove_held(run.run, 0);
+		assert!(
+			matches!(held, Err(CleanupError::StillDamaged(Damage::LinkedStore))),
+			"{level}: {held:?}"
+		);
+		assert!(survives(&target), "{level}");
+		assert_eq!(run.events().len(), 1, "{level}: the quarantine is recorded");
+	}
+}
+
+/// The explicit purge removes the link itself and every real object.
+#[cfg(unix)]
+#[test]
+fn a_purge_removes_a_link_and_not_its_target() {
+	for level in LEVELS {
+		let (run, target) = linked(level);
+		let repair = run.at(run.limit - 1).act(run.run, Action::Repair, true);
+		assert!(
+			matches!(repair, Err(CleanupError::StillDamaged(Damage::LinkedStore))),
+			"{level}: {repair:?}"
+		);
+		let report = run
+			.at(run.limit - 1)
+			.act(run.run, Action::Purge, true)
+			.expect("purge");
+		assert_eq!((report.left, run.objects()), (0, 0), "{level}");
+		assert!(survives(&target), "{level}");
+	}
+}
+
+/// The directory of the runs itself can be replaced too.
+#[cfg(unix)]
+#[test]
+fn a_linked_runs_directory_is_not_cleaned() {
+	let run = Stored::new();
+	let other = tempfile::tempdir().expect("other");
+	let link = other.path().join("runs");
+	std::os::unix::fs::symlink(run.dir.path(), &link).expect("link");
+	let reports = Cleaner::new(&link, Some(run.limit)).pass();
+	assert!(
+		!matches!(&reports, Ok(reports) if reports
+			.iter()
+			.any(|report| matches!(report.finding, Finding::Released { .. }))),
+		"{reports:?}"
+	);
+	assert_eq!(run.objects(), 2);
+	run.pass(run.limit);
+	assert_eq!(run.objects(), 0, "control: under its own name it is");
 }
