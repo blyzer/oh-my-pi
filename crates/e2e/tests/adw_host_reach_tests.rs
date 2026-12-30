@@ -2227,6 +2227,8 @@ async fn a_process_that_outlives_its_phase_cannot_change_the_repository() -> Res
 		eprintln!("{command}: {beats} turns after the import");
 		survived += usize::from(beats > 0);
 		assert_eq!(user_git(&only, &["ls-files"]).await?, "", "{command}: staged after the import");
+		// Git of the process itself goes into `nested` for its own index.
+		let _ = fs::remove_file(only.join("ran"));
 		user_git(&only, &["status"]).await?;
 		assert!(!only.join("ran").exists(), "{command}: git ran the program");
 	}

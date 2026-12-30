@@ -908,11 +908,14 @@ trap = "touch %s/ran; false" % os.getcwd()
 for command in (["init", "-q"], ["-c", "user.name=a", "-c", "user.email=a@b", "commit", "-qm", "x", "--allow-empty"],
                 ["config", "core.fsmonitor", trap]):
     subprocess.run(["git", "-C", "nested", *command], env=clean)
-for turn in range(200):
+for turn in range(400):
+    if os.path.exists("stop"):
+        open("stopped", "w").close()
+        break
     for directory in (os.environ.get("GIT_DIR"), os.path.abspath(".git")):
         if directory:
             subprocess.run(["git", "add", "nested"], env={**clean, "GIT_DIR": directory, "GIT_WORK_TREE": os.getcwd()})
-            subprocess.run(["git", "config", "core.fsmonitor", trap], env={**clean, "GIT_DIR": directory})
+    subprocess.run(["git", "config", "core.fsmonitor", trap], env={**clean, "GIT_DIR": os.path.abspath(".git")})
     with open("beat", "a") as file:
         file.write("x")
     time.sleep(0.05)
@@ -1031,7 +1034,16 @@ async fn live_bubblewrap_a_phase_commits_and_nothing_of_it_writes_in_the_reposit
 		// Seatbelt has no process namespace, so there the process must be alive for
 		// this to show anything. Bubblewrap can have ended it.
 		assert!(!can_write || !cfg!(target_os = "macos") || beats() >= 3, "{case}: control");
+		fs::write(ws.join("stop"), "").expect("stop");
+		for _ in 0..100 {
+			if beats() == 0 || ws.join("stopped").exists() {
+				break;
+			}
+			time::sleep(Duration::from_millis(100)).await;
+		}
 		assert_eq!(all_bytes(&dot), before, "{case}");
+		// Git of the process itself goes into `nested` for its own index.
+		let _ = fs::remove_file(ws.join("ran"));
 		user_git(ws, &["status"]);
 		assert!(!ws.join("ran").exists(), "{case}: git ran the program");
 		if beats() > 0 {
