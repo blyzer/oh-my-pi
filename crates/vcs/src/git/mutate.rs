@@ -421,13 +421,12 @@ impl GitRepo {
 	pub fn write_tree(&self, index_path: Option<&Path>) -> Result<String> {
 		let repo = self.gix()?;
 		let index = match index_path {
-			Some(path) => index_at(path, repo.object_hash())?
-				.ok_or_else(|| {
-					Error::backend(
-						"git write-tree",
-						std::io::Error::new(std::io::ErrorKind::NotFound, "index file not found"),
-					)
-				})?,
+			Some(path) => index_at(path, repo.object_hash())?.ok_or_else(|| {
+				Error::backend(
+					"git write-tree",
+					std::io::Error::new(std::io::ErrorKind::NotFound, "index file not found"),
+				)
+			})?,
 			None => repo
 				.open_index()
 				.map_err(|e| Error::backend("git write-tree", e))?,
@@ -845,13 +844,10 @@ pub(super) fn index_at(path: &Path, hash: gix::hash::Kind) -> Result<Option<gix:
 			),
 		));
 	}
-	Ok(Some(gix::index::File::at(
-		path,
-		hash,
-		false,
-		Default::default(),
-	)
-	.map_err(|err| Error::backend("git read index", err))?))
+	Ok(Some(
+		gix::index::File::at(path, hash, false, Default::default())
+			.map_err(|err| Error::backend("git read index", err))?,
+	))
 }
 fn open_index(repo: &gix::Repository) -> Result<Option<gix::index::File>> {
 	match index_at(&repo.index_path(), repo.object_hash())? {

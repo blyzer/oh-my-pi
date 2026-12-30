@@ -158,14 +158,14 @@ struct Plan {
 /// A git directory for one program, and what the real one was before.
 #[derive(Debug)]
 pub struct PrivateRepo {
-	repo:  GitRepo,
-	top:   PathBuf,
-	head:  Head,
-	refs:  BTreeMap<String, ObjectId>,
+	repo:          GitRepo,
+	top:           PathBuf,
+	head:          Head,
+	refs:          BTreeMap<String, ObjectId>,
 	symbolic_refs: Vec<String>,
-	index: Entries,
+	index:         Entries,
 	/// The submodules of the index and of `HEAD`.
-	links: BTreeSet<BString>,
+	links:         BTreeSet<BString>,
 }
 
 impl PrivateRepo {
@@ -189,7 +189,13 @@ impl PrivateRepo {
 		let (refs, symbolic_refs) = direct_refs(&real)?;
 		check_ref_names(refs.keys().chain(symbolic_refs.iter()).map(String::as_str))?;
 		let mut private = Self {
-			repo, top, head, refs, symbolic_refs, index: Entries::new(), links: BTreeSet::new(),
+			repo,
+			top,
+			head,
+			refs,
+			symbolic_refs,
+			index: Entries::new(),
+			links: BTreeSet::new(),
 		};
 		private.fill(&real)?;
 		let opened = open(&private.directory())?;
@@ -309,12 +315,16 @@ impl PrivateRepo {
 		self.publish(&real, plan)
 	}
 
-	/// Publish only while Git's index lock excludes staging, commit and checkout.
-	/// Re-read everything after copying objects, not before a potentially long copy.
+	/// Publish only while Git's index lock excludes staging, commit and
+	/// checkout. Re-read everything after copying objects, not before a
+	/// potentially long copy.
 	fn publish(&self, real: &gix::Repository, plan: Plan) -> Result<()> {
 		let mut lock = gix::lock::File::acquire_to_update_resource(
-			real.index_path(), gix::lock::acquire::Fail::Immediately, None,
-		).map_err(backend)?;
+			real.index_path(),
+			gix::lock::acquire::Fail::Immediately,
+			None,
+		)
+		.map_err(backend)?;
 		if read_head(&self.repo.info().git_dir)? != self.head {
 			return Err(PrivateError::Changed { what: "HEAD" });
 		}
@@ -332,10 +342,11 @@ impl PrivateRepo {
 		if !plan.edits.is_empty() {
 			edit_references(real, "git import", plan.edits)?;
 		}
-		if plan.index.is_some() { lock.commit().map_err(backend)?; }
+		if plan.index.is_some() {
+			lock.commit().map_err(backend)?;
+		}
 		Ok(())
 	}
-
 
 	fn check(&self) -> Result<Plan> {
 		let common = &self.repo.info().common_dir;
@@ -356,13 +367,18 @@ impl PrivateRepo {
 		let checked = open(&checked)?;
 		let (refs, symbolic) = direct_refs(&left)?;
 		check_ref_names(
-			self.refs.keys()
+			self
+				.refs
+				.keys()
 				.chain(self.symbolic_refs.iter())
 				.chain(refs.keys())
 				.chain(symbolic.iter())
 				.map(String::as_str),
 		)?;
-		if let Some(name) = symbolic.into_iter().find(|name| !name.starts_with("refs/remotes/")) {
+		if let Some(name) = symbolic
+			.into_iter()
+			.find(|name| !name.starts_with("refs/remotes/"))
+		{
 			return Err(PrivateError::Ref { name, problem: "names another ref" });
 		}
 		let mut store =
@@ -923,14 +939,17 @@ fn check_ref_names<'a>(names: impl IntoIterator<Item = &'a str>) -> Result<()> {
 			if let Some(&(previous, was_ref)) = prefixes.get(&key) {
 				if previous != prefix || was_ref != is_ref {
 					return Err(PrivateError::Ref {
-						name: name.to_owned(),
-						problem: "collides with another ref or directory after case folding or Unicode normalization",
+						name:    name.to_owned(),
+						problem: "collides with another ref or directory after case folding or Unicode \
+						          normalization",
 					});
 				}
 			} else {
 				prefixes.insert(key, (prefix, is_ref));
 			}
-			let Some((parent, _)) = prefix.rsplit_once('/') else { break };
+			let Some((parent, _)) = prefix.rsplit_once('/') else {
+				break;
+			};
 			prefix = parent;
 		}
 	}

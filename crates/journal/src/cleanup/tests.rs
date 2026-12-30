@@ -127,14 +127,20 @@ fn refuse(_: &Dir, _: &Path) -> io::Result<()> {
 fn unsupported_traversal_fails_closed_and_remains_reported() {
 	let run = Stored::new();
 	let before = run.bytes();
-	let error = open_runs(&run.dir.path().join("missing")).err().expect("unsupported");
+	let error = open_runs(&run.dir.path().join("missing"))
+		.err()
+		.expect("unsupported");
 	assert_eq!(error.kind(), io::ErrorKind::Unsupported);
 	for _ in 0..2 {
 		let reports = run.pass(run.limit);
-		assert!(matches!(&reports[..], [RunReport { finding: Finding::Failed(CleanupError::Io(error)), .. }] if error.kind() == io::ErrorKind::Unsupported));
+		assert!(
+			matches!(&reports[..], [RunReport { finding: Finding::Failed(CleanupError::Io(error)), .. }] if error.kind() == io::ErrorKind::Unsupported)
+		);
 		assert_eq!(run.bytes(), before);
 	}
-	assert!(matches!(run.at(run.limit).release_held(run.run, run.limit), Err(CleanupError::Io(error)) if error.kind() == io::ErrorKind::Unsupported));
+	assert!(
+		matches!(run.at(run.limit).release_held(run.run, run.limit), Err(CleanupError::Io(error)) if error.kind() == io::ErrorKind::Unsupported)
+	);
 }
 
 #[test]

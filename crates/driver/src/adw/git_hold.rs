@@ -169,11 +169,11 @@ impl GitPlace {
 /// until omp has imported its commits. The private repository ends with it.
 #[derive(Debug)]
 pub struct GitHold {
-	private: PrivateRepo,
-	granted: PathBuf,
-	top:     PathBuf,
+	private:  PrivateRepo,
+	granted:  PathBuf,
+	top:      PathBuf,
 	imported: bool,
-	_lock:   fs::File,
+	_lock:    fs::File,
 }
 
 impl GitHold {
@@ -256,17 +256,33 @@ impl Drop for GitHold {
 /// Failed imports are evidence and may hold the only copy of a stash. Never
 /// remove them, even if moving them or writing the recovery note fails.
 fn preserve(top: &Path) {
-	let Some(state) = top.parent().and_then(Path::parent) else { return };
+	let Some(state) = top.parent().and_then(Path::parent) else {
+		return;
+	};
 	let saved = state.join("git-recovery");
 	let destination = saved.join(top.file_name().unwrap_or_default());
-	let kept = if fs::create_dir_all(&saved).and_then(|()| fs::rename(top, &destination)).is_ok() {
+	let kept = if fs::create_dir_all(&saved)
+		.and_then(|()| fs::rename(top, &destination))
+		.is_ok()
+	{
 		destination
 	} else {
 		top.to_path_buf()
 	};
-	let note = "This phase was not imported. Its stash, index and commits are preserved in phase/.\n\nBefore running Git here, review phase/config, all its includes, hooks and objects/info/alternates: the phase could change them. Do not apply this index over your current checkout. After reviewing those files, use Git with --git-dir=<saved>/phase and a SEPARATE empty --work-tree to inspect refs/stash (`git stash show -p`) and branches (`git log --all`). Export the desired patch with `git diff <base> <commit>` or `git stash show -p`, review it, then apply it to a separate clone. Never reset your current checkout to this index.\n";
+	let note = "This phase was not imported. Its stash, index and commits are preserved in \
+	            phase/.\n\nBefore running Git here, review phase/config, all its includes, hooks \
+	            and objects/info/alternates: the phase could change them. Do not apply this index \
+	            over your current checkout. After reviewing those files, use Git with \
+	            --git-dir=<saved>/phase and a SEPARATE empty --work-tree to inspect refs/stash \
+	            (`git stash show -p`) and branches (`git log --all`). Export the desired patch \
+	            with `git diff <base> <commit>` or `git stash show -p`, review it, then apply it \
+	            to a separate clone. Never reset your current checkout to this index.\n";
 	let _ = fs::write(kept.join("RECOVER.txt"), note);
-	eprintln!("The phase was not imported. Its Git data is preserved at {}. Read RECOVER.txt there before recovering stashes or commits; its settings are untrusted.", kept.display());
+	eprintln!(
+		"The phase was not imported. Its Git data is preserved at {}. Read RECOVER.txt there before \
+		 recovering stashes or commits; its settings are untrusted.",
+		kept.display()
+	);
 }
 
 #[cfg(all(test, unix))]
@@ -303,7 +319,10 @@ mod tests {
 			let directory = hold.directory();
 			let done = std::process::Command::new("git")
 				.args(["-c", "user.name=a", "-c", "user.email=a@b", "stash", "push"])
-				.env("GIT_DIR", &directory).current_dir(&root).output().expect("stash");
+				.env("GIT_DIR", &directory)
+				.current_dir(&root)
+				.output()
+				.expect("stash");
 			assert!(done.status.success(), "{done:?}");
 			assert_eq!(fs::read_to_string(root.join("file")).expect("file"), "before\n", "control");
 			if ending == "refused" {
@@ -316,14 +335,24 @@ mod tests {
 				drop(hold);
 			}
 			let next = GitHold::take(&root, &granted, &state).expect("next");
-			let saved = fs::read_dir(state.join("git-recovery")).expect("recovery")
-				.next().expect("saved").expect("entry").path();
+			let saved = fs::read_dir(state.join("git-recovery"))
+				.expect("recovery")
+				.next()
+				.expect("saved")
+				.expect("entry")
+				.path();
 			assert!(saved.join("RECOVER.txt").is_file());
 			let shown = std::process::Command::new("git")
-				.args(["stash", "show", "-p"]).env("GIT_DIR", saved.join("phase"))
-				.current_dir(&root).output().expect("show stash");
+				.args(["stash", "show", "-p"])
+				.env("GIT_DIR", saved.join("phase"))
+				.current_dir(&root)
+				.output()
+				.expect("show stash");
 			assert!(shown.status.success(), "{ending}: {shown:?}");
-			assert!(String::from_utf8_lossy(&shown.stdout).contains("only copy of my work"), "{ending}");
+			assert!(
+				String::from_utf8_lossy(&shown.stdout).contains("only copy of my work"),
+				"{ending}"
+			);
 			drop(next);
 		}
 	}
@@ -347,7 +376,14 @@ mod tests {
 		assert!(matches!(GitHold::take(&root, &granted, &state), Err(GitPlaceError::Busy)));
 		drop(first);
 		assert!(!directory.exists());
-		assert!(state.join("git-recovery").read_dir().expect("saved").next().is_some());
+		assert!(
+			state
+				.join("git-recovery")
+				.read_dir()
+				.expect("saved")
+				.next()
+				.is_some()
+		);
 		let next = GitHold::take(&root, &granted, &state).expect("hold");
 		assert_ne!(next.directory(), directory);
 		drop(next);

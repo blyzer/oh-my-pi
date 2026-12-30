@@ -845,7 +845,7 @@ pub fn sandbox_grant(
 ) -> SandboxGrant {
 	let caches = cache_directories(held, caches);
 	SandboxGrant {
-		env:     caches
+		env:       caches
 			.iter()
 			.flat_map(|(tool, path)| {
 				let path = Str::from(path.to_string_lossy());
@@ -856,18 +856,21 @@ pub fn sandbox_grant(
 			})
 			.chain(private.map(|path| (Str::new_static("GIT_DIR"), Str::from(path.to_string_lossy()))))
 			.collect(),
-		write:   held
+		write:     held
 			.write
 			.iter()
 			.cloned()
 			.chain(caches.iter().map(|(_, path)| path.clone()))
 			.chain(private.map(Path::to_path_buf))
 			.collect(),
-		read_deny: private.into_iter().flat_map(|path| {
-			let parent = path.parent().expect("private phase directory");
-			[parent.join("left"), parent.join("checked")]
-		}).collect(),
-		network: held
+		read_deny: private
+			.into_iter()
+			.flat_map(|path| {
+				let parent = path.parent().expect("private phase directory");
+				[parent.join("left"), parent.join("checked")]
+			})
+			.collect(),
+		network:   held
 			.network
 			.iter()
 			.filter_map(|endpoint| endpoint.parse::<omp_adw::Endpoint>().ok())

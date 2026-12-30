@@ -440,12 +440,12 @@ pub struct SandboxGrant {
 	/// Canonical directories that the session may write in. Each must still be
 	/// the directory that its path names when the sandbox is built.
 	#[serde(serialize_with = "serialize_paths_lossy")]
-	pub write:   Vec<PathBuf>,
+	pub write:     Vec<PathBuf>,
 	/// Exact hosts, in lower case, each with one TCP port.
-	pub network: Vec<(Str, u16)>,
+	pub network:   Vec<(Str, u16)>,
 	/// Variables that lead a tool to its granted directory. They replace what
 	/// the user's environment or settings say.
-	pub env:     Vec<(Str, Str)>,
+	pub env:       Vec<(Str, Str)>,
 	/// Host-only snapshot/check areas of a phase.
 	pub read_deny: Vec<PathBuf>,
 }
@@ -571,7 +571,12 @@ impl SandboxSettings {
 		}
 		self.explicit = true;
 		self.env_set.extend(grant.env.iter().cloned());
-		self.read_deny.extend(grant.read_deny.iter().map(|p| Str::from(p.to_string_lossy())));
+		self.read_deny.extend(
+			grant
+				.read_deny
+				.iter()
+				.map(|p| Str::from(p.to_string_lossy())),
+		);
 		self.grant = grant;
 	}
 

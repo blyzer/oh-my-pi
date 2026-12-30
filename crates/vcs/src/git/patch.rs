@@ -2954,7 +2954,11 @@ mod tests {
 			reverse:    false,
 			three_way:  false,
 		};
-		assert!(repository.apply_patch("diff --git a/base.txt b/base.txt\n", &options).is_err());
+		assert!(
+			repository
+				.apply_patch("diff --git a/base.txt b/base.txt\n", &options)
+				.is_err()
+		);
 	}
 
 	#[test]

@@ -1331,7 +1331,10 @@ fn open_runs(path: &Path) -> io::Result<Dir> {
 
 #[cfg(not(unix))]
 fn open_runs(_: &Path) -> io::Result<Dir> {
-	Err(io::Error::new(io::ErrorKind::Unsupported, "safe evidence store traversal is unsupported on this platform"))
+	Err(io::Error::new(
+		io::ErrorKind::Unsupported,
+		"safe evidence store traversal is unsupported on this platform",
+	))
 }
 
 /// Opens one child relative to its parent handle, without following a link.
@@ -1347,7 +1350,10 @@ fn open_child(parent: &Dir, name: &Path) -> io::Result<Dir> {
 
 #[cfg(not(unix))]
 fn open_child(_: &Dir, _: &Path) -> io::Result<Dir> {
-	Err(io::Error::new(io::ErrorKind::Unsupported, "safe evidence store traversal is unsupported on this platform"))
+	Err(io::Error::new(
+		io::ErrorKind::Unsupported,
+		"safe evidence store traversal is unsupported on this platform",
+	))
 }
 
 #[cfg(unix)]

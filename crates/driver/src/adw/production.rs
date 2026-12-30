@@ -343,7 +343,7 @@ impl ProductionAdwHost {
 					probability: None,
 					refusal: None,
 					facts,
-					hint:         None,
+					hint: None,
 				})
 			},
 			Err(_) => {
@@ -1118,13 +1118,13 @@ impl ProductionAdwHost {
 						verdict: None,
 						independent: None,
 						independence: None,
-						reason:       None,
-						criteria:     None,
-						confidence:   None,
-						probability:  None,
-						refusal:      None,
-						facts:        Some(Box::new(super::failed_command(binary, result.outcome))),
-						hint:         hint,
+						reason: None,
+						criteria: None,
+						confidence: None,
+						probability: None,
+						refusal: None,
+						facts: Some(Box::new(super::failed_command(binary, result.outcome))),
+						hint,
 					});
 				},
 				Some(ExecutionEvent::Settled(Err(ExecutionError::Refused { refusal }))) => {
@@ -1168,8 +1168,8 @@ async fn imported(hold: GitHold, cancel: &CancellationToken) -> Option<RefusedCo
 		Err(error) => sf!("{error}"),
 	};
 	Some(RefusedCommand {
-		refusal: git_refusal(&granted),
-		text:    sf!(
+		refusal:  git_refusal(&granted),
+		text:     sf!(
 				"omp does not take over what the phase committed: {problem}.\nThe commits, branches \
 				 and 			 staged files of the project are as before the phase. The files are as the \
 				 phase left them."
@@ -1578,9 +1578,15 @@ impl AdwHost for ProductionAdwHost {
 							Err(refused) => return Ok(unstarted(refused)),
 						};
 						let private = hold.as_ref().map(GitHold::directory);
-						let answer =
-							Box::pin(self.run_child(prompt, correction, phase, held, private.as_deref(), cancel))
-								.await;
+						let answer = Box::pin(self.run_child(
+							prompt,
+							correction,
+							phase,
+							held,
+							private.as_deref(),
+							cancel,
+						))
+						.await;
 						if let Some(hold) = hold
 							&& let Some(refused) = imported(hold, cancel).await
 						{
@@ -1833,7 +1839,7 @@ fn judge_with_verification(
 				GateVerdict::Fail | GateVerdict::Inconclusive => {
 					rejected_by_gates(gate_facts(&assessment))
 				},
-			}
+			},
 			Err(error) => rejected_by_gates(not_evaluable(&error)),
 		};
 	}
