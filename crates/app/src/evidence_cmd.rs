@@ -43,7 +43,8 @@ const DAY: Duration = Duration::from_hours(24);
 const TICK: Duration = Duration::from_mins(10);
 const COVERAGE: &str = "This limit covers the run's own evidence store. Text that an older omp \
                         wrote into a run journal stays until `omp adw evidence rewrite`, and \
-                        copies that a model provider or a delegated program keeps are not covered.";
+                        copies that a model provider or a delegated program keeps are not \
+                        covered. Copies in session data are not covered yet.";
 
 fn clock() -> Option<u64> {
 	let elapsed = SystemTime::now().duration_since(UNIX_EPOCH).ok()?;
@@ -739,6 +740,15 @@ mod tests {
 		assert!(ask(&purge(run, false), true, &id).0, "control: the run id purges it");
 		assert!(quarantine.exists());
 		assert!(pass_lines(runs.path(), now).is_empty());
+	}
+
+	#[test]
+	fn a_report_names_the_copies_that_the_limit_does_not_cover() {
+		let runs = tempfile::tempdir().expect("runs");
+		assert!(pass_lines(runs.path(), clock()).is_empty(), "control: nothing to say");
+		lost_run(runs.path());
+		let lines = pass_lines(runs.path(), clock()).join("\n");
+		assert!(lines.contains("Copies in session data are not covered yet."), "{lines}");
 	}
 
 	#[test]

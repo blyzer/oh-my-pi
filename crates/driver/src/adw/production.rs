@@ -286,8 +286,7 @@ impl ProductionAdwHost {
 		let requirements = verification_requirements(phase, spec, inputs)?;
 		let state =
 			omp_env::project_state::directory(&self.data_dir, &self.root)?.join("verification");
-		let journals = state.join("sessions");
-		fs::create_dir_all(&journals)?;
+		let journals = verification_sessions(&state)?;
 		let stem: String = phase
 			.name
 			.as_str()
@@ -301,7 +300,7 @@ impl ProductionAdwHost {
 			})
 			.collect();
 		let path = journals.join(format!("{stem}-{attempt}-{}.oms", omp_core::Ulid::generate()));
-		let mut session = Session::create(&path, ComponentRegistry::standard())
+		let mut session = Session::create_private(&path, ComponentRegistry::standard())
 			.map_err(ProductionError::VerificationJournal)?;
 		match run_native_verification(
 			self.environment().await?,
@@ -1644,6 +1643,18 @@ fn verification_requirements(
 
 /// The line before the correction in a prompt.
 const CORRECTION_HEAD: &str = "Correct this rejection:\n";
+
+/// The directory of the sessions of verification phases under `state`. They
+/// hold the raw output of the gates, so nobody else can enter it.
+fn verification_sessions(state: &Path) -> io::Result<PathBuf> {
+	if let Some(parent) = state.parent() {
+		fs::create_dir_all(parent)?;
+	}
+	let sessions = state.join("sessions");
+	omp_journal::secure_directory(state)?;
+	omp_journal::secure_directory(&sessions)?;
+	Ok(sessions)
+}
 
 /// Whether judge text can be anywhere in the session of an attempt: in the
 /// answer of a judge, or in whatever an agent writes after it got a correction.
@@ -3069,6 +3080,23 @@ requires = { network = "disabled" }
 			let ordinary = Phase::new(PhaseName::new("agent"), PhaseKind::Agent);
 			assert!(!host.holds_requirement(&ordinary, Confinement::PartlyConfined), "control");
 		}
+	}
+
+	/// Also where an older omp made the directories open to others.
+	#[cfg(unix)]
+	#[test]
+	fn the_output_of_the_gates_is_private() {
+		use std::os::unix::fs::PermissionsExt as _;
+		let mode = |path: &Path| fs::metadata(path).expect("directory").permissions().mode() & 0o777;
+		let dir = tempfile::tempdir().expect("dir");
+		let state = dir.path().join("project/verification");
+		fs::create_dir_all(state.join("sessions")).expect("old directories");
+		for old in [state.clone(), state.join("sessions")] {
+			fs::set_permissions(&old, fs::Permissions::from_mode(0o755)).expect("open");
+		}
+		let sessions = verification_sessions(&state).expect("sessions");
+		assert_eq!((mode(&state), mode(&sessions)), (0o700, 0o700));
+		assert_eq!(mode(state.parent().expect("project")), 0o755, "control: the parent stays");
 	}
 
 	/// ADR 0053 D6-G13 item 11: an external agent that repeats the feedback in

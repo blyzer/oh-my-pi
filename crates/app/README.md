@@ -105,6 +105,9 @@ when a text within the limit cannot be stored. The journal of an older omp does 
 confined, so its text is not stored: the command refuses until the limit and deletes the text after it. No other
 command and no resume rewrites a journal.
 
+The limit covers the evidence store of the run alone. Copies in session data are not covered yet: the raw output of
+verification gates lies unencrypted and without a limit in the state directory of the project, which only you can enter.
+
 Every start of `omp` deletes the stored evidence of ADW runs whose limit has
 passed, and a process that keeps running does it at least once a day. It prints
 what it deleted, how late, and what it could not delete; the daily pass writes

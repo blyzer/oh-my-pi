@@ -95,6 +95,20 @@ pub(crate) fn create_private_directory(path: &Path) -> io::Result<()> {
 	fs::create_dir_all(path)
 }
 
+/// Creates the directory `path` for its owner alone, or takes the rights of
+/// others from the one that is there. Its parent has to exist.
+///
+/// # Errors
+///
+/// Returns an I/O error if a symbolic link stands there, or if the directory
+/// cannot be created or secured.
+pub fn secure_directory(path: &Path) -> io::Result<()> {
+	create_private_directory(path)?;
+	#[cfg(unix)]
+	fchmod_dir_private_no_follow(path)?;
+	Ok(())
+}
+
 /// The invocation principal a session is named by: the lowercase hex SHA-256
 /// of its journal path as spelled.
 ///
