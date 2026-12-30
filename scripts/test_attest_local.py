@@ -1277,7 +1277,8 @@ class CheckPush(unittest.TestCase):
         self.git("config", "diff.relative", "true")
         self.git("config", "diff.ignoreSubmodules", "all")
         self.git("update-index", "--cacheinfo", f"160000,{base},docs/sub")
-        self.git("commit", "-q", "-m", "move the submodule")
+        # git 2.39 finds nothing to commit when the config ignores submodules; 2.56 commits the move.
+        self.git("-c", "diff.ignoreSubmodules=none", "commit", "-q", "-m", "move the submodule")
         moved = self.git("rev-parse", "HEAD")
         code = self.change("pub fn g() {}\n")
         cwd = os.getcwd()
