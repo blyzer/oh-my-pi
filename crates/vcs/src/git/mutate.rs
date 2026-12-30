@@ -421,8 +421,13 @@ impl GitRepo {
 	pub fn write_tree(&self, index_path: Option<&Path>) -> Result<String> {
 		let repo = self.gix()?;
 		let index = match index_path {
-			Some(path) => gix::index::File::at(path, repo.object_hash(), false, Default::default())
-				.map_err(|e| Error::backend("git write-tree", e))?,
+			Some(path) => index_at(path, repo.object_hash())?
+				.ok_or_else(|| {
+					Error::backend(
+						"git write-tree",
+						std::io::Error::new(std::io::ErrorKind::NotFound, "index file not found"),
+					)
+				})?,
 			None => repo
 				.open_index()
 				.map_err(|e| Error::backend("git write-tree", e))?,
@@ -822,15 +827,34 @@ pub fn load_index_or_empty(repo: &gix::Repository) -> Result<gix::index::File> {
 	}
 }
 
+/// Open an index file by path, guarding against the `gix_index` 0.53 panic
+/// on a file shorter than its trailing checksum (see [`open_index`]).
+/// Returns `Ok(None)` when the file is absent.
+pub(super) fn index_at(path: &Path, hash: gix::hash::Kind) -> Result<Option<gix::index::File>> {
+	let Ok(len) = fs::metadata(path).map(|m| m.len()) else {
+		return Ok(None);
+	};
+	if len < hash.len_in_bytes() as u64 {
+		return Err(Error::backend(
+			"git read index",
+			std::io::Error::new(
+				std::io::ErrorKind::InvalidData,
+				"index file is shorter than its checksum",
+			),
+		));
+	}
+	Ok(Some(gix::index::File::at(
+		path,
+		hash,
+		false,
+		Default::default(),
+	)
+	.map_err(|err| Error::backend("git read index", err))?))
+}
 fn open_index(repo: &gix::Repository) -> Result<Option<gix::index::File>> {
-	match repo.open_index() {
-		Ok(index) => Ok(Some(index)),
-		Err(gix::worktree::open_index::Error::IndexFile(gix::index::file::init::Error::Io(err)))
-			if err.kind() == std::io::ErrorKind::NotFound =>
-		{
-			Ok(None)
-		},
-		Err(err) => Err(Error::backend("git read index", err)),
+	match index_at(&repo.index_path(), repo.object_hash())? {
+		Some(index) => Ok(Some(index)),
+		None => Ok(None),
 	}
 }
 
@@ -1408,9 +1432,24 @@ mod tests {
 	}
 
 	#[test]
+	fn a_short_index_is_an_error_not_a_panic() {
+		let (_temp, repo) = fixture();
+		fs::write(repo.gix_fresh().unwrap().index_path(), b"short").unwrap();
+		assert!(load_index(&repo.gix_fresh().unwrap()).is_err());
+		assert!(load_index_or_empty(&repo.gix_fresh().unwrap()).is_err());
+	}
+
+	#[test]
+	fn write_tree_with_a_short_index_is_an_error_not_a_panic() {
+		let (temp, repo) = fixture();
+		let path = temp.path().join("short-index");
+		fs::write(&path, b"short").unwrap();
+		assert!(repo.write_tree(Some(&path)).is_err());
+	}
+
+	#[test]
 	fn mutate_stage_commit_amend_and_empty() {
 		let (temp, repo) = fixture();
-		fs::write(temp.path().join("a"), "changed\n").unwrap();
 		fs::write(temp.path().join("new"), "new\n").unwrap();
 		repo.stage_files(&["a".into()]).unwrap();
 		assert_eq!(git(temp.path(), &["status", "--porcelain"]), "M  a\n?? new");

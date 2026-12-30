@@ -31,7 +31,7 @@ use parking_lot::Mutex;
 
 use super::{
 	GitRepo,
-	mutate::{load_index, update_reference},
+	mutate::{index_at, load_index, update_reference},
 };
 use crate::{
 	error::{Error, Result},
@@ -1330,19 +1330,9 @@ fn index_map_at(
 	let Some(path) = index_path else {
 		return index_map(repo);
 	};
-	match fs::metadata(path) {
-		Ok(_) => {
-			let index = gix::index::File::at(
-				path,
-				repo.object_hash(),
-				false,
-				gix::index::decode::Options::default(),
-			)
-			.map_err(|err| Error::backend("git read alternate index", err))?;
-			Ok(index_state_map(&index))
-		},
-		Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(BTreeMap::new()),
-		Err(err) => Err(err.into()),
+	match index_at(path, repo.object_hash())? {
+		Some(index) => Ok(index_state_map(&index)),
+		None => Ok(BTreeMap::new()),
 	}
 }
 
@@ -2952,6 +2942,21 @@ mod tests {
 		assert!(staged.contains("line 18"));
 		assert!(!staged.contains("LINE EIGHTEEN"));
 	}
+	#[test]
+	fn patch_with_a_short_alternate_index_is_an_error_not_a_panic() {
+		let temp = init(&[("base.txt", b"one\n")]);
+		let repository = repo(temp.path());
+		let short = temp.path().join("short.index");
+		fs::write(&short, b"short").expect("short index");
+		let options = ApplyOptions {
+			cached:     true,
+			index_path: Some(short),
+			reverse:    false,
+			three_way:  false,
+		};
+		assert!(repository.apply_patch("diff --git a/base.txt b/base.txt\n", &options).is_err());
+	}
+
 	#[test]
 	fn patch_cached_mixed_creation_uses_dev_null_with_alternate_index() {
 		let temp = init(&[("tracked.txt", b"base\n")]);

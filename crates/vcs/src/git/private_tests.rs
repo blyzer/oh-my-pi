@@ -301,7 +301,7 @@ fn anything_else_is_refused_as_a_whole() {
 		("a damaged index", "no repository", |_, private| {
 			fs::write(private.directory().join("index"), "no index").expect("index");
 		}),
-		("no HEAD", "no repository", |_, private| {
+		("no HEAD", "cannot be used", |_, private| {
 			fs::remove_file(private.directory().join("HEAD")).expect("remove");
 		}),
 		("a link for the index", "cannot be used", |fixture, private| {
@@ -500,7 +500,8 @@ fn snapshot_never_follows_links_in_parent_directories() {
 	let private = fixture.private();
 	let secret = fixture.base.join("outside");
 	fs::create_dir_all(&secret).expect("secret directory");
-	fs::write(secret.join("main"), format!("{}\n", git(&fixture.root, &["rev-parse", "HEAD"]))).expect("secret");
+	fs::write(secret.join("main"), format!("{}\n", git(&fixture.root, &["rev-parse", "HEAD"])))
+		.expect("secret");
 	let refs = private.directory().join("refs/heads");
 	fs::remove_dir_all(&refs).expect("phase refs");
 	std::os::unix::fs::symlink(&secret, &refs).expect("parent link");
@@ -522,7 +523,14 @@ fn new_refs_cannot_alias_existing_names_or_their_parents() {
 		let tip = inside(&private, &["rev-parse", "HEAD"]);
 		let packed = private.directory().join("packed-refs");
 		use std::io::Write as _;
-		writeln!(fs::OpenOptions::new().append(true).open(packed).expect("refs"), "{tip} refs/tags/{new}").expect("new ref");
+		writeln!(
+			fs::OpenOptions::new()
+				.append(true)
+				.open(packed)
+				.expect("refs"),
+			"{tip} refs/tags/{new}"
+		)
+		.expect("new ref");
 		let refused = private.import().expect_err("alias").to_string();
 		assert!(refused.contains("collides"), "{old}/{new}: {refused}");
 	}
@@ -533,8 +541,62 @@ fn new_refs_cannot_alias_existing_names_or_their_parents() {
 }
 
 #[test]
+fn existing_packed_ref_alias_is_rejected_before_phase() {
+	let fixture = Fixture::new();
+	git(&fixture.root, &["tag", "v1"]);
+	git(&fixture.root, &["pack-refs", "--all"]);
+	let packed = fixture.root.join(".git/packed-refs");
+	let contents = fs::read_to_string(&packed).expect("packed refs");
+	let tip = git(&fixture.root, &["rev-parse", "HEAD"]);
+	let mut refs: Vec<String> = contents
+		.lines()
+		.filter(|line| !line.starts_with('#'))
+		.map(str::to_owned)
+		.collect();
+	refs.push(format!("{tip} refs/tags/V1"));
+	refs.sort_by(|a, b| {
+		a.split_once(' ')
+			.unwrap()
+			.1
+			.cmp(b.split_once(' ').unwrap().1)
+	});
+	fs::write(&packed, format!("{}\n", refs.join("\n"))).expect("packed refs");
+	let error = fixture
+		.try_private(&fixture.root)
+		.expect_err("existing alias");
+	assert!(error.to_string().contains("collides"), "{error}");
+}
+
+#[test]
+fn linked_worktree_packed_branch_cannot_be_aliased() {
+	let fixture = Fixture::new();
+	git(&fixture.root, &["branch", "release"]);
+	let linked = fixture.base.join("linked");
+	git(&fixture.root, &["worktree", "add", "-q", linked.to_str().unwrap(), "release"]);
+	git(&fixture.root, &["pack-refs", "--all"]);
+	let private = fixture
+		.try_private(&linked)
+		.expect("private linked worktree");
+	let tip = inside(&private, &["rev-parse", "HEAD"]);
+	let packed = private.directory().join("packed-refs");
+	use std::io::Write as _;
+	writeln!(
+		fs::OpenOptions::new()
+			.append(true)
+			.open(packed)
+			.expect("refs"),
+		"{tip} refs/heads/RELEASE"
+	)
+	.expect("new ref");
+	let error = private.import().expect_err("branch alias");
+	assert!(error.to_string().contains("collides"), "{error}");
+}
+
+#[test]
 fn staging_commit_and_checkout_between_check_and_publish_are_preserved() {
-	for arguments in [vec!["add", "mine"], vec!["commit", "--allow-empty", "-qm", "mine"], vec!["checkout", "-qb", "mine"]] {
+	for arguments in [vec!["add", "mine"], vec!["commit", "--allow-empty", "-qm", "mine"], vec![
+		"checkout", "-qb", "mine",
+	]] {
 		let fixture = Fixture::new();
 		let private = fixture.private();
 		fixture.write("file", "phase\n");

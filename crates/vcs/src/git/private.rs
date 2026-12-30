@@ -162,6 +162,7 @@ pub struct PrivateRepo {
 	top:   PathBuf,
 	head:  Head,
 	refs:  BTreeMap<String, ObjectId>,
+	symbolic_refs: Vec<String>,
 	index: Entries,
 	/// The submodules of the index and of `HEAD`.
 	links: BTreeSet<BString>,
@@ -185,9 +186,11 @@ impl PrivateRepo {
 		refuse_unfinished(&repo.info().git_dir)?;
 		let real = repo.gix_fresh()?;
 		let head = read_head(&repo.info().git_dir)?;
-		let (refs, _) = direct_refs(&real)?;
-		let mut private =
-			Self { repo, top, head, refs, index: Entries::new(), links: BTreeSet::new() };
+		let (refs, symbolic_refs) = direct_refs(&real)?;
+		check_ref_names(refs.keys().chain(symbolic_refs.iter()).map(String::as_str))?;
+		let mut private = Self {
+			repo, top, head, refs, symbolic_refs, index: Entries::new(), links: BTreeSet::new(),
+		};
 		private.fill(&real)?;
 		let opened = open(&private.directory())?;
 		let index = opened
@@ -310,16 +313,17 @@ impl PrivateRepo {
 	/// Re-read everything after copying objects, not before a potentially long copy.
 	fn publish(&self, real: &gix::Repository, plan: Plan) -> Result<()> {
 		let mut lock = gix::lock::File::acquire_to_update_resource(
-			real.index_path(), gix::lock::acquire::Fail::Immediately, None, 0,
+			real.index_path(), gix::lock::acquire::Fail::Immediately, None,
 		).map_err(backend)?;
 		if read_head(&self.repo.info().git_dir)? != self.head {
 			return Err(PrivateError::Changed { what: "HEAD" });
 		}
-		if entries(&load_index_or_empty(real)?)? != self.index {
+		let current_index = load_index_or_empty(real)?;
+		if entries(&current_index)? != self.index {
 			return Err(PrivateError::Changed { what: "the index" });
 		}
-		let (now, _) = direct_refs(real)?;
-		if now != self.refs {
+		let (now, symbolic) = direct_refs(real)?;
+		if now != self.refs || symbolic != self.symbolic_refs {
 			return Err(PrivateError::Changed { what: "a branch or tag" });
 		}
 		if let Some(index) = &plan.index {
@@ -351,10 +355,14 @@ impl PrivateRepo {
 		let left = open(&left)?;
 		let checked = open(&checked)?;
 		let (refs, symbolic) = direct_refs(&left)?;
-		if let Some(name) = symbolic
-			.into_iter()
-			.find(|name| !name.starts_with("refs/remotes/"))
-		{
+		check_ref_names(
+			self.refs.keys()
+				.chain(self.symbolic_refs.iter())
+				.chain(refs.keys())
+				.chain(symbolic.iter())
+				.map(String::as_str),
+		)?;
+		if let Some(name) = symbolic.into_iter().find(|name| !name.starts_with("refs/remotes/")) {
 			return Err(PrivateError::Ref { name, problem: "names another ref" });
 		}
 		let mut store =
@@ -432,21 +440,6 @@ impl PrivateRepo {
 			}
 			if name.split('/').any(|part| part.starts_with('-')) {
 				return refuse("looks like an option to git");
-			}
-			if !self.refs.contains_key(name) {
-				let mut prefixes = BTreeMap::new();
-				for other in self.refs.keys().chain(now.keys()) {
-					let mut prefix = other.as_str();
-					loop {
-						let key = super::patch::normalize_repo_path(prefix);
-						if let Some(previous) = prefixes.insert(key, prefix)
-							&& previous != prefix {
-							return refuse("collides with another ref after case folding or Unicode normalization");
-						}
-						let Some((parent, _)) = prefix.rsplit_once('/') else { break };
-						prefix = parent;
-					}
-				}
 			}
 			changed.insert(name.clone(), *id);
 		}
@@ -919,6 +912,31 @@ fn entries(index: &gix::index::State) -> Result<Entries> {
 	Ok(entries)
 }
 
+// Packed, loose and symbolic names share one filesystem namespace.
+fn check_ref_names<'a>(names: impl IntoIterator<Item = &'a str>) -> Result<()> {
+	let mut prefixes: BTreeMap<String, (&str, bool)> = BTreeMap::new();
+	for name in names {
+		let mut prefix = name;
+		loop {
+			let is_ref = prefix == name;
+			let key = super::patch::normalize_repo_path(prefix);
+			if let Some(&(previous, was_ref)) = prefixes.get(&key) {
+				if previous != prefix || was_ref != is_ref {
+					return Err(PrivateError::Ref {
+						name: name.to_owned(),
+						problem: "collides with another ref or directory after case folding or Unicode normalization",
+					});
+				}
+			} else {
+				prefixes.insert(key, (prefix, is_ref));
+			}
+			let Some((parent, _)) = prefix.rsplit_once('/') else { break };
+			prefix = parent;
+		}
+	}
+	Ok(())
+}
+
 /// The refs that name an object, and the names of those that name a ref.
 fn direct_refs(repo: &gix::Repository) -> Result<(BTreeMap<String, ObjectId>, Vec<String>)> {
 	let (mut direct, mut symbolic) = (BTreeMap::new(), Vec::new());
@@ -938,6 +956,7 @@ fn direct_refs(repo: &gix::Repository) -> Result<(BTreeMap<String, ObjectId>, Ve
 			None => symbolic.push(name.to_owned()),
 		}
 	}
+	symbolic.sort_unstable();
 	Ok((direct, symbolic))
 }
 
