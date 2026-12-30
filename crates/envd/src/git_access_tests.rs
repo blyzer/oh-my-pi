@@ -252,6 +252,8 @@ fn a_submodule_that_a_phase_adds_is_taken_back() {
 		assert_eq!(seized[0].path, fixture.root.join("nested"));
 		let aside = seized[0].moved_to.clone().expect("moved");
 		assert!(aside.join("config").is_file(), "nothing is lost");
+		let index = done(&fixture.root, &["ls-files", "--stage"]);
+		assert!(index.contains("file") && !index.contains("nested"), "{index}");
 		for command in [["status"].as_slice(), &["diff"], &["reset", "-q", "--hard"], &["status"]] {
 			done(&fixture.root, command);
 			assert!(!ran.exists(), "committed {committed}: git {command:?} ran the program");

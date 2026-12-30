@@ -554,12 +554,21 @@ fn a_commit_is_granted_in_one_repository() {
 	let phase = &definition.workflow().phases()[0];
 	let refused = || preflight.check(phase, &granted).expect("check").is_some();
 	assert!(!refused(), "control");
+	// What each command of a phase asks, without the workflow file.
+	let admitted = || {
+		places
+			.admits(&preflight.text(), &granted, &granted[0])
+			.expect("check")
+			.is_none()
+	};
+	assert!(admitted(), "control");
 	let elsewhere = tree.work().join("elsewhere");
 	fs::create_dir(&elsewhere).expect("directory");
 	git(&elsewhere, &["init", "-q"]);
 	fs::rename(&dot, tree.work().join("kept")).expect("move");
 	fs::write(&dot, format!("gitdir: {}\n", elsewhere.join(".git").display())).expect("pointer");
 	assert!(refused(), "another repository");
+	assert!(!admitted(), "another repository");
 	assert_eq!(refusals(tree.authorize(&definition, None)).len(), 1);
 }
 
