@@ -722,6 +722,23 @@ mod tests {
 			.map(|bytes| String::from_utf8(bytes.to_vec()).unwrap())
 	}
 
+	/// The CLI prints the lines of [`diagnostic::failures`], which knows of no
+	/// terminal, and this view shows the same ones.
+	#[tokio::test]
+	async fn failure_diagnostic_is_the_same_with_and_without_a_terminal() {
+		let temp = tempfile::tempdir().unwrap();
+		let run = "01DDDDDDDDDDDDDDDDDDDDDDDD";
+		let records = [dispatch("build", 1), settle("build", 1, SettleStatus::Rejected, "RAW")];
+		write_run(temp.path(), run, "ship", "2026-12-29T00:00:00Z", &records);
+		let stored = RunLog::read(temp.path().join(format!("{run}.oms"))).unwrap();
+		let lines = diagnostic::failures(&stored, &evidence_view(temp.path(), run));
+		assert!(lines.len() > 1, "{lines:?}");
+		let resolver = AdwResolver::new(temp.path().to_path_buf());
+		let shown = read(&resolver, run).await.unwrap();
+		assert!(shown.contains(&lines.join("\n")), "{lines:?} in {shown}");
+		assert!(!shown.contains("RAW"), "{shown}");
+	}
+
 	/// A run says which phases omp did not confine. A record from before the
 	/// state existed counts as one of them.
 	#[tokio::test]
@@ -761,9 +778,13 @@ mod tests {
 				.unwrap();
 			assert!(detail.contains(&format!("- Isolation: {isolation}\n")), "{detail}");
 			if records.len() > 1 {
-				for state in
-					["; omp-confined", "; unverified-external", "; unconfined", "; unverified ("]
-				{
+				for state in [
+					"; omp-confined ->",
+					"; omp-confined (recorded by an older omp",
+					"; unverified-external",
+					"; unconfined",
+					"; unverified (",
+				] {
 					assert_eq!(detail.matches(state).count(), 1, "{state}\n{detail}");
 				}
 			}

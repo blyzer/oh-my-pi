@@ -94,7 +94,9 @@ next attempt gets a notice in its place, and the verification phases run again a
 
 `omp adw evidence rewrite <run>` takes the text that an older omp wrote out of one journal. It moves text within the
 limit to the encrypted store and deletes older text. It needs a terminal and the typed run id, and it changes nothing
-when a text within the limit cannot be stored. No other command and no resume rewrites a journal.
+when a text within the limit cannot be stored. The journal of an older omp does not show how its phases were
+confined, so its text is not stored: the command refuses until the limit and deletes the text after it. No other
+command and no resume rewrites a journal.
 
 Every start of `omp` deletes the stored evidence of ADW runs whose limit has
 passed, and a process that keeps running does it at least once a day. It prints

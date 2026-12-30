@@ -745,6 +745,64 @@ async fn old_confinement_records_are_never_promoted() {
 	}
 }
 
+/// A workflow without `requires` asks for no confinement, so its run goes on
+/// from any state of an earlier phase. Resume changes no state on the way.
+#[tokio::test]
+async fn an_ordinary_workflow_resumes_from_any_recorded_confinement() {
+	let marked = Some(ConfinementBasis::EffectiveCapabilities);
+	for (confinement, basis) in [
+		(Some(Confinement::PartlyConfined), marked),
+		(Some(Confinement::UnverifiedExternal), marked),
+		(Some(Confinement::Unconfined), marked),
+		(Some(Confinement::OmpConfined), None),
+		(None, None),
+	] {
+		let world = World::new(&[]);
+		let mut log = world.create();
+		log.append(&RunRecord::Dispatch(PhaseDispatch {
+			phase: Str::new_static("build"),
+			attempt: 1,
+			inputs: Vec::new(),
+			executor: Str::new_static("native"),
+			posture: encode_posture(CONFINED),
+			effects: Vec::new(),
+			confinement,
+			unconfined_programs: Vec::new(),
+			confinement_basis: basis,
+		}))
+		.expect("dispatch");
+		log.append(&RunRecord::Settle(PhaseSettle {
+			phase:        Str::new_static("build"),
+			attempt:      1,
+			status:       SettleStatus::Accepted,
+			feedback:     Str::default(),
+			verdict:      None,
+			independent:  None,
+			independence: None,
+			reason:       None,
+			criteria:     None,
+			confidence:   None,
+			probability:  None,
+			texts:        Vec::new(),
+			facts:        None,
+		}))
+		.expect("settle");
+		drop(log);
+		let before = fs::read(&world.journal).expect("journal");
+		let host = world.host(Gate::None);
+		let exit = world.resume(&host, None, None).await.expect("resume");
+		let case = format!("{confinement:?}, {basis:?}: {exit:?}");
+		assert_eq!(exit.status, RunStatus::Accepted, "{case}");
+		assert_eq!(host.seen.lock().len(), 1, "{case}: only the review runs");
+		assert!(
+			fs::read(&world.journal)
+				.expect("journal")
+				.starts_with(&before),
+			"{case}"
+		);
+	}
+}
+
 /// A refused attempt that declared an effect may have had it before the
 /// refusal, so it is reconciled like any other attempt that never settled.
 #[tokio::test]

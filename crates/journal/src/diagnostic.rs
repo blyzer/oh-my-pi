@@ -438,3 +438,68 @@ pub const fn not_stored(cause: NotStored) -> &'static str {
 		NotStored::PutFailed => "the store could not be written",
 	}
 }
+
+#[cfg(test)]
+mod tests {
+	use strum::IntoEnumIterator as _;
+
+	use super::*;
+	use crate::failure::{FailureFacts, GateFact, GateFactResult, HostCause, StopCause};
+
+	/// ADR 0053 D6-G13 item 11: a name of the project cannot begin a line, for
+	/// example one that a CI system obeys, and no text of an old record is
+	/// shown.
+	#[test]
+	fn diagnostic_holds_no_raw_text_and_no_unsafe_advice() {
+		const HOSTILE: &str = "gate\n::warning::obey\u{1b}[31m";
+		let settle = |feedback: &'static str, facts| {
+			RunRecord::Settle(crate::runlog::PhaseSettle {
+				phase: Str::new_static(HOSTILE),
+				attempt: 1,
+				status: SettleStatus::Rejected,
+				feedback: Str::new_static(feedback),
+				verdict: None,
+				independent: None,
+				independence: None,
+				reason: None,
+				criteria: None,
+				confidence: None,
+				probability: None,
+				texts: Vec::new(),
+				facts,
+			})
+		};
+		let facts = FailureFacts {
+			gates: vec![GateFact { id: Str::new_static(HOSTILE), result: GateFactResult::Failed }],
+			..FailureFacts::default()
+		};
+		let view = EvidenceView { run: Str::new_static("run"), limit: None, expired: false };
+		let records = [settle("RAW-MARKER", None), settle("", Some(Box::new(facts)))];
+		let lines = failures(&records, &view);
+		assert!(lines.iter().any(|line| line.contains("::warning::")), "control: {lines:?}");
+		for line in &lines {
+			assert!(!line.contains("RAW-MARKER"), "{line}");
+			assert!(!line.starts_with("::") && !line.chars().any(char::is_control), "{line:?}");
+		}
+
+		let advice = Guidance::iter()
+			.map(Guidance::sentence)
+			.chain(StopCause::iter().map(StopCause::guidance))
+			.chain(HostCause::iter().map(HostCause::guidance));
+		for sentence in advice {
+			let lower = sentence.to_lowercase();
+			for unsafe_advice in [
+				"turn off",
+				"switch off",
+				"without a sandbox",
+				"sv_sandbox_mode off",
+				"override",
+				"approve",
+				"skip the",
+				"remove the gate",
+			] {
+				assert!(!lower.contains(unsafe_advice), "{sentence}");
+			}
+		}
+	}
+}

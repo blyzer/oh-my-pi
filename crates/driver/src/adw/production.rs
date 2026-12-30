@@ -3069,4 +3069,52 @@ requires = { network = "disabled" }
 			assert!(!host.holds_requirement(&ordinary, Confinement::PartlyConfined), "control");
 		}
 	}
+
+	/// ADR 0053 D6-G13 item 11: the session that gets a correction does not keep
+	/// it, and the session of a judge keeps nothing that comes after its start.
+	#[test]
+	fn a_session_keeps_no_judge_text() {
+		const SHORT: &str = "JUDGE-WROTE\n\"quoted\" \\ text";
+		let long = format!("JUDGE-WROTE {}", "x".repeat(300_000));
+		let dir = tempfile::tempdir().expect("dir");
+		let phase = Phase::new(PhaseName::new("build"), PhaseKind::Agent);
+		for (case, text) in [SHORT, &long].into_iter().enumerate() {
+			for (kind, withheld) in [("correction", true), ("judge", true), ("control", false)] {
+				let home = dir.path().join(format!("{case}-{kind}"));
+				fs::create_dir(&home).expect("home");
+				let mut session =
+					Session::create_private(home.join("session.oms"), ComponentRegistry::standard())
+						.expect("session");
+				let correction = Str::new(text);
+				match kind {
+					"correction" => withhold_correction(&mut session, &correction),
+					"judge" => session.withhold_everything(),
+					_ => {},
+				}
+				let prompt = phase_prompt(&phase, &Str::new_static("Work."), 2, Some(&correction), &[]);
+				assert!(prompt.contains(text), "the model gets it");
+				session.begin_turn().expect("turn");
+				session.user(prompt, Vec::new()).expect("prompt");
+				drop(session);
+				let found = holders(&home, b"JUDGE-WROTE");
+				assert_eq!(found.is_empty(), withheld, "{kind}: {found:?}");
+			}
+		}
+	}
+
+	/// The files under `root` that hold `text`.
+	fn holders(root: &Path, text: &[u8]) -> Vec<PathBuf> {
+		let mut found = Vec::new();
+		for entry in fs::read_dir(root).expect("directory") {
+			let path = entry.expect("entry").path();
+			if path.is_dir() {
+				found.extend(holders(&path, text));
+			} else if fs::read(&path)
+				.is_ok_and(|bytes| bytes.windows(text.len()).any(|part| part == text))
+			{
+				found.push(path);
+			}
+		}
+		found
+	}
 }

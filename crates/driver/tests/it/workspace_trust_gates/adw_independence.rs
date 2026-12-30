@@ -227,6 +227,135 @@ async fn a_rejected_review_settle_carries_the_judges_criteria_and_scores() {
 	assert!(raw.contains("\"probability\":250"), "{raw}");
 }
 
+/// A log at the lowest level that remembers every value.
+#[derive(Clone, Default)]
+struct EveryLog(Arc<std::sync::Mutex<String>>);
+
+impl tracing::field::Visit for EveryLog {
+	fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+		let mut all = self.0.lock().expect("log");
+		all.push_str(&format!("{field}={value:?}\n"));
+	}
+}
+
+impl tracing::Subscriber for EveryLog {
+	fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+		true
+	}
+
+	fn new_span(&self, span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+		span.record(&mut self.clone());
+		tracing::span::Id::from_u64(1)
+	}
+
+	fn record(&self, _: &tracing::span::Id, values: &tracing::span::Record<'_>) {
+		values.record(&mut self.clone());
+	}
+
+	fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+
+	fn event(&self, event: &tracing::Event<'_>) {
+		event.record(&mut self.clone());
+	}
+
+	fn enter(&self, _: &tracing::span::Id) {}
+
+	fn exit(&self, _: &tracing::span::Id) {}
+}
+
+fn holders(root: &Path, text: &[u8]) -> Vec<PathBuf> {
+	let mut found = Vec::new();
+	for entry in fs::read_dir(root).into_iter().flatten().flatten() {
+		let path = entry.path();
+		if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+			found.extend(holders(&path, text));
+		} else if entry.file_type().is_ok_and(|kind| kind.is_file())
+			&& fs::read(&path).is_ok_and(|bytes| bytes.windows(text.len()).any(|part| part == text))
+		{
+			found.push(path);
+		}
+	}
+	found
+}
+
+/// ADR 0053 D6-G13 item 11: a judge rejects with a marker, the producer tries
+/// again with it, and no file and no log line holds it. The files are read
+/// while the run works too, because a session of a phase goes when it ends.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn feedback_reaches_no_session_telemetry_log_or_memory() {
+	const MARKER: &str = "JUDGE-MARKER-7f3a";
+	let log_lines = EveryLog::default();
+	tracing::subscriber::set_global_default(log_lines.clone()).expect("one test, one process");
+	// SAFETY: nextest runs each test in its own process, and the workspace
+	// below sets the environment before anything reads it.
+	unsafe {
+		env::set_var("OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT", "SPAN_AND_EVENT");
+	}
+	let workspace = Workspace::new();
+	let scratch = tempfile::tempdir().expect("gateway scratch");
+	let gateway = Gateway::start(scratch.path()).await;
+	write(
+		&workspace.project.join(".omp/workflows/flow.toml"),
+		"[[phase]]\nname = \"build\"\nkind = \"agent\"\nprompt = \"PROMPT-MARKER \
+		 build.\"\naccept_on_claim = true\n\n[[phase]]\nname = \"review\"\nkind = \
+		 \"review\"\nprompt = \"Judge.\"\ninputs = [\"build\"]\non_reject = \"correct\"\n",
+	);
+	let definition = definition::load(&workspace.project, "flow").expect("definition");
+	gateway.answer("Built.");
+	gateway.answer(
+		r#"{"decision":"reject","feedback":"JUDGE-MARKER-7f3a is unmet.","criteria":[],"confidence":0.8}"#,
+	);
+	gateway.answer("Built again.");
+	gateway.answer(r#"{"decision":"accept","feedback":"","criteria":[],"confidence":0.8}"#);
+	let host = ProductionAdwHost::open(
+		workspace.project.clone(),
+		workspace.data.clone(),
+		gateway.model.clone(),
+		true,
+		Arc::clone(&workspace.con),
+		evaluate_workspace_trusted(&workspace),
+	)
+	.expect("workflow host")
+	.with_gateway(omp_rpc::GatewayConnection::new(gateway.channel.clone(), None));
+
+	let root = workspace.project.parent().expect("root").to_path_buf();
+	let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+	let watch = std::thread::spawn({
+		let (root, stop) = (root.clone(), Arc::clone(&stop));
+		move || {
+			let (mut found, mut prompts) = (Vec::new(), 0);
+			while !stop.load(std::sync::atomic::Ordering::SeqCst) {
+				found.extend(holders(&root, MARKER.as_bytes()));
+				prompts += holders(&root, b"PROMPT-MARKER").len();
+			}
+			(found, prompts)
+		}
+	});
+	let journal = workspace.project.join("run.jsonl");
+	let mut log = RunLog::create(&journal, start(&definition, &workspace.project)).expect("run log");
+	let exit = adw::run_with_log(&definition, 3, &host, &CancellationToken::new(), Some(&mut log))
+		.await
+		.expect("the run completes");
+	drop(log);
+	stop.store(true, std::sync::atomic::Ordering::SeqCst);
+	let (found, prompts) = watch.join().expect("watch");
+	assert_eq!(exit.code, 0, "{exit:?}");
+	assert_eq!(gateway.fake.take_calls().len(), 4, "a judge rejected once");
+	assert!(
+		exit
+			.records
+			.iter()
+			.any(|record| record.feedback.contains(MARKER)),
+		"control: the run itself had it: {exit:?}"
+	);
+	assert!(prompts > 1, "control: the watch sees what a session writes");
+	assert_eq!(found, Vec::<PathBuf>::new());
+	assert_eq!(holders(&root, MARKER.as_bytes()), Vec::<PathBuf>::new());
+	let lines = log_lines.0.lock().expect("log");
+	assert!(!lines.is_empty(), "control: something was logged");
+	assert!(!lines.contains(MARKER), "a log line holds it");
+}
+
 /// An un-trusted workspace refuses model phases' kernels the way production
 /// does, so the host the test builds runs under the same trust the harness
 /// grants.

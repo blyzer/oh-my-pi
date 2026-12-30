@@ -1076,7 +1076,10 @@ mod tests {
 			binding
 		};
 		for (change, named) in [
-			((|run| run.text.workflow_digest = Str::new_static("new")) as fn(&mut ExportBinding), "text"),
+			(
+				(|run| run.text.workflow_digest = Str::new_static("new")) as fn(&mut ExportBinding),
+				"text",
+			),
 			(|run| run.model = Str::new_static("new"), "model"),
 			(|run| run.exec_policy = Str::new_static("remote-only"), "execution policy"),
 			(
@@ -1168,6 +1171,7 @@ mod tests {
 		}
 		assert!(!events.contains("JUDGE") && !events.contains("PROGRAM"), "{events}");
 
+		assert!(rewritten(w.run, &w.runs, 1, true, &format!("{}\n", w.run)).0, "evidence to purge");
 		let purged = Cleaner::new(&w.runs, clock()).act(w.run, Action::Purge, true);
 		assert!(purged.is_ok(), "{purged:?}");
 		assert_eq!(w.events(), events, "a purge keeps it");

@@ -550,6 +550,23 @@ async fn confinement_is_derived_again_when_capabilities_change() {
 	}
 }
 
+/// A resume gives no run the right to keep feedback that its record does not
+/// give, also when the resumed phases themselves are confined.
+#[tokio::test]
+async fn a_resume_makes_no_run_eligible_for_retention() {
+	for (state, kept) in [(Confinement::PartlyConfined, false), (Confinement::OmpConfined, true)] {
+		let world = World::one_phase();
+		let first = world.host([rejected()]);
+		first.confinement.lock().push_back(state);
+		world.rejected_once(&first).await;
+		let host = world.host([rejected(), accepted()]);
+		assert_eq!(world.resume(&host).await.code, 0, "{state}: it resumes");
+		assert_eq!(world.sealed() != 0, kept, "{state}");
+		let record = RetentionRecord::read(&world.runs(), world.run);
+		assert_eq!(record.is_ok(), kept, "{state}: and starts no period");
+	}
+}
+
 /// An attempt that starts before the limit and ends after it goes the way it
 /// would without a limit, and leaves nothing behind.
 #[tokio::test(start_paused = true)]
@@ -797,4 +814,44 @@ fn rewrite_that_cannot_store_changes_nothing() {
 		let plan = legacy::plan(&world.runs(), world.run, &config).expect("plan");
 		assert_eq!(plan.apply().expect("rewrite").dropped, 6);
 	}
+}
+
+/// The journal of a real older omp says nothing that shows how a phase was
+/// confined, so its text never enters the store: the rewrite waits for the
+/// limit and then drops it.
+#[test]
+fn rewrite_of_an_unverified_run_stores_nothing_and_drops_after_the_limit() {
+	let world = World::one_phase();
+	let source = legacy_world(Confinement::OmpConfined);
+	let mut log = world.create();
+	for record in source.records().into_iter().skip(1) {
+		let record = match record {
+			RunRecord::Dispatch(dispatch) => RunRecord::Dispatch(omp_journal::runlog::PhaseDispatch {
+				confinement_basis: None,
+				..dispatch
+			}),
+			other => other,
+		};
+		log.append(&record).expect("record");
+	}
+	drop(log);
+	let before = fs::read(world.journal()).expect("journal");
+	let refused = legacy::plan(&world.runs(), world.run, &world.config())
+		.expect("plan")
+		.apply();
+	assert!(
+		matches!(refused, Err(legacy::LegacyError::NotStored { cause: NotStored::NotConfined })),
+		"{refused:?}"
+	);
+	assert_eq!(fs::read(world.journal()).expect("journal"), before);
+	assert_eq!(world.sealed(), 0);
+
+	world.pass(31);
+	let done = legacy::plan(&world.runs(), world.run, &world.config())
+		.expect("plan")
+		.apply()
+		.expect("after the limit no key and no confinement is needed");
+	assert_eq!(done.moved, 0);
+	assert!(done.dropped > 0);
+	assert_eq!(world.leaks(), Vec::<PathBuf>::new());
 }
