@@ -18,6 +18,7 @@
 //! creation through final placement; collection takes it exclusively before
 //! inventory, so an active writer cannot age into a sweep candidate.
 
+use parking_lot::{Mutex, MutexGuard};
 use std::{
 	fmt::{self, Display},
 	fs::{self, File, FileTimes, OpenOptions},
@@ -25,7 +26,7 @@ use std::{
 	path::{Path, PathBuf},
 	process,
 	sync::{
-		Arc, Mutex, MutexGuard, OnceLock, PoisonError,
+		Arc, OnceLock,
 		atomic::{AtomicBool, AtomicU64, Ordering},
 	},
 	time::{Duration, SystemTime},
@@ -378,7 +379,7 @@ struct Memory(OnceLock<Mutex<FastHashMap<Hash32, Bytes>>>);
 impl Memory {
 	fn blobs(&self) -> Option<MutexGuard<'_, FastHashMap<Hash32, Bytes>>> {
 		let blobs = self.0.get()?;
-		Some(blobs.lock().unwrap_or_else(PoisonError::into_inner))
+		Some(blobs.lock())
 	}
 
 	fn get(&self, hash: &Hash32) -> Option<Bytes> {

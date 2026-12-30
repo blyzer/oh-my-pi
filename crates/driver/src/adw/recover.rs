@@ -442,9 +442,9 @@ async fn settle_from_evidence<H: AdwHost>(
 			)),
 			details: true,
 		}),
-		// lintx-allow: error-format human-facing halt reason; rendered once at this boundary
 		Err(error) => Decision::NeedsHuman(Stop {
 			cause:   StopCause::NotSettledFromEvidence,
+			// lintx-allow: error-format human-facing halt reason; rendered once at this boundary
 			reason:  Str::from(format!(
 				"phase `{}` attempt {attempt} was dispatched and never settled; its effects happened \
 				 (evidence: {listed}) but the host could not settle them: {error}",

@@ -229,11 +229,11 @@ async fn a_rejected_review_settle_carries_the_judges_criteria_and_scores() {
 
 /// A log at the lowest level that remembers every value.
 #[derive(Clone, Default)]
-struct EveryLog(Arc<std::sync::Mutex<String>>);
+struct EveryLog(Arc<parking_lot::Mutex<String>>);
 
 impl tracing::field::Visit for EveryLog {
 	fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
-		let mut all = self.0.lock().expect("log");
+		let mut all = self.0.lock();
 		all.push_str(&format!("{field}={value:?}\n"));
 	}
 }
@@ -359,7 +359,7 @@ async fn feedback_reaches_no_session_telemetry_log_or_memory() {
 	assert!(prompts > 0, "control: the watch sees what a session writes");
 	assert_eq!(found, Vec::<PathBuf>::new());
 	assert_eq!(holders(&root, MARKER.as_bytes()), Vec::<PathBuf>::new());
-	let lines = log_lines.0.lock().expect("log");
+	let lines = log_lines.0.lock();
 	assert!(!lines.is_empty(), "control: something was logged");
 	assert!(!lines.contains(MARKER), "a log line holds it");
 }

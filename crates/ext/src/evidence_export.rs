@@ -85,9 +85,11 @@ pub enum ExportRefusal {
 	#[error("you have not authorized it with `omp trust --evidence-export`")]
 	NoRow,
 	/// A bound value differs.
+	// lintx-allow: error-str-payload named identifying fact; rendered once here
 	#[error("the {0} is not the one that you authorized")]
 	Changed(&'static str),
 	/// A bound value cannot be compared.
+	// lintx-allow: error-str-payload named identifying fact; rendered once here
 	#[error("the {0} is not on record for this run")]
 	NotOnRecord(&'static str),
 }
