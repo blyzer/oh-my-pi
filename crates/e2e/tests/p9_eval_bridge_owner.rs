@@ -1215,7 +1215,10 @@ async fn a_failed_extension_that_guards_nothing_refuses_nothing() -> Result<()> 
 /// else.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_agent_guard_that_did_not_start_refuses_agents_only() -> Result<()> {
-	let agent = serde_json::json!({ "tasks": [{ "agent": "task", "task": "look around" }] });
+	let agent = serde_json::json!({
+		"context": "",
+		"tasks": [{ "agent": "task", "task": "look around" }],
+	});
 	let journal =
 		call_from_the_model(&Workspace::new()?, &UNLOADABLE_AGENT_GUARD, None, "task", agent).await?;
 	assert_refused_by_the_stub(&(false, journal), "subagent_spawn/review", "no policy file");
