@@ -220,11 +220,10 @@ impl PrivateRepo {
 			fs::write(&path, text).map_err(at(&path))
 		};
 		write("HEAD", head_text(&self.head).as_bytes())?;
-		let refs = self
-			.refs
-			.iter()
-			.map(|(name, id)| format!("{id} {name}\n"))
-			.collect::<String>();
+		let mut refs = String::new();
+		for (name, id) in &self.refs {
+			refs.push_str(&format!("{id} {name}\n"));
+		}
 		write("packed-refs", refs.as_bytes())?;
 		write("config", self.settings(real).as_bytes())?;
 		for (from, names) in [
@@ -997,7 +996,7 @@ fn copy_left(from: &Path, to: &Path) -> Result<()> {
 	for (name, path) in list(&from.join("objects"))? {
 		let into = to.join("objects").join(&name);
 		let pack = name == "pack";
-		if !pack && !(name.len() == 2 && hex(&name)) {
+		if !pack && (name.len() != 2 || !hex(&name)) {
 			continue;
 		}
 		fs::create_dir_all(&into).map_err(at(&into))?;

@@ -161,6 +161,8 @@ the project are as the phase left them. A phase may amend or rebase commits that
   phase. So is a second run in the project while a phase commits.
 - The import writes the index before the branches. A git command of the user in that instant can make the second step
   fail; the commits then count as refused, and their files stay staged.
+- A submodule that the user already has is not closed: a phase, like any sandboxed session, can write in its checkout,
+  and also replace its `.git` there. This is older than `needs.git` and not solved here.
 - omp does not follow a process that leaves its process group. Until it ends, it keeps what its phase was granted,
   `needs.write` and `needs.network` included. It cannot reach the repository or a later phase's directory.
 

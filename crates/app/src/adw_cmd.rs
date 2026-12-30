@@ -114,7 +114,7 @@ async fn execute(
 	let exit = {
 		let run =
 			omp_driver::adw::run_with_log(&definition, max_attempts, &host, &cancel, Some(&mut log));
-		until_stopped(&cancel, run).await?
+		until_stopped(&cancel, Box::pin(run)).await?
 	}
 	.into_diagnostic()?;
 	print_exit(workflow, &exit);
@@ -307,7 +307,7 @@ async fn resume(
 		approval_ceiling: None,
 	};
 	let cancel = CancellationToken::new();
-	let run = resume_recorded(request, &data_dir, ctx, exec_policy, &cancel);
+	let run = Box::pin(resume_recorded(request, &data_dir, ctx, exec_policy, &cancel));
 	let outcome = until_stopped(&cancel, run).await?.into_diagnostic()?;
 	match outcome {
 		ResumeOutcome::Resumed { workflow, journal, exit, .. } => {
