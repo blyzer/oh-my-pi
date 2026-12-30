@@ -226,6 +226,7 @@ use std::{env, io, iter, mem};
 
 use async_trait::async_trait;
 use omp_con::{Ctx, DynamicVarSpec, TypeSpec, Value as ConValue, ValueKind, VarFlags};
+use omp_contract::Callers;
 use omp_core::{
 	Hash32, InvocationPhase, LifecyclePhase, Principal, Provenance, Str, encoding::hex, sf,
 };
@@ -1045,6 +1046,9 @@ fn fuse_rows<T: Default>(
 pub const MAX_CONTROL_FRAME_BYTES: usize = 64 * 1024 * 1024;
 /// Maximum encoded size of one correlated dispatch progress frame.
 pub const MAX_DISPATCH_PROGRESS_FRAME_BYTES: usize = 1024 * 1024;
+/// How deep callbacks may wait for each other. Two extensions whose devices
+/// invoke each other would otherwise never end.
+const MAX_NESTED_CALLBACKS: usize = 8;
 /// Maximum progress events accepted from one invocation.
 pub const MAX_DISPATCH_PROGRESS_EVENTS: usize = 1024;
 /// Maximum aggregate bytes accepted across one invocation's progress frames.
@@ -2545,6 +2549,152 @@ impl ControlAuthority for CompositeControlAuthority {
 	}
 }
 
+#[cfg(test)]
+mod queued_deadline_tests {
+	use super::*;
+	struct NoRequests;
+	#[async_trait]
+	impl ControlAuthority for NoRequests {
+		fn handles(&self, _: &str) -> bool {
+			false
+		}
+
+		fn authorize(
+			&self,
+			_: &ControlRequestContext,
+			_: &str,
+			_: &serde_json::Map<String, Value>,
+		) -> Result<(), ControlProtocolError> {
+			unreachable!()
+		}
+
+		async fn request(
+			&self,
+			_: ControlRequestContext,
+			_: Str,
+			_: serde_json::Map<String, Value>,
+		) -> Result<Value, ControlProtocolError> {
+			unreachable!()
+		}
+
+		async fn effect(
+			&self,
+			_: ControlRequestContext,
+			_: ControlEffect,
+		) -> Result<(), ControlProtocolError> {
+			unreachable!()
+		}
+	}
+	fn dispatch(id: &str, timeout: std::time::Duration) -> ControlDispatch {
+		ControlDispatch {
+			operation: sf!("omp.devices.call"),
+			arguments: serde_json::Map::new(),
+			authority: ControlInvocationAuthority {
+				invocation:        Str::new(id),
+				phase:             InvocationPhase::EffectsAuthorized,
+				session:           sf!("s"),
+				turn:              None,
+				event:             None,
+				call:              None,
+				device:            None,
+				effects:           Box::new([]),
+				place_kind:        sf!("host"),
+				lifecycle:         omp_core::LifecyclePhase::Active,
+				roots:             Box::new([]),
+				remote:            false,
+				has_ui:            false,
+				headless:          true,
+				settings:          Default::default(),
+				secret_settings:   Box::new([]),
+				data:              None,
+				direct_filesystem: None,
+			},
+			policy:    CallbackConcurrency::Serialized,
+			deadline:  EventDeadline { at: std::time::Instant::now() + timeout },
+		}
+	}
+	async fn answer(writer: &mut OwnedWriteHalf, frame: &JsonControlFrame) {
+		let body = serde_json::json!({"kind":"DispatchResponse", "correlation": frame.correlation,
+            "body":{"authority":frame.body["authority"], "result":{"done":true}}});
+		let body = serde_json::to_vec(&body).expect("response");
+		writer
+			.write_all(&(body.len() as u32).to_be_bytes())
+			.await
+			.expect("header");
+		writer.write_all(&body).await.expect("body");
+	}
+	/// An expired queued callback never reaches the child after the callback in
+	/// front of it ends. The following callback still completes on that
+	/// connection.
+	#[tokio::test]
+	async fn a_deadline_withdraws_the_queued_callback_before_forgetting_its_correlation() {
+		let (host, peer) = UnixStream::pair().expect("socketpair");
+		let identity = ControlConnectionIdentity {
+			extension:          sf!("ext"),
+			principal:          omp_core::Principal::new(sf!("t"), sf!("Test")),
+			artifact_digest:    sf!("sha256:t"),
+			layer:              sf!("test"),
+			tier:               sf!("trusted"),
+			trust:              sf!("trusted"),
+			host_generation:    1,
+			session_generation: 1,
+			capabilities:       Arc::new(Default::default()),
+		};
+		let (runtime, control) = ControlRuntime::new(
+			host,
+			HostKey::new("test", "trusted", "ext"),
+			identity,
+			Arc::new(NoRequests),
+		);
+		let pump = tokio::spawn(runtime.serve());
+		let (mut reader, mut writer) = peer.into_split();
+		let first = {
+			let control = control.clone();
+			tokio::spawn(async move {
+				control
+					.dispatch(dispatch("first", std::time::Duration::from_secs(5)))
+					.await
+			})
+		};
+		let frame = read_json_control_frame(&mut reader)
+			.await
+			.expect("read")
+			.expect("first");
+		let expired = control
+			.dispatch(dispatch("expired", std::time::Duration::from_millis(30)))
+			.await;
+		assert!(
+			matches!(expired, Err(ControlRuntimeError::Dispatch(DispatchError::Deadline))),
+			"{expired:?}"
+		);
+		answer(&mut writer, &frame).await;
+		assert!(first.await.expect("first task").is_ok());
+		let last = {
+			let control = control.clone();
+			tokio::spawn(async move {
+				control
+					.dispatch(dispatch("last", std::time::Duration::from_secs(5)))
+					.await
+			})
+		};
+		let frame = tokio::time::timeout(
+			std::time::Duration::from_secs(2),
+			read_json_control_frame(&mut reader),
+		)
+		.await
+		.expect("last was stuck")
+		.expect("read")
+		.expect("last");
+		assert_eq!(
+			frame.body["authority"]["invocation"], "last",
+			"a callback past its deadline was sent"
+		);
+		answer(&mut writer, &frame).await;
+		assert!(last.await.expect("last task").is_ok());
+		pump.abort();
+	}
+}
+
 #[derive(Debug, Deserialize, Serialize)]
 struct JsonControlFrame {
 	kind:        String,
@@ -2654,6 +2804,24 @@ struct ControlShared {
 	dispatch_started:  Mutex<BTreeSet<u64>>,
 	child_requests:    Mutex<BTreeMap<u64, AbortHandle>>,
 	next_dispatch_id:  AtomicU64,
+}
+
+impl ControlShared {
+	/// The running callback `invocation` and those that wait for it.
+	fn callers(&self, invocation: &str) -> Callers {
+		let id = self
+			.dispatch_by_id
+			.lock()
+			.iter()
+			.find_map(|(id, live)| (live.as_str() == invocation).then_some(*id));
+		id.map(|id| {
+			self
+				.router
+				.lock()
+				.callers(self.identity.extension.as_str(), id)
+		})
+		.unwrap_or_default()
+	}
 }
 
 /// Parent-side pump for the dedicated, multiplexed CONTROL descriptor.
@@ -3444,6 +3612,16 @@ impl ControlHandle {
 				.into(),
 			);
 		}
+		let waiting = Callers::current();
+		if waiting.depth() >= MAX_NESTED_CALLBACKS {
+			return Err(
+				ControlProtocolError::new(
+					"reentrancy_limit",
+					format!("extension callbacks nest deeper than {MAX_NESTED_CALLBACKS}"),
+				)
+				.into(),
+			);
+		}
 		let id = self.shared.next_dispatch_id.fetch_add(1, Ordering::Relaxed);
 		if id == 0 {
 			return Err(
@@ -3479,7 +3657,9 @@ impl ControlHandle {
 			policy: dispatch.policy,
 			deadline: dispatch.deadline,
 			payload: omp_core::CowBytes::from(serde_json::to_vec(&body)?),
+			callers: waiting.enter(),
 		};
+		let _waiting = waiting.wait();
 		let routed = self
 			.shared
 			.router
@@ -3531,6 +3711,12 @@ impl ControlHandle {
 			}
 		}
 		let response = pending.response().await;
+		if matches!(response, Err(DispatchError::Deadline)) {
+			// Nobody waits any more, but the child can still get or answer it. The
+			// guard withdraws a queued callback and cancels a running one, which
+			// keeps its correlation until the child settles it.
+			return Err(DispatchError::Deadline.into());
+		}
 		guard.disarm();
 		let payload = match response {
 			Ok(payload) => payload,
@@ -3617,9 +3803,17 @@ async fn serve_child_request(
 	shared
 		.authority
 		.authorize(&context, &operation, &arguments)?;
-	shared
-		.authority
-		.request(context, Str::from(operation), arguments)
+	let callers = context
+		.invocation
+		.as_ref()
+		.map(|caller| shared.callers(&caller.invocation))
+		.unwrap_or_default();
+	callers
+		.scope(
+			shared
+				.authority
+				.request(context, Str::from(operation), arguments),
+		)
 		.await
 }
 

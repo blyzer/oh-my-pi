@@ -404,7 +404,10 @@ impl HookControlFactory {
 					break;
 				};
 				tokio::spawn(async move {
-					owner.answer_admission_dispatch(dispatch).await;
+					let callers = dispatch.callers.clone();
+					callers
+						.scope(owner.answer_admission_dispatch(dispatch))
+						.await;
 				});
 			}
 		});

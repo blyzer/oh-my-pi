@@ -467,6 +467,8 @@ pub struct HookDispatch {
 	pub subscriptions: Vec<Subscription>,
 	/// Reusable encoded event payload.
 	pub payload:       Bytes,
+	/// The extension callbacks that wait for the decision.
+	pub callers:       crate::Callers,
 }
 
 /// A durable record of one winning transform overwrite.
@@ -1919,6 +1921,7 @@ impl HookGate {
 			phase: HookPhase::Observe,
 			subscriptions: self.selected(event, HookPhase::Observe, "", ""),
 			payload,
+			callers: crate::Callers::default(),
 		};
 		if self.dispatch.try_send(dispatch).is_err() {
 			self.dropped_notifies.fetch_add(1, Ordering::Relaxed);
@@ -2053,6 +2056,7 @@ impl HookGate {
 			phase: HookPhase::Review,
 			subscriptions: Vec::new(),
 			payload: payload.freeze(),
+			callers: crate::Callers::current(),
 		};
 		if self.dispatch.send_async(dispatch).await.is_err() {
 			return self.delegated_failure(event_id, event, "required hook host unavailable");
@@ -2168,6 +2172,7 @@ impl HookGate {
 					phase,
 					subscriptions: vec![subscription.clone()],
 					payload: payload.clone(),
+					callers: crate::Callers::current(),
 				};
 				if self.dispatch.send_async(dispatch).await.is_err() {
 					continue;
@@ -2229,6 +2234,7 @@ impl HookGate {
 				phase,
 				subscriptions: vec![subscription.clone()],
 				payload: payload.freeze(),
+				callers: crate::Callers::current(),
 			};
 			if self.dispatch.send_async(dispatch).await.is_err() {
 				if subscription.on_failure == OnFailure::Deny {

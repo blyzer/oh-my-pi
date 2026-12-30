@@ -13,7 +13,7 @@ use std::{
 };
 
 use flume::Receiver;
-use omp_contract::{SlotClass, SlotId};
+use omp_contract::{Callers, SlotClass, SlotId};
 use omp_core::{CowBytes, InvocationPhase, LifecyclePhase, SparseMap, Str, sf};
 use omp_proto::{
 	toolhost::{
@@ -1184,6 +1184,8 @@ pub struct DispatchRequest {
 	pub deadline: EventDeadline,
 	/// Already encoded request payload.
 	pub payload:  CowBytes<'static>,
+	/// This callback, and those that wait for it.
+	pub callers:  Callers,
 }
 
 /// One typed UI callback routed to an exact roster owner.
@@ -1223,6 +1225,7 @@ impl UiCallbackDispatch {
 			policy: CallbackConcurrency::Serialized,
 			deadline: EventDeadline { at: Instant::now() + timeout },
 			payload: CowBytes::from(envelope.encode_to_vec()),
+			callers: Callers::default(),
 		})
 	}
 }
@@ -1306,9 +1309,16 @@ struct Pending {
 	response:   flume::Sender<Result<CowBytes<'static>, DispatchError>>,
 }
 
+/// The callbacks of one extension.
+#[derive(Default)]
 struct ExtensionActor {
-	running: usize,
+	running: Vec<RunningCallback>,
 	queued:  VecDeque<DispatchRequest>,
+}
+
+struct RunningCallback {
+	id:      u64,
+	callers: Callers,
 }
 
 /// Failure while projecting a verified extension frame into a headless sink.
@@ -1395,13 +1405,10 @@ impl DispatchRouter {
 			deadline:   request.deadline,
 			response:   tx,
 		});
-		let actor = self
-			.actors
-			.entry(extension.into())
-			.or_insert_with(|| ExtensionActor { running: 0, queued: VecDeque::new() });
+		let actor = self.actors.entry(extension.into()).or_default();
 		let deadline = request.deadline;
-		if actor.policy_admits(request.policy) {
-			actor.running += 1;
+		if actor.admits(&request) {
+			actor.enter(&request);
 			Ok((Some(request), DispatchPending { response: rx, deadline }))
 		} else {
 			actor.queued.push_back(request);
@@ -1504,12 +1511,18 @@ impl DispatchRouter {
 		let Some(actor) = self.actors.get_mut(extension) else {
 			return Ok(None);
 		};
-		actor.running = actor.running.saturating_sub(1);
-		let next = actor.queued.pop_front();
-		if next.is_some() {
-			actor.running += 1;
-		}
-		Ok(next)
+		actor.running.retain(|callback| callback.id != id);
+		Ok(actor.next())
+	}
+
+	/// The running callback `id` and those that wait for it.
+	pub fn callers(&self, extension: &str, id: u64) -> Callers {
+		self
+			.actors
+			.get(extension)
+			.and_then(|actor| actor.running.iter().find(|callback| callback.id == id))
+			.map(|callback| callback.callers.clone())
+			.unwrap_or_default()
 	}
 
 	/// Removes a callback which has not entered the child actor yet.
@@ -1562,8 +1575,38 @@ impl DispatchRouter {
 }
 
 impl ExtensionActor {
-	fn policy_admits(&self, policy: CallbackConcurrency) -> bool {
-		policy.admits(self.running)
+	/// Whether `request` may run beside the callbacks that run now.
+	///
+	/// A nested callback does not count those that wait for a nested callback
+	/// themselves. The one that waits for this request is among them, so it
+	/// cannot wait for a slot that it holds, and neither can two that wait for
+	/// each other.
+	fn admits(&self, request: &DispatchRequest) -> bool {
+		let nested = request.callers.depth() > 1;
+		request.policy.admits(
+			self
+				.running
+				.iter()
+				.filter(|callback| !(nested && callback.callers.waits()))
+				.count(),
+		)
+	}
+
+	fn enter(&mut self, request: &DispatchRequest) {
+		self
+			.running
+			.push(RunningCallback { id: request.id, callers: request.callers.clone() });
+	}
+
+	/// Starts the next queued callback that may run: the first one, or else the
+	/// first nested one, which the first one can be waiting behind.
+	fn next(&mut self) -> Option<DispatchRequest> {
+		let position = self.queued.iter().enumerate().position(|(at, request)| {
+			(at == 0 || request.callers.depth() > 1) && self.admits(request)
+		})?;
+		let request = self.queued.remove(position)?;
+		self.enter(&request);
+		Some(request)
 	}
 }
 #[cfg(test)]

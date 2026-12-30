@@ -8,6 +8,7 @@
 #![allow(missing_docs, reason = "strum IntoStaticStr emits undocumented inherent methods")]
 
 pub mod approvals;
+pub mod callers;
 pub mod delegated;
 pub mod director;
 pub mod env_event;
@@ -24,6 +25,7 @@ pub mod slots;
 pub mod vars;
 
 pub use approvals::*;
+pub use callers::*;
 pub use director::*;
 pub use env_event::*;
 pub use extensions::*;
