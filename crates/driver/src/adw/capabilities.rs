@@ -453,13 +453,14 @@ impl Preflight<'_> {
 				refusals.push(PhaseRefusal {
 					phase:   capabilities.phase,
 					refused: RefusedCommand {
-						refusal: CapabilityRefusal {
+						refusal:  CapabilityRefusal {
 							capability:  Str::new_static("workflow-grant"),
 							target:      None,
 							enforced_by: Str::new_static("host"),
 							key:         None,
 						},
-						text:    sf!("it needs something that cannot be granted{}", problems.freeze()),
+						text:     sf!("it needs something that cannot be granted{}", problems.freeze()),
+						guidance: None,
 					},
 				});
 			}
@@ -686,18 +687,19 @@ fn lacking(text: &WorkflowText, asked: &PhaseCapabilities, reason: &str) -> Refu
 		target.push_str("nothing");
 	}
 	RefusedCommand {
-		text:    sf!(
+		text:     sf!(
 			"it needs {target}, but {reason}.\nTo be asked, start the workflow in a terminal: omp \
 			 adw run {} --project {}",
 			crate::refusal::shell_word(&text.workflow),
 			crate::refusal::shell_word(&text.workspace.to_string_lossy()),
 		),
-		refusal: CapabilityRefusal {
+		refusal:  CapabilityRefusal {
 			capability:  Str::new_static("workflow-grant"),
 			target:      Some(Str::from(target)),
 			enforced_by: Str::new_static("host"),
 			key:         None,
 		},
+		guidance: None,
 	}
 }
 

@@ -7,7 +7,10 @@
 use omp_core::{Str, StrMut, sf};
 use omp_exec::{MissingCapability, NetworkRule, NoSandbox, Refusal};
 use omp_ext::external_agent::{ExternalProgram, WorkflowText};
-use omp_journal::runlog::{CapabilityRefusal, Confinement};
+use omp_journal::{
+	failure::Guidance,
+	runlog::{CapabilityRefusal, Confinement},
+};
 
 use crate::adw::RefusedCommand;
 
@@ -16,13 +19,13 @@ use crate::adw::RefusedCommand;
 pub fn external_agent(text: &WorkflowText, agent: &ExternalProgram) -> RefusedCommand {
 	let program = agent.program.display();
 	RefusedCommand {
-		refusal: CapabilityRefusal {
+		refusal:  CapabilityRefusal {
 			capability:  Str::new_static("external-agent"),
 			target:      Some(sf!("{} ({program})", agent.executor)),
 			enforced_by: Str::new_static("host"),
 			key:         None,
 		},
-		text:    sf!(
+		text:     sf!(
 			"`{}` is an external agent (`{program}`). omp does not confine it and has not verified \
 			 the sandbox it claims, so it was not started.\nTo let this workflow start it anyway, \
 			 run this in a terminal: omp trust --external {} {}",
@@ -30,6 +33,7 @@ pub fn external_agent(text: &WorkflowText, agent: &ExternalProgram) -> RefusedCo
 			shell_word(&text.workflow),
 			shell_word(&text.workspace.to_string_lossy()),
 		),
+		guidance: None,
 	}
 }
 
@@ -42,16 +46,17 @@ pub fn isolation(confinement: Confinement, agent: Option<&str>) -> RefusedComman
 		|id| sf!("Remove `executor = \"{id}\"` from the phase, so that omp runs it."),
 	);
 	RefusedCommand {
-		refusal: CapabilityRefusal {
+		refusal:  CapabilityRefusal {
 			capability:  Str::new_static("isolation"),
 			target:      Some(sf!("{confinement}")),
 			enforced_by: Str::new_static("host"),
 			key:         None,
 		},
-		text:    sf!(
+		text:     sf!(
 			"it requires isolation, and omp has not verified any where the phase would run \
 			 ({confinement}).\n{advice}"
 		),
+		guidance: None,
 	}
 }
 
@@ -88,6 +93,26 @@ pub fn record(refusal: &Refusal) -> CapabilityRefusal {
 		target,
 		enforced_by: sf!("{}", refusal.enforced_by),
 		key: None,
+	}
+}
+
+/// What a reader of the journal is told to do about `refusal`. The rule that
+/// refused is only known here.
+pub const fn guidance(refusal: &Refusal) -> Guidance {
+	match &refusal.missing {
+		MissingCapability::Network { rule: NetworkRule::Host, .. } => Guidance::NetworkHost,
+		MissingCapability::Network { rule: NetworkRule::Port, .. } => Guidance::NetworkPort,
+		MissingCapability::Network { rule: NetworkRule::HostAndPort, .. } => {
+			Guidance::NetworkHostAndPort
+		},
+		MissingCapability::Sandbox { cause: NoSandbox::PolicyRejected } => {
+			Guidance::CorrectSandboxSettings
+		},
+		MissingCapability::Sandbox { .. } => Guidance::InstallSandbox,
+		MissingCapability::Read { .. }
+		| MissingCapability::Write { .. }
+		| MissingCapability::Remove { .. }
+		| MissingCapability::Unidentified => Guidance::ReviewCommand,
 	}
 }
 

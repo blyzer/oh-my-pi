@@ -465,6 +465,17 @@ impl Session {
 		self.journal.path()
 	}
 
+	/// Writes `instead` for `text` in the journal file from now on. The session
+	/// itself keeps the text.
+	pub fn withhold_text(&mut self, text: &str, instead: &str) {
+		self.journal.withhold_text(text, instead);
+	}
+
+	/// Writes nothing more to the journal file. The session itself goes on.
+	pub fn withhold_everything(&mut self) {
+		self.journal.withhold_everything();
+	}
+
 	/// Returns the content-addressed store this session's blob references
 	/// resolve against.
 	#[must_use]

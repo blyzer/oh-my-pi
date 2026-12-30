@@ -74,6 +74,7 @@ fn refused() -> PhaseResult {
 			enforced_by: Str::new_static("egress-broker"),
 			key:         None,
 		}),
+		facts:        None,
 	}
 }
 
@@ -158,6 +159,7 @@ fn judged_rejection() -> PhaseResult {
 		confidence:   Some(800),
 		probability:  Some(250),
 		refusal:      None,
+		facts:        None,
 	}
 }
 
@@ -228,6 +230,7 @@ impl AdwHost for Shipper {
 			confidence:   None,
 			probability:  None,
 			refusal:      None,
+			facts:        None,
 		}))
 	}
 
@@ -253,6 +256,7 @@ impl AdwHost for Shipper {
 				confidence:   None,
 				probability:  None,
 				refusal:      None,
+				facts:        None,
 			}),
 			Gate::Rejects => Some(PhaseResult {
 				accepted:     false,
@@ -265,6 +269,7 @@ impl AdwHost for Shipper {
 				confidence:   None,
 				probability:  None,
 				refusal:      None,
+				facts:        None,
 			}),
 			Gate::Judges => Some(judged_rejection()),
 		}))
@@ -621,7 +626,10 @@ async fn a_pass_without_the_required_isolation_does_not_count_on_resume() {
 				reason:       None,
 				criteria:     None,
 				confidence:   None,
-				probability:  None, texts: Vec::new(), facts: None, }))
+				probability:  None,
+				texts:        Vec::new(),
+				facts:        None,
+			}))
 			.expect("settle");
 		}
 		if done {
@@ -656,7 +664,13 @@ async fn a_refused_attempt_with_an_effect_is_not_simply_run_again() {
 	let (mut log, _) = RunLog::open(&world.journal, world.definition.digest()).expect("open");
 	log.append(&RunRecord::Halt(RunHalt {
 		reason:  Str::new_static("refused"),
-		refusal: refused().refusal, cause: None, facts: None, texts: Vec::new(), phase: None, attempt: None, }))
+		refusal: refused().refusal,
+		cause:   None,
+		facts:   None,
+		texts:   Vec::new(),
+		phase:   None,
+		attempt: None,
+	}))
 	.expect("halt");
 	drop(log);
 

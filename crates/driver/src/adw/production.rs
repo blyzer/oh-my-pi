@@ -45,9 +45,12 @@ use omp_ext::{
 	workflow_capability::PhaseCapabilities,
 	workspace_trust::{TrustDecision, WorkspaceTrust},
 };
-use omp_journal::runlog::{
-	CapabilityRefusal, Confinement, IndependenceCause, IndependenceReason, IndependenceRecord,
-	IndependenceValue,
+use omp_journal::{
+	failure::{FailureFacts, GateFact, GateFactResult, Guidance, HostCause, NotEvaluable},
+	runlog::{
+		CapabilityRefusal, Confinement, IndependenceCause, IndependenceReason, IndependenceRecord,
+		IndependenceValue,
+	},
 };
 use omp_session::{ComponentRegistry, Session, SessionError};
 use omp_tool_settings::ToolSettings;
@@ -57,8 +60,14 @@ use tokio_util::sync::CancellationToken;
 use super::{
 	AdwHost, PhaseResult, PhaseSpec, RefusedCommand, WorkflowDefinition, bounds_network,
 	capabilities::{self, Places, Preflight},
-	independence, needs_isolation,
-	remote::{AdwExecPolicy, AdwRemoteError, SV_EXEC_FALLBACK_LOCAL, SV_EXEC_POLICY, eligible},
+	independence,
+	key_provider::KeyProvider,
+	needs_isolation,
+	remote::{
+		AdwExecPolicy, AdwRemoteError, SV_ADW_EVIDENCE_DAYS, SV_EXEC_FALLBACK_LOCAL, SV_EXEC_POLICY,
+		eligible,
+	},
+	texts::{EvidenceConfig, FreshGate},
 	verdict,
 };
 use crate::{
@@ -70,7 +79,7 @@ use crate::{
 	exec_composer::{REMOTE_POSTURE, RemoteError},
 	headless::{HeadlessError, KernelOptions, compose_kernel, kernel::LaunchExtensionPolicy},
 	verification::{
-		CheckDisposition, CheckObservation, GateVerdict, NativeVerificationError,
+		CheckDisposition, CheckObservation, GateAssessment, GateVerdict, NativeVerificationError,
 		NativeVerificationSpec, PolicyError, VerificationPolicy, native_verification_posture,
 		run_native_verification,
 	},
@@ -193,6 +202,10 @@ pub struct ProductionAdwHost {
 	/// composing a production stack. `None` in production; set by tests that
 	/// script the provider.
 	gateway:                   Option<omp_rpc::GatewayConnection>,
+	/// The source of the key for the evidence store. `None` stores nothing.
+	evidence_keys:             Option<Arc<dyn KeyProvider>>,
+	/// The verification that the next dispatch has to run again.
+	fresh_gates:               parking_lot::Mutex<Vec<FreshGate>>,
 }
 
 impl ProductionAdwHost {
@@ -226,6 +239,8 @@ impl ProductionAdwHost {
 			workflow: parking_lot::Mutex::new(None),
 			capabilities: Vec::new(),
 			gateway: None,
+			evidence_keys: None,
+			fresh_gates: parking_lot::Mutex::new(Vec::new()),
 		})
 	}
 
@@ -248,6 +263,138 @@ impl ProductionAdwHost {
 	#[must_use]
 	pub fn with_capabilities(mut self, capabilities: Vec<PhaseCapabilities>) -> Self {
 		self.capabilities = capabilities;
+		self
+	}
+
+	/// Runs a verification phase and keeps what it observed for the phases after
+	/// it.
+	async fn verify(
+		&self,
+		phase: &Phase,
+		spec: &NativeVerificationSpec,
+		attempt: u32,
+		inputs: &[SelectedInput],
+		cancel: &CancellationToken,
+	) -> Result<PhaseResult, ProductionError> {
+		if self.workspace_trust.trust() != WorkspaceTrust::Trusted {
+			return Err(ProductionError::UntrustedWorkspace);
+		}
+		let requirements = verification_requirements(phase, spec, inputs)?;
+		let state =
+			omp_env::project_state::directory(&self.data_dir, &self.root)?.join("verification");
+		let journals = state.join("sessions");
+		fs::create_dir_all(&journals)?;
+		let stem: String = phase
+			.name
+			.as_str()
+			.chars()
+			.map(|c| {
+				if c.is_ascii_alphanumeric() || c == '-' {
+					c
+				} else {
+					'_'
+				}
+			})
+			.collect();
+		let path = journals.join(format!("{stem}-{attempt}-{}.oms", omp_core::Ulid::generate()));
+		let mut session = Session::create(&path, ComponentRegistry::standard())
+			.map_err(ProductionError::VerificationJournal)?;
+		match run_native_verification(
+			self.environment().await?,
+			&mut session,
+			&self.root,
+			&state.join("runtime"),
+			spec,
+			requirements,
+			cancel,
+		)
+		.await
+		{
+			Ok(report) => {
+				// Store verification evidence for subsequent phases.
+				*self.verification_observations.lock() = report.observations;
+				*self.verification_policy.lock() = report.policy;
+				let accepted = report.verdict == GateVerdict::Pass;
+				let facts = (!accepted).then(|| {
+					tracing::info!(journal = %path.display(), "verification did not pass");
+					Box::new(report.assessment.as_ref().map_or_else(
+						|| FailureFacts {
+							host: Some(HostCause::VerificationIncomplete),
+							..FailureFacts::default()
+						},
+						gate_facts,
+					))
+				});
+				let correction = facts.as_deref().and_then(FailureFacts::correction);
+				Ok(PhaseResult {
+					accepted,
+					feedback: correction.unwrap_or_else(|| {
+						sf!("{}\nVerification journal: {}", report.feedback, path.display())
+					}),
+					verdict: Some(Str::new_static(if accepted { "accept" } else { "reject" })),
+					independent: None,
+					independence: None,
+					reason: None,
+					criteria: None,
+					confidence: None,
+					probability: None,
+					refusal: None,
+					facts,
+				})
+			},
+			Err(_) => {
+				tracing::info!(journal = %path.display(), "verification did not complete");
+				Ok(PhaseResult {
+					accepted:     false,
+					feedback:     Str::new_static(HostCause::VerificationIncomplete.sentence()),
+					verdict:      Some(Str::new_static("reject")),
+					independent:  None,
+					independence: None,
+					reason:       None,
+					criteria:     None,
+					confidence:   None,
+					probability:  None,
+					refusal:      None,
+					facts:        Some(Box::new(FailureFacts {
+						host: Some(HostCause::VerificationIncomplete),
+						..FailureFacts::default()
+					})),
+				})
+			},
+		}
+	}
+
+	/// Runs `gates` after the work of an attempt whose correction was lost. The
+	/// rejection of the first that does not pass.
+	async fn verify_again(
+		&self,
+		gates: Vec<FreshGate>,
+		attempt: u32,
+		cancel: &CancellationToken,
+	) -> Result<Option<PhaseResult>, ProductionError> {
+		if gates.is_empty() {
+			return Ok(None);
+		}
+		self.verification_observations.lock().clear();
+		*self.verification_policy.lock() = None;
+		for gate in gates {
+			if let PhaseSpec::Verification(spec) = &gate.spec {
+				let result = self
+					.verify(&gate.phase, spec, attempt, &gate.inputs, cancel)
+					.await?;
+				if !result.accepted {
+					return Ok(Some(result));
+				}
+			}
+		}
+		Ok(None)
+	}
+
+	/// Stores the texts of the run under a key of `keys`. Without this call no
+	/// text is stored.
+	#[must_use]
+	pub fn with_evidence_keys(mut self, keys: Option<Arc<dyn KeyProvider>>) -> Self {
+		self.evidence_keys = keys;
 		self
 	}
 
@@ -336,9 +483,10 @@ impl ProductionAdwHost {
 		Ok(GitHold::take(&self.root, granted, &state_dir)
 			.map(Some)
 			.map_err(|error| RefusedCommand {
-				refusal: git_refusal(granted),
+				refusal:  git_refusal(granted),
 				// lintx-allow: error-format the refusal is shown as text
-				text:    sf!("it needs git, but {error}"),
+				text:     sf!("it needs git, but {error}"),
+				guidance: None,
 			}))
 	}
 
@@ -354,6 +502,9 @@ impl ProductionAdwHost {
 		let mut result = refused(binary, refusal, stdout, stderr);
 		if let Some(key) = self.places().key(refusal) {
 			result.feedback = sf!("{}\n{}", crate::refusal::declare(&key), result.feedback);
+			if let Some(facts) = result.facts.as_mut() {
+				facts.guidance = Some(Guidance::DeclareNeed);
+			}
 			if let Some(refusal) = result.refusal.as_mut() {
 				refusal.key = Some(key);
 			}
@@ -418,6 +569,7 @@ impl ProductionAdwHost {
 	async fn run_child(
 		&self,
 		prompt: Str,
+		correction: Option<&Str>,
 		phase: &Phase,
 		held: Option<&PhaseCapabilities>,
 		hold: Option<&GitHold>,
@@ -443,6 +595,12 @@ impl ProductionAdwHost {
 		// this is the model dispatch targets, not a separate resolution
 		// (ADR 0053 Slice B amendment, item 4).
 		let dispatched = kernel.inference().dispatched_model();
+		if phase.kind == PhaseKind::Review {
+			// The answer of a judge and its reasoning reach no session journal.
+			session.withhold_everything();
+		} else if let Some(correction) = correction {
+			withhold_correction(&mut session, correction);
+		}
 		let outcome = kernel
 			.run_turn(
 				&mut session,
@@ -513,6 +671,7 @@ impl ProductionAdwHost {
 		&self,
 		executor: &str,
 		prompt: &Str,
+		correction: Option<&Str>,
 		phase: &Phase,
 		attempt: u32,
 		cancel: &CancellationToken,
@@ -541,6 +700,11 @@ impl ProductionAdwHost {
 		let path = journals.join(format!("{stem}-{attempt}-{stamp}.oms"));
 		let mut session = Session::create_private(&path, ComponentRegistry::standard())
 			.map_err(ProductionError::DelegatedJournal)?;
+		if phase.kind == PhaseKind::Review {
+			session.withhold_everything();
+		} else if let Some(correction) = correction {
+			withhold_correction(&mut session, correction);
+		}
 		let answer = run_delegated_prompt(
 			&registry,
 			&ExecutorId::new(executor),
@@ -795,6 +959,7 @@ impl ProductionAdwHost {
 					confidence:   None,
 					probability:  None,
 					refusal:      None,
+					facts:        None,
 				});
 			},
 			Err(error) => return Err(ProductionError::Execution(error)),
@@ -825,7 +990,7 @@ impl ProductionAdwHost {
 								reason: None,
 								criteria: None,
 								confidence: None,
-								probability: None, refusal: None });
+								probability: None, refusal: None, facts: Some(Box::new(FailureFacts { host: Some(HostCause::Cancelled), ..FailureFacts::default() })), });
 					 },
 				 };
 			match event {
@@ -847,6 +1012,7 @@ impl ProductionAdwHost {
 						confidence:   None,
 						probability:  None,
 						refusal:      None,
+						facts:        None,
 					});
 				},
 				Some(ExecutionEvent::Settled(Ok(result))) => {
@@ -874,6 +1040,7 @@ impl ProductionAdwHost {
 						confidence:   None,
 						probability:  None,
 						refusal:      None,
+						facts:        Some(Box::new(super::failed_command(binary, result.outcome))),
 					});
 				},
 				Some(ExecutionEvent::Settled(Err(ExecutionError::Refused { refusal }))) => {
@@ -926,11 +1093,18 @@ fn released(hold: GitHold) -> Option<RefusedCommand> {
 			text.push_str(&sf!("; now {}", aside.display()));
 		}
 	}
-	Some(RefusedCommand { refusal: git_refusal(&first.path), text: text.freeze() })
+	Some(RefusedCommand {
+		refusal:  git_refusal(&first.path),
+		text:     text.freeze(),
+		guidance: None,
+	})
 }
 
 /// The rejection of a phase that its host did not start.
 fn unstarted(refused: RefusedCommand) -> PhaseResult {
+	let guidance = refused
+		.guidance
+		.or_else(|| Some(Guidance::of(&refused.refusal)));
 	PhaseResult {
 		accepted:     false,
 		feedback:     refused.text,
@@ -942,6 +1116,7 @@ fn unstarted(refused: RefusedCommand) -> PhaseResult {
 		confidence:   None,
 		probability:  None,
 		refusal:      Some(refused.refusal),
+		facts:        Some(Box::new(FailureFacts { guidance, ..FailureFacts::default() })),
 	}
 }
 
@@ -958,6 +1133,11 @@ fn refused(binary: &str, refusal: &omp_exec::Refusal, stdout: &[u8], stderr: &[u
 		confidence:   None,
 		probability:  None,
 		refusal:      Some(crate::refusal::record(refusal)),
+		facts:        Some(Box::new(FailureFacts {
+			program: Some(Str::new(binary)),
+			guidance: Some(crate::refusal::guidance(refusal)),
+			..FailureFacts::default()
+		})),
 	}
 }
 
@@ -1020,6 +1200,26 @@ impl AdwHost for ProductionAdwHost {
 
 	fn project_root(&self) -> &Path {
 		&self.root
+	}
+
+	fn evidence(&self) -> EvidenceConfig {
+		let days = SV_ADW_EVIDENCE_DAYS.get(&self.ctx);
+		let period = u64::try_from(days)
+			.ok()
+			.filter(|days| (1..=30).contains(days))
+			.map(|days| Duration::from_hours(24 * days));
+		if period.is_none() {
+			tracing::warn!(
+				target: "omp::adw::evidence",
+				"sv_adw_evidence_days must be a whole number from 1 to 30; no feedback is stored"
+			);
+		}
+		EvidenceConfig { keys: self.evidence_keys.clone(), period, ..EvidenceConfig::default() }
+	}
+
+	fn run_gates_again(&self, gates: Vec<FreshGate>) -> bool {
+		*self.fresh_gates.lock() = gates;
+		true
 	}
 
 	fn phase_posture(&self, phase: &Phase, spec: &PhaseSpec) -> Result<Posture, Self::Error> {
@@ -1086,7 +1286,7 @@ impl AdwHost for ProductionAdwHost {
 		})
 	}
 
-	async fn unconfined_programs(&self) -> Result<Vec<Str>, Self::Error> {
+	async fn unconfined_programs(&self, _phase: &Phase) -> Result<Vec<Str>, Self::Error> {
 		let (data_dir, root) = (self.data_dir.clone(), self.root.clone());
 		let (ctx, trust) = (Arc::clone(&self.ctx), self.workspace_trust.trust());
 		let programs = tokio::task::spawn_blocking(move || {
@@ -1229,8 +1429,9 @@ impl AdwHost for ProductionAdwHost {
 					.command_refusal(),
 			};
 			return Ok(refusal.map(|refusal| RefusedCommand {
-				refusal: crate::refusal::record(&refusal),
-				text:    crate::refusal::explain(phase.name.as_str(), &refusal, b"", b""),
+				refusal:  crate::refusal::record(&refusal),
+				text:     crate::refusal::explain(phase.name.as_str(), &refusal, b"", b""),
+				guidance: Some(crate::refusal::guidance(&refusal)),
 			}));
 		}
 		let PhaseSpec::Command { binary, args, .. } = spec else {
@@ -1242,8 +1443,9 @@ impl AdwHost for ProductionAdwHost {
 		}
 		let host = self.environment_owner().await?.exec_host();
 		Ok(host.command_refusal().map(|refusal| RefusedCommand {
-			refusal: crate::refusal::record(&refusal),
-			text:    crate::refusal::explain(binary, &refusal, b"", b""),
+			refusal:  crate::refusal::record(&refusal),
+			text:     crate::refusal::explain(binary, &refusal, b"", b""),
+			guidance: Some(crate::refusal::guidance(&refusal)),
 		}))
 	}
 
@@ -1256,90 +1458,19 @@ impl AdwHost for ProductionAdwHost {
 		inputs: &[SelectedInput],
 		cancel: &CancellationToken,
 	) -> Result<PhaseResult, Self::Error> {
+		let gates = std::mem::take(&mut *self.fresh_gates.lock());
 		match spec {
-			PhaseSpec::Verification(spec) => {
-				if self.workspace_trust.trust() != WorkspaceTrust::Trusted {
-					return Err(ProductionError::UntrustedWorkspace);
-				}
-				let requirements = verification_requirements(phase, spec, inputs)?;
-				let state =
-					omp_env::project_state::directory(&self.data_dir, &self.root)?.join("verification");
-				let journals = state.join("sessions");
-				fs::create_dir_all(&journals)?;
-				let stem: String = phase
-					.name
-					.as_str()
-					.chars()
-					.map(|c| {
-						if c.is_ascii_alphanumeric() || c == '-' {
-							c
-						} else {
-							'_'
-						}
-					})
-					.collect();
-				let path =
-					journals.join(format!("{stem}-{attempt}-{}.oms", omp_core::Ulid::generate()));
-				let mut session = Session::create(&path, ComponentRegistry::standard())
-					.map_err(ProductionError::VerificationJournal)?;
-				match run_native_verification(
-					self.environment().await?,
-					&mut session,
-					&self.root,
-					&state.join("runtime"),
-					spec,
-					requirements,
-					cancel,
-				)
-				.await
-				{
-					Ok(report) => {
-						// Store verification evidence for subsequent phases.
-						*self.verification_observations.lock() = report.observations;
-						*self.verification_policy.lock() = report.policy;
-						Ok(PhaseResult {
-							accepted:     report.verdict == GateVerdict::Pass,
-							feedback:     sf!(
-								"{}\nVerification journal: {}",
-								report.feedback,
-								path.display()
-							),
-							verdict:      Some(match report.verdict {
-								GateVerdict::Pass => Str::new_static("accept"),
-								GateVerdict::Fail => Str::new_static("reject"),
-								GateVerdict::Inconclusive => Str::new_static("reject"),
-							}),
-							independent:  None,
-							independence: None,
-							reason:       None,
-							criteria:     None,
-							confidence:   None,
-							probability:  None,
-							refusal:      None,
-						})
-					},
-					Err(_) => Ok(PhaseResult {
-						accepted:     false,
-						feedback:     sf!(
-							"INCONCLUSIVE: native verification did not complete; inspect the retained \
-							 session.\nVerification journal: {}",
-							path.display()
-						),
-						verdict:      Some(Str::new_static("reject")),
-						independent:  None,
-						independence: None,
-						reason:       None,
-						criteria:     None,
-						confidence:   None,
-						probability:  None,
-						refusal:      None,
-					}),
-				}
-			},
+			PhaseSpec::Verification(spec) => self.verify(phase, spec, attempt, inputs, cancel).await,
 			PhaseSpec::Command { binary, args, cwd } => {
-				self
+				let result = self
 					.run_command(phase, binary.as_str(), args, cwd.as_deref(), cancel)
-					.await
+					.await?;
+				if result.accepted
+					&& let Some(rejected) = Box::pin(self.verify_again(gates, attempt, cancel)).await?
+				{
+					return Ok(rejected);
+				}
+				Ok(result)
 			},
 			PhaseSpec::Prompt { text, accept_on_claim, .. } => {
 				let prompt = phase_prompt(phase, text, attempt, correction, inputs);
@@ -1347,24 +1478,11 @@ impl AdwHost for ProductionAdwHost {
 					Some(id) => {
 						// A delegated executor's route is not a model, so none is recorded.
 						match self
-							.run_delegated(id.as_str(), &prompt, phase, attempt, cancel)
+							.run_delegated(id.as_str(), &prompt, correction, phase, attempt, cancel)
 							.await?
 						{
 							Ok(answer) => (answer, None),
-							Err(RefusedCommand { refusal, text }) => {
-								return Ok(PhaseResult {
-									accepted:     false,
-									feedback:     text,
-									verdict:      None,
-									independent:  None,
-									independence: None,
-									reason:       None,
-									criteria:     None,
-									confidence:   None,
-									probability:  None,
-									refusal:      Some(refusal),
-								});
-							},
+							Err(refused) => return Ok(unstarted(refused)),
 						}
 					},
 					// `native` names the same path (ADR 0052 D5).
@@ -1379,8 +1497,15 @@ impl AdwHost for ProductionAdwHost {
 							Ok(hold) => hold,
 							Err(refused) => return Ok(unstarted(refused)),
 						};
-						let answer =
-							Box::pin(self.run_child(prompt, phase, held, hold.as_ref(), cancel)).await;
+						let answer = Box::pin(self.run_child(
+							prompt,
+							correction,
+							phase,
+							held,
+							hold.as_ref(),
+							cancel,
+						))
+						.await;
 						if let Some(refused) = hold.and_then(released) {
 							return Ok(unstarted(refused));
 						}
@@ -1400,6 +1525,9 @@ impl AdwHost for ProductionAdwHost {
 					None => {
 						self.dispatched_models.lock().remove(phase.name.as_str());
 					},
+				}
+				if let Some(rejected) = Box::pin(self.verify_again(gates, attempt, cancel)).await? {
+					return Ok(rejected);
 				}
 				let observations = self.verification_observations.lock().clone();
 				let policy = self.verification_policy.lock().clone();
@@ -1432,6 +1560,19 @@ fn verification_requirements(
 	Ok(Hash32::sum(&bytes))
 }
 
+/// The line before the correction in a prompt.
+const CORRECTION_HEAD: &str = "Correct this rejection:\n";
+
+/// Keeps the correction out of the journal of the session that gets it. The
+/// line before it is part of the match, so that a short correction cannot
+/// equal anything else in the session.
+fn withhold_correction(session: &mut Session, correction: &Str) {
+	session.withhold_text(
+		&format!("{CORRECTION_HEAD}{correction}"),
+		&format!("{CORRECTION_HEAD}[Not kept in this session. The run journal has its reference.]"),
+	);
+}
+
 /// Composes the brief one model phase receives.
 ///
 /// The attempt ordinal, the rejection that caused the retry, and the producer
@@ -1461,7 +1602,8 @@ fn phase_prompt(
 	text.push('\n');
 	text.push_str(instruction.as_str());
 	if let Some(correction) = correction {
-		text.push_str("\n\nCorrect this rejection:\n");
+		text.push_str("\n\n");
+		text.push_str(CORRECTION_HEAD);
 		text.push_str(correction.as_str());
 	}
 	if phase.kind == PhaseKind::Review {
@@ -1494,6 +1636,7 @@ fn judge(kind: PhaseKind, answer: &str) -> PhaseResult {
 			confidence:   None,
 			probability:  None,
 			refusal:      None,
+			facts:        None,
 		};
 	}
 	verdict::settle(answer, &[])
@@ -1515,6 +1658,10 @@ fn judge_delegated(kind: PhaseKind, answer: &str) -> PhaseResult {
 			confidence:   None,
 			probability:  None,
 			refusal:      None,
+			facts:        Some(Box::new(FailureFacts {
+				host: Some(HostCause::NoResult),
+				..FailureFacts::default()
+			})),
 		};
 	}
 	judge(kind, answer)
@@ -1578,72 +1725,13 @@ fn judge_with_verification(
 					confidence:   None,
 					probability:  None,
 					refusal:      None,
+					facts:        None,
 				},
-				GateVerdict::Fail => {
-					let failed: Vec<&str> = assessment
-						.checks
-						.iter()
-						.filter(|c| matches!(c.disposition, CheckDisposition::Failed { .. }))
-						.map(|c| c.id.as_str())
-						.collect();
-					PhaseResult {
-						accepted:     false,
-						feedback:     sf!("Verification failed. Failed checks: {}", failed.join(", ")),
-						verdict:      Some(Str::new_static("reject")),
-						independent:  None,
-						independence: None,
-						reason:       None,
-						criteria:     None,
-						confidence:   None,
-						probability:  None,
-						refusal:      None,
-					}
-				},
-				GateVerdict::Inconclusive => {
-					let inconclusive: Vec<&str> = assessment
-						.checks
-						.iter()
-						.filter(|c| matches!(c.disposition, CheckDisposition::Inconclusive(_)))
-						.map(|c| c.id.as_str())
-						.collect();
-					PhaseResult {
-						accepted:     false,
-						feedback:     sf!(
-							"Verification inconclusive. Checks: {}",
-							inconclusive.join(", ")
-						),
-						verdict:      Some(Str::new_static("reject")),
-						independent:  None,
-						independence: None,
-						reason:       None,
-						criteria:     None,
-						confidence:   None,
-						probability:  None,
-						refusal:      None,
-					}
+				GateVerdict::Fail | GateVerdict::Inconclusive => {
+					rejected_by_gates(gate_facts(&assessment))
 				},
 			},
-			Err(error) => {
-				// The reason is derived from the typed error before formatting, so the
-				// error itself never passes through a formatter (ADR 0035).
-				let reason = unevaluable_reason(&error);
-				PhaseResult {
-					accepted:     false,
-					feedback:     sf!(
-						"Verification could not be evaluated: {}. A required gate that cannot be \
-						 evaluated rejects the phase (ADR 0053 D1).",
-						reason.as_str()
-					),
-					verdict:      Some(Str::new_static("reject")),
-					independent:  None,
-					independence: None,
-					reason:       None,
-					criteria:     None,
-					confidence:   None,
-					probability:  None,
-					refusal:      None,
-				}
-			},
+			Err(error) => rejected_by_gates(not_evaluable(&error)),
 		};
 	}
 
@@ -1668,6 +1756,7 @@ fn judge_with_verification(
 			confidence:   None,
 			probability:  None,
 			refusal:      None,
+			facts:        None,
 		};
 	}
 
@@ -1686,27 +1775,64 @@ fn judge_with_verification(
 		confidence:   None,
 		probability:  None,
 		refusal:      None,
+		facts:        Some(Box::new(FailureFacts {
+			host: Some(HostCause::NoEvidence),
+			..FailureFacts::default()
+		})),
 	}
 }
 
-/// Names why a policy could not be evaluated, for the rejection feedback.
-///
-/// The match is exhaustive so a new `PolicyError` variant must be given a
-/// reason here, and it carries the identifying fields without formatting the
-/// error itself into the text (ADR 0035).
-fn unevaluable_reason(error: &PolicyError) -> Str {
-	match error {
-		PolicyError::NoRequiredChecks => Str::new_static("the policy declares no required check"),
-		PolicyError::EmptyCheckId { index } => sf!("check {index} has an empty identity"),
-		PolicyError::DuplicateRequirement { id } => {
-			sf!("check `{}` is declared more than once", id.as_str())
-		},
-		PolicyError::UnknownObservation { id } => {
-			sf!("an observation names undeclared check `{}`", id.as_str())
-		},
-		PolicyError::DuplicateObservation { id } => {
-			sf!("check `{}` has more than one observation", id.as_str())
-		},
+/// The rejection of a phase by its gates alone. No judge was asked and no
+/// program is quoted, so the correction is made from the typed facts.
+fn rejected_by_gates(facts: FailureFacts) -> PhaseResult {
+	PhaseResult {
+		accepted:     false,
+		feedback:     facts.correction().unwrap_or_default(),
+		verdict:      Some(Str::new_static("reject")),
+		independent:  None,
+		independence: None,
+		reason:       None,
+		criteria:     None,
+		confidence:   None,
+		probability:  None,
+		refusal:      None,
+		facts:        Some(Box::new(facts)),
+	}
+}
+
+/// Every required check that did not pass, the failed ones first.
+fn gate_facts(assessment: &GateAssessment) -> FailureFacts {
+	let of = |wanted: GateFactResult| {
+		assessment.checks.iter().filter_map(move |check| {
+			let result = match check.disposition {
+				CheckDisposition::Passed { .. } => return None,
+				CheckDisposition::Failed { .. } => GateFactResult::Failed,
+				CheckDisposition::Inconclusive(_) => GateFactResult::Inconclusive,
+			};
+			(check.required && result == wanted).then(|| GateFact { id: check.id.clone(), result })
+		})
+	};
+	FailureFacts {
+		gates: of(GateFactResult::Failed)
+			.chain(of(GateFactResult::Inconclusive))
+			.collect(),
+		..FailureFacts::default()
+	}
+}
+
+/// Why a policy could not be evaluated. A new `PolicyError` does not compile
+/// without a cause.
+fn not_evaluable(error: &PolicyError) -> FailureFacts {
+	let (id, cause) = match error {
+		PolicyError::NoRequiredChecks => (Str::default(), NotEvaluable::NoRequiredChecks),
+		PolicyError::EmptyCheckId { .. } => (Str::default(), NotEvaluable::EmptyCheckId),
+		PolicyError::DuplicateRequirement { id } => (id.clone(), NotEvaluable::DuplicateRequirement),
+		PolicyError::UnknownObservation { id } => (id.clone(), NotEvaluable::UnknownObservation),
+		PolicyError::DuplicateObservation { id } => (id.clone(), NotEvaluable::DuplicateObservation),
+	};
+	FailureFacts {
+		gates: vec![GateFact { id, result: GateFactResult::NotEvaluable(cause) }],
+		..FailureFacts::default()
 	}
 }
 
@@ -2273,6 +2399,7 @@ requires = { network = "disabled" }
 				confidence:   None,
 				probability:  None,
 				refusal:      None,
+				facts:        None,
 			},
 			Err(error) => panic!("dispatch: {error:?}"),
 		}
