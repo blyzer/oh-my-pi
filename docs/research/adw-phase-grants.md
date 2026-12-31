@@ -80,6 +80,27 @@ project, the servers of that session still see the changed files; that is not pa
 MCP server and each other helper that is installed (`envd/src/unconfined.rs`). The list says what could start, not what
 did. An interrupted attempt of such a phase no longer counts as free of effects, even with a read-only sandbox.
 
+### Recovery verification (2026-12-31)
+
+Source-checked at merged `omp2` commit `d369a95751e1f87a04fd0a3388c03f487dc122b9`; this is not a new runtime proof.
+The claim above concerns a dispatch with no settle, not a phase whose result was already settled.
+
+- `had_no_effect` (`crates/driver/src/adw/mod.rs:507-513`) requires no declared effects, recorded isolation,
+  read-only writes and disabled networking together. Read-only alone does not permit automatic replay.
+- `PhaseDispatch::isolated_in` (`crates/journal/src/runlog.rs:278-283`) requires `omp-confined`. For agent and review
+  phases it also requires `confinement_basis = "effective-capabilities"`. Older model records without that basis
+  prove nothing; command records retain the documented compatibility path without the basis.
+- `decide` (`crates/driver/src/adw/recover.rs:342-405`) redispatches an effect-free attempt only when that predicate
+  holds. Otherwise, no declared effects means unknown effects: resume records uncertainty and halts for a human.
+- Declared effects use reconciliation: all absent permits redispatch with the same ordinal; all happened goes
+  through the host gate; mixed or unknown results need a human. An eligible recorded refusal has a separate
+  redispatch path (`resume_with` and `ended_refused` in that file): the halt immediately follows the dispatch,
+  with a host refusal or no declared effects. This is not rollback of project files or commits.
+
+The source regression test `only_an_attempt_that_omp_confined_is_known_to_have_had_no_effect`
+(`crates/driver/src/adw/mod.rs:1721`) covers missing basis and non-isolating confinement states, including
+`partly-confined`. It was inspected, not rerun for this documentation check.
+
 ## A write that the kernel denies (built)
 
 Only a record of the enforcer is a refusal. For an external program (`git commit`, a write to the home directory) the

@@ -117,6 +117,34 @@ The `error-str-payload` ceilings quoted in "Status in omp" (59 on 2026-11-30: `e
 - This supersedes "Strum-derived enum/string tables ... were not audited here" in "Status in omp": `docs/research/adr0035-enum-tables-audit.md` classifies the existing tables and `Display` impls at `origin/omp2@40925322f5` and records the expected baseline. Allocation replacements remain unaudited.
 - The lint and baseline are written (`tools/lintx/src/lints/enum_table.rs`, `RuleSet` in `tools/lintx/src/ratchet.rs`), but lintx has not been built or run on them. Until the CI job has run once, `enum-tables.toml` is the audit's classification, not a counted ceiling.
 
+## Implementation note (2026-12-31): Linux zbus executor exception
+
+Source-checked at merged `omp2` commit `d369a95751e1f87a04fd0a3388c03f487dc122b9`, including merge `617de3d2a2`.
+This records implementation evidence only. The decision, policy and Partially implemented status above are unchanged.
+
+- **Compile-time exception, not another runtime choice.** The AT-SPI dependency family enables `zbus/async-io`;
+  Cargo feature unification cannot subtract it. That compiles the fallback executor even though production
+  connections use Tokio. Merely finding `async-io` in the Linux dependency graph is not evidence that it runs.
+- **Bounded guard.** `scripts/check-async-executors.py` permits only `atspi`, `atspi-common`, `atspi-connection` and
+  `atspi-proxies` to request that feature (or zbus defaults). It rejects new requesters, obsolete allowlist entries,
+  disallowed executor dependencies and the named alternative runtimes, including zbus 6's `zruntime`.
+  It checks both Linux target graphs and is wired into `justfile` and `.github/workflows/ci.yml`.
+- **Production path.** `ActorAx::init` (`crates/desktop/src/linux/ax.rs:55-67`) constructs the accessibility
+  connection inside its current-thread Tokio runtime. With both backends enabled, zbus selects Tokio when a
+  Tokio runtime is active; building an async connection outside one can start its own driver thread.
+- **Other caller.** Linux evidence-key storage uses the blocking API on a scoped thread
+  (`crates/driver/src/adw/key_provider/secret_service.rs:44-64`). The workspace enables zbus's `blocking-api` and
+  `tokio`, without defaults (`Cargo.toml`). In locked zbus 5.19.0, blocking `Builder::build` calls
+  `utils::block_on`, which enters a shared Tokio runtime. The scoped thread alone is not the runtime guarantee.
+- **Runtime proof scope.** `crates/desktop/tests/zbus_runtime.rs::a_connection_built_inside_tokio_starts_no_async_io_thread`
+  builds Linux peer-to-peer connections under Tokio and checks `/proc/self/task` for fallback driver threads.
+  Its outside-Tokio control must start such threads, so the detector is load-bearing. This is not a live AT-SPI
+  session or Secret Service integration test, nor a proof about every possible connection caller.
+
+Verification here: `python3 scripts/test_check_async_executors.py` exited 0 (9 tests);
+`python3 scripts/check-async-executors.py` exited 0 for both Linux graphs. No Rust build, Linux runtime test or live
+D-Bus integration test was rerun. The graph guard alone does not prove runtime executor selection.
+
 ## Amendment (2026-12-21): `error-str-payload` reaches zero
 - **Result.** `tools/lintx/baselines/error-formatting.toml` has no `[error-str-payload]` section, so every crate's ceiling is zero; `just lintx-ratchet` exits 0 and prints no `error-str-payload` line. The counted history in `envd` was 29 (`36f29f4a0f`, 2026-12-16), 18 (`49673698b4`), 10 (`9c9a98252e`), 1 (`77448bddc8`, 2026-12-17), then 0 in this change. `grep` left the baseline at `77448bddc8`.
 - **The last site.** `ExtHostError::Protocol(Str)` (`crates/envd/src/worker.rs`) was built at 41 literal `sf!` sites and at 28 sites that flattened a real error into text (25 through `.map_err(ExtHostError::protocol)` and 3 through direct calls; two further direct calls carried fixed FREEZE messages). The helper `ExtHostError::protocol(cause)` is removed.

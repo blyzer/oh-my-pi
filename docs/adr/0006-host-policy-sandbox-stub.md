@@ -243,21 +243,28 @@ They add these rules:
    `omp.devices.invoke` and, when it exists, `__dispatch__` (ADR 0087). SUPERSEDED: until 2026-12-29
    this record left the first two open and `__dispatch__` to the owner.
 
-| Part | State on 2026-12-29 |
+**Implementation note (2026-12-31).** Audited merged code at `d369a95751`: the guard-gap work is on `omp2`, not only `fix/guard-gaps`. This snapshot supersedes the 2026-12-29 build status; it does not release `__dispatch__` or its open F1 roster-check design.
+
+| Part | State on 2026-12-31 |
 |---|---|
 | Rules 1 to 6 | built (`c7769dfda4`, `cd2ba57228`, `237638fad6`) |
-| Rule 2, "a subscription cannot lower that" | in part: the Python library refuses a lower policy (`crates/py/python/omp/hooks.py`). The host does not check it: it accepts `defer` for a `tool_call` hook (`seal_hook`, `crates/envd/src/exthost/extensions.rs`) and then leaves the hook out of nested calls. |
+| Rule 2, "a subscription cannot lower that" | built: host `seal_hook` rejects lowered guard failure policies (`SealedRegistryEvidenceError::LoweredGuard`, `crates/envd/src/exthost/extensions.rs`; `ecb4cfacfd`). |
 | Rule 7 for a `PreToolUse` hook that is missing or changed | built (rule 2) |
-| Rule 7 for an extension | being built on the branch `fix/guard-gaps`, not on `omp2`. Until it lands, omp logs a warning and the calls run unguarded. |
+| Rule 7 for an extension | built: `UnadmittedExtension::close` and guard lifecycle tracking close covered operations, conservatively including unknown coverage (`crates/envd/src/exthost/guards.rs`, `HookGate::closed_guard`; `5d3b10fdbe`, `884ea2b622`). |
 | Rule 8 for an agent start from a cell | built (`237638fad6`, `crates/envd/src/eval/agent_start.rs`) |
-| Rule 8 for the model's own `task` call | not built; the next stage of the same branch. Until it lands, a hook sees the form that the model sent, so a guard that reads only `tasks[]` misses the flat one. |
-| Rule 9, `dyn <tool>` in a `bash` command and `omp.devices.invoke` | being built on `fix/guard-gaps` (third stage, with the host check of rule 7). Until it lands, both reach a tool without that tool's hooks; a hook on `bash` sees only the command. This breaks his rule today. |
-| Rule 9, `__dispatch__` | the operation is not built. It must not be built without this rule. |
+| Rule 8 for the model's own `task` call | built: `canonicalize_tool_call` normalizes task arguments before hooks and after rewrites (`crates/contract/src/hooks.rs`). |
+| Rule 9, `dyn <tool>` in a `bash` command and `omp.devices.invoke` | built: command and extension device calls use nested authorization (`crates/envd/src/devices_host.rs`, `exthost/control.rs`; `ecb4cfacfd`). Reentrant callbacks can answer while their callers wait (`18d6fd40c7`). |
+| Rule 9, `__dispatch__` | the operation is not built. It must not be built without this rule; F1 below remains open. |
+
+Regression sources include `crates/e2e/tests/p9_unavailable_guard.rs`, `crates/e2e/tests/p9_guard_calls.rs` and `devices_host.rs::a_guard_judges_the_devices_that_a_command_calls`. The live-guard fixture and CI wiring landed in `518077c601` and `7639bfee04`. The guard-gap branch merged in `0706484341`; its fixes also cover retried calls, workpool agent starts, MCP identity and `!`/`$` input. This audit read source and merged history; it did not rerun Rust tests.
+
+**Workflow phase grants (2026-12-31).** Landed in `6b82c6f4de`, separately from the guard fixes: typed phase capabilities, one workflow preflight approval, checks before each phase and on resume (`crates/driver/src/adw/capabilities.rs`, `production.rs`), and private-repository commits imported after the phase (`git_hold.rs`). This does not grant unrestricted access to the project’s Git control files or claim that pushes, fetches and home-directory writes always succeed. The same capability contract for `omp cleanse` and the other execution entry points remains a proposal, not completed phase-grant work (`docs/research/adw-phase-grants.md`, “Other places where omp starts programs”). Ordinary sessions still have unsandboxed entry points; independently confined external execution is not verified. The sandbox gaps in `TASKS.md` remain open, as do `__dispatch__` and F1; F7 was closed by the owner-confirmed supplement below.
 
 ## Status in omp
 
 **Status: Partially implemented.** Host-owned policy, approval and bounded transport are in place, and the eval parent bridge exists as the bounded exception. Nested native tool calls through the bridge obey explicit `deny` and the invoking request's roster restrictions without prompting, and so do the nested calls of an eval-defined tool a workpool worker calls, under the roster of the worker's request; plan mode confines writes to the plan file both at dispatch and in the environment, and subagents of a plan-mode parent are read-only (amendments above); the remaining gaps are listed below. The minimized remote stub is deferred to 0039. (Verified 2026-10-04 against `omp2` at `9eb26730`; plan-mode items re-verified 2026-10-05 on `claude/plan-mode-hardening` from `omp2` at `6bfa10e3`, by reading and by the tests named below; the sandbox-amendment route of item 1 under Verified re-verified 2026-10-07 on `feat/envd-approval-relay-daemon` from `omp2` at `1b648d0f74`, by reading; forwarded eval-defined tools and the nested-call write scope of item 3a verified 2026-11-04 on `fix/eval-tool-admission` from `omp2` at `fbaac5ecba`, by reading and by the test named in item 4.)
 
+- Current ledger audit (2026-12-31): the guard fixes and workflow phase grants above are landed, not open build work. The other execution entry points, sandbox gaps, R6 real-denial fallback proof and `__dispatch__`/F1 remain separate; see `TASKS.md`. The older detailed observations below retain their stated verification dates and are not new runtime proofs.
 - Host policy and bounded environment transport: `crates/envd/src/server/` (`mod.rs`, `dispatch.rs`), `crates/envd/src/tools/` (`hooks.rs`) (hook approval descriptions merged into one durable ticket by `crates/agent/src/dispatch.rs`; hook fencing in `crates/envd/src/tools/hooks.rs`), `crates/envd/src/{exec,process_store}.rs` (process leases, generation fencing, tree cleanup).
 - Extensions and eval run in supervised child processes the host can kill (`crates/envd/src/{worker,exthost}`), consistent with the last rule.
 - Minimized stub: not implemented. Remote, container and VM targets would run the full `omp-envd` binary. Deferred to 0039.
