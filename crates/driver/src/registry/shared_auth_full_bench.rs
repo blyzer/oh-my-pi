@@ -58,6 +58,7 @@ use omp_ext::workspace_trust::WorkspaceTrust;
 use omp_tool::Registry;
 use parking_lot::Mutex;
 use serde_json::{Value as Json, json};
+use thiserror::Error;
 use tokio::{
 	io::{AsyncReadExt as _, AsyncWriteExt as _},
 	net::{TcpListener, TcpStream, UnixStream},
@@ -71,6 +72,44 @@ use crate::{
 	headless::kernel::{KernelOptions, compose_kernel},
 	workspace_trust::{WorkspaceTrustSource, evaluate_workspace},
 };
+
+/// Typed failure for a fresh benchmark worker process.
+#[derive(Debug, Error)]
+pub enum WorkerError {
+	/// Temporary scratch directory creation failed.
+	#[error("scratch")]
+	Scratch {
+		#[source]
+		source: std::io::Error,
+	},
+	/// A worker output file could not be created.
+	#[error("worker output file")]
+	OutputFile {
+		#[source]
+		source: std::io::Error,
+	},
+	/// The worker process could not be spawned.
+	#[error("spawn worker")]
+	Spawn {
+		#[source]
+		source: std::io::Error,
+	},
+	/// Waiting for the worker failed.
+	#[error("wait worker")]
+	Wait {
+		#[source]
+		source: std::io::Error,
+	},
+	/// The worker exceeded its time limit.
+	#[error("worker timed out after {limit:?}")]
+	TimedOut { limit: Duration, stdout_tail: String, stderr_tail: String },
+	/// The worker exited with a failure status.
+	#[error("worker failed (status {status})")]
+	Exited { status: std::process::ExitStatus, stdout_tail: String, stderr_tail: String },
+	/// The worker produced no parseable result row.
+	#[error("worker produced no result (status {status})")]
+	NoResult { status: std::process::ExitStatus, stdout_tail: String, stderr_tail: String },
+}
 
 const MODEL: &str = "bench/fake-model";
 const API_KEY: &str = "sk-fake-bench-literal";
@@ -711,7 +750,7 @@ async fn measure(shared_on: bool, children: usize, scratch: &Path) -> Json {
 	let turn_ms = turn_started.elapsed().as_secs_f64() * 1000.0;
 	let turn_note = match &turn {
 		Ok(outcome) => format!("stop={:?}", outcome.stop),
-		Err(error) => format!("error: {error}"),
+		Err(_) => "error".to_owned(),
 	};
 
 	let seen = timeout(Duration::from_secs(90), async {
@@ -988,12 +1027,14 @@ fn tail(path: &Path, lines: usize) -> String {
 }
 
 /// Runs one fresh worker process and returns its result row.
-fn run_worker(exe: &Path, arm: Arm, children: usize, limit: Duration) -> Result<Json, String> {
-	let scratch = tempfile::tempdir().map_err(|error| format!("scratch: {error}"))?;
+fn run_worker(exe: &Path, arm: Arm, children: usize, limit: Duration) -> Result<Json, WorkerError> {
+	let scratch = tempfile::tempdir().map_err(|source| WorkerError::Scratch { source })?;
 	let stdout_path = scratch.path().join("worker.stdout");
 	let stderr_path = scratch.path().join("worker.stderr");
-	let stdout = fs::File::create(&stdout_path).map_err(|error| error.to_string())?;
-	let stderr = fs::File::create(&stderr_path).map_err(|error| error.to_string())?;
+	let stdout =
+		fs::File::create(&stdout_path).map_err(|source| WorkerError::OutputFile { source })?;
+	let stderr =
+		fs::File::create(&stderr_path).map_err(|source| WorkerError::OutputFile { source })?;
 	let mut command = Command::new(exe);
 	command
 		// Do not inherit operator credentials, proxy settings, routing or cfg paths.
@@ -1021,38 +1062,41 @@ fn run_worker(exe: &Path, arm: Arm, children: usize, limit: Duration) -> Result<
 	let started = Instant::now();
 	let mut child = command
 		.spawn()
-		.map_err(|error| format!("spawn worker: {error}"))?;
+		.map_err(|source| WorkerError::Spawn { source })?;
 	let status = loop {
-		if let Some(status) = child.try_wait().map_err(|error| error.to_string())? {
+		if let Some(status) = child
+			.try_wait()
+			.map_err(|source| WorkerError::Wait { source })?
+		{
 			break status;
 		}
 		if started.elapsed() > limit {
 			let _ = child.kill();
 			let _ = child.wait();
-			return Err(format!(
-				"worker timed out after {limit:?}\n--- stdout tail\n{}\n--- stderr tail\n{}",
-				tail(&stdout_path, 40),
-				tail(&stderr_path, 60)
-			));
+			return Err(WorkerError::TimedOut {
+				limit,
+				stdout_tail: tail(&stdout_path, 40),
+				stderr_tail: tail(&stderr_path, 60),
+			});
 		}
 		std::thread::sleep(Duration::from_millis(100));
 	};
 	let wall_ms = started.elapsed().as_secs_f64() * 1000.0;
 	let output = fs::read_to_string(&stdout_path).unwrap_or_default();
 	if !status.success() {
-		return Err(format!(
-			"worker failed (status {status})\n--- stdout tail\n{}\n--- stderr tail\n{}",
-			tail(&stdout_path, 40),
-			tail(&stderr_path, 60)
-		));
+		return Err(WorkerError::Exited {
+			status,
+			stdout_tail: tail(&stdout_path, 40),
+			stderr_tail: tail(&stderr_path, 60),
+		});
 	}
 	let row = parse_result(&output, arm, children);
 	let Some(mut row) = row else {
-		return Err(format!(
-			"worker produced no result (status {status})\n--- stdout tail\n{}\n--- stderr tail\n{}",
-			tail(&stdout_path, 40),
-			tail(&stderr_path, 60)
-		));
+		return Err(WorkerError::NoResult {
+			status,
+			stdout_tail: tail(&stdout_path, 40),
+			stderr_tail: tail(&stderr_path, 60),
+		});
 	};
 	row["wall_ms"] = json!(wall_ms);
 	Ok(row)
