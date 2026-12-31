@@ -101,13 +101,22 @@ pub enum WorkerError {
 		source: std::io::Error,
 	},
 	/// The worker exceeded its time limit.
-	#[error("worker timed out after {limit:?}")]
+	#[error(
+		"worker timed out after {limit:?}\n--- stdout tail\n{stdout_tail}\n--- stderr \
+		 tail\n{stderr_tail}"
+	)]
 	TimedOut { limit: Duration, stdout_tail: String, stderr_tail: String },
 	/// The worker exited with a failure status.
-	#[error("worker failed (status {status})")]
+	#[error(
+		"worker failed (status {status})\n--- stdout tail\n{stdout_tail}\n--- stderr \
+		 tail\n{stderr_tail}"
+	)]
 	Exited { status: std::process::ExitStatus, stdout_tail: String, stderr_tail: String },
 	/// The worker produced no parseable result row.
-	#[error("worker produced no result (status {status})")]
+	#[error(
+		"worker produced no result (status {status})\n--- stdout tail\n{stdout_tail}\n--- stderr \
+		 tail\n{stderr_tail}"
+	)]
 	NoResult { status: std::process::ExitStatus, stdout_tail: String, stderr_tail: String },
 }
 
@@ -880,18 +889,16 @@ fn bench_worker() {
 // Orchestrator
 // ---------------------------------------------------------------------------------------------
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, strum::IntoStaticStr)]
+#[strum(serialize_all = "lowercase")]
 enum Arm {
 	On,
 	Off,
 }
 
 impl Arm {
-	const fn label(self) -> &'static str {
-		match self {
-			Self::On => "on",
-			Self::Off => "off",
-		}
+	fn label(self) -> &'static str {
+		self.into()
 	}
 }
 
