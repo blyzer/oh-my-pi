@@ -759,7 +759,7 @@ async fn measure(shared_on: bool, children: usize, scratch: &Path) -> Json {
 	let turn_ms = turn_started.elapsed().as_secs_f64() * 1000.0;
 	let turn_note = match &turn {
 		Ok(outcome) => format!("stop={:?}", outcome.stop),
-		Err(_) => "error".to_owned(),
+		Err(error) => format!("error: {error}"),
 	};
 
 	let seen = timeout(Duration::from_secs(90), async {
