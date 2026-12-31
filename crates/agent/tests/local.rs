@@ -47,9 +47,9 @@ impl Tool for CaptureTool {
 		mut params: IncomingParams<'c>,
 	) -> impl Stream<Item = Ev<Json, Json, Json>> + Send + 'c {
 		stream! {
-			 let args = params.whole::<Json>().await.expect("arguments decode");
-			 self.seen.lock().push(args.clone());
-			 yield Ev::Done(ToolTerminal::Done { result: Ok(args), useless: false });
+			let args = params.whole::<Json>().await.expect("arguments decode");
+			self.seen.lock().push(args.clone());
+			yield Ev::Done(ToolTerminal::Done { result: Ok(args), useless: false });
 		}
 	}
 

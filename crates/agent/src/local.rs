@@ -123,7 +123,10 @@ impl<C: Inference> Kernel<C> {
 			event,
 			reason: Str::new_static("input hook returned malformed effective execution arguments"),
 		};
-		let text = run.kind.get_str("input").expect("every local executor defines an input key");
+		let text = run
+			.kind
+			.get_str("input")
+			.expect("every local executor defines an input key");
 		let input = effective[text].as_str().ok_or_else(refused)?;
 		let exclude = effective["exclude_from_context"]
 			.as_bool()

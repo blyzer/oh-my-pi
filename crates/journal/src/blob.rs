@@ -18,7 +18,6 @@
 //! creation through final placement; collection takes it exclusively before
 //! inventory, so an active writer cannot age into a sweep candidate.
 
-use parking_lot::{Mutex, MutexGuard};
 use std::{
 	fmt::{self, Display},
 	fs::{self, File, FileTimes, OpenOptions},
@@ -41,6 +40,7 @@ use omp_core::{
 	hash32::Hasher,
 	process_files::{self, ProcessFileRefused, is_process_file},
 };
+use parking_lot::{Mutex, MutexGuard};
 use serde::{
 	Deserialize, Deserializer, Serialize, Serializer,
 	de::{self, Visitor},

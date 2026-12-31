@@ -1474,6 +1474,7 @@ MARKDOWN_READERS = {
     "crates/chat/src/commands/workspace.rs": "the fallback project of /move; lists directories, not files",
     "crates/chat/src/host.rs": "the folder the plan-save panel proposes; omp.md is an extension id",
     "crates/core/tests/no_vendor_name_in_core.rs": "reads src/ of the core crates and the contract directories",
+    "crates/driver/src/adw/capabilities_tests.rs": "reads generated workflows and grants in temporary trees; .omp and traversal paths test capability refusals",
     "crates/driver/src/discovery/native.rs": "reads omp.toml and src/ of extensions/ and scripts/qa/fixtures/",
     "crates/driver/src/discovery/rules.rs": "a symlink target inside a temporary project",
     "crates/driver/src/discovery/rules/copilot_tests.rs": "a symlink target inside a temporary project",
@@ -1566,6 +1567,15 @@ class DocsConsumers(unittest.TestCase):
         self.assertLessEqual({p for p, why in MARKDOWN_READERS.items() if why.startswith("READS")}, found)
         self.assertEqual(found - set(MARKDOWN_READERS), set(),
                          "these files may read Markdown whose change lets recipes be reused; see DocsConsumers")
+
+    def test_reviewed_workflow_paths_do_not_exempt_other_files(self):
+        reviewed = "crates/driver/src/adw/capabilities_tests.rs"
+        unknown = "crates/driver/src/adw/new_tests.rs"
+        # The workflow tests combine synthetic .omp paths with traversal cases.
+        text = 'let root = tree.project.parent().unwrap(); root.join(".omp/workflows"); root.join("../..");'
+        found = markdown_readers({reviewed: text, unknown: text}, set())
+        self.assertEqual(found, {reviewed, unknown})
+        self.assertEqual(found - set(MARKDOWN_READERS), {unknown})
 
     def test_the_scan_finds_new_readers(self):
         def reads(path, text):
