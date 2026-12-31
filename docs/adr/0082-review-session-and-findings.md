@@ -93,6 +93,10 @@ Source: the council's conditional-decisions review of 2026-12-16, read against t
 
 ## Status in omp
 
+Status: Partially implemented. Source checked at `3c41076973` on 2026-12-31: the finding schema, journal encoding and S4 fold exist; no production finding writer was found. ADR 0053 Slice C does not protect finding title/body fields.
+
+The amendment of 2026-12-31 below separates those facts and the retention questions. The following status entries are historical snapshots, not evidence that S4 is absent or that Slice C covers review findings.
+
 Status: S0 recorded (the owner's answers of 2026-12-12 are in this record). S1 landed as `2d8a6d3d14` (#992) on `origin/omp2` (branch commit `136895ba87`). S2 landed on 2026-12-14 in `7f354911df` (on `omp2` at `6b91b09186`); its open defaults O1 (disposition values `Undecided | Decided(accept|revise|publish)`) and O3 (`baseline` and `candidate` kept as fields checked against `target`) were accepted by the owner on 2026-12-14. S3 landed (below); S4 to S9 stay not started; B1 to B9 are answered (2026-12-12) and the follow-ups they name remain. The implementation gate is satisfied for S0 only. An implementation-readiness review (`egm-implementation-readiness`) must run on this amended ADR before any implementation; it has not run.
 - No `ReviewSession`, disposition, coverage or finding-source type exists in `crates/` or `extensions/` on `origin/omp2` at `98b29b390b` (searched for `ReviewSession`, `ReviewIR`, `ReviewCoverage`, `ReviewDisposition`; none found outside docs).
 - Existing and unconsumed: `crates/review/src/lib.rs` (`FindingPriority` :55, `FindingDetails` :89, `ReviewVerdict` :108; `crates/tools/src/review.rs` is a 9-line re-export). Existing and producing findings: `extensions/pr-review`.
@@ -862,3 +866,47 @@ The owner said "any questions use EGM for answers and take the decision." Three 
 - **F12, overlapping tests:** keep the tests and close the item, 3 to 0. One seat would drop the loop over all states in `a_rejection_reason_never_changes`, because the table test already denies those moves.
 
 One seat asks that the "Governing record" rule say "in journal order". No seat ran a test. Answered on 2026-12-27, after this council: the owner accepted the transition table as a whole, as built. His answer on a form whose preselection was "Leave it open": "Yes, accept it". The table is OWNER-CONFIRMED, and nothing of S4 waits for the owner.
+
+## Amendment (2026-12-31): finding text and evidence retention are separate contracts
+
+Source checked at `3c41076973`. This amendment records implementation boundaries, not a new storage decision or permission to implement S5 to S9. Earlier owner answers and architectural questions remain in force.
+
+### Existing schema and fold; absent production finding writer
+
+`Finding` already carries `FindingDetails` (`crates/review/src/finding.rs:228-247`). Its title and body are plain `Str` fields (`crates/review/src/lib.rs:109-124`), not protected evidence references.
+
+`FindingRecorded` embeds the whole finding (`crates/review/src/event.rs:66-78`). `encode_review` serializes that payload directly as JSON (`crates/journal/src/runlog.rs:648-670`); it does not seal the finding text.
+
+The S4 fold accepts and retains findings (`crates/review/src/fold.rs:310-353`). The driver has the validated `record` helper and the `sessions` read side (`crates/driver/src/adw/review.rs:27-55`). These are existing code, not proposed work.
+
+The source search across Rust and Python in `crates/` and `extensions/` found no production construction of `FindingRecorded` or caller of the driver review `record` helper. Constructors found were test fixtures; decoding and folding are not producers.
+
+That is the S6 wiring gap, not an absent schema or fold. Conversely, an absent production writer is not protection: the typed append path can already persist the whole finding in a journal.
+
+### Slice C does not establish protection for finding title/body
+
+ADR 0053 Slice C protects the ADW texts wired through its evidence-store path. It does not apply automatically to every free-text field of every journal kind, or to a future reviewer-result writer.
+
+Its `TextRef` contract names feedback, references, criterion ids and detail (`crates/journal/src/evidence.rs:1-110`). Settle text extraction and reference insertion are explicit (`crates/driver/src/adw/texts.rs:347-403`).
+
+Unrestricted finding titles and bodies can contain secrets or sensitive source text. Their presence in a typed finding does not make them bounded, redacted, encrypted, or expiring. They cannot be assumed protected by Slice C.
+
+Nor does Slice C establish secret checking: `TextCheck::Unchecked` is explicit, and no accepted scanner writes `Passed` (`crates/journal/src/evidence.rs:30-42`). Protected storage and a safe content contract are different claims.
+
+### Standalone journal GC is not evidence expiry
+
+The owner chose existing journal GC for S9 standalone review journals on 2026-12-25. That answer remains. It does not establish an evidence lifetime for unrestricted finding text retained in live journal records.
+
+`prune_abandoned` keeps the selected live chain (`crates/journal/src/gc.rs:478-519`). Blob GC derives roots and sweeps unreferenced content; the tests preserve rewindable media until pruning (`crates/journal/tests/gc.rs:184-281`). Neither is a finding-text expiry contract.
+
+Slice C expiry instead refuses evidence resolution at the retention limit, even while the bytes remain (`crates/driver/src/adw/evidence.rs:307-325`). Cleanup separately records expired references and deletion pending or completed (`crates/journal/src/cleanup.rs:1-15`).
+
+Thus keeping a review journal, pruning abandoned history, expiring an evidence reference and deleting its bytes are distinct operations. S9 GC alone does not provide the latter two for inline finding titles and bodies.
+
+### Architectural questions and ledger follow-up
+
+Still open: what content contract applies to finding title/body; who enforces it before persistence; how finding text relates to evidence storage and retention; and what a persisted finding means when its evidence expires. No answer is selected here.
+
+The S6 writer boundary and S9 location, ownership, lifetime and predecessor-order questions remain. This amendment neither chooses a payload change nor assigns findings independent evidence ownership. Existing lifecycle and publication decisions are unchanged.
+
+Ledger update (2026-12-31): `STATUS.md` row 0082 now distinguishes the existing schema/fold from the absent production writer and states that finding text is outside demonstrated Slice C protection. `TASKS.md` now records the finding-text contract and evidence-expiry semantics separately from standalone GC, while retaining S6 producer wiring and S9 storage questions as open.
