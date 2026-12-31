@@ -1059,7 +1059,7 @@ fn map_native_grep_fault(error: omp_grep::GrepError) -> grep::Fault {
 		omp_grep::GrepError::InvalidGlob { cause } | omp_grep::GrepError::Search { cause } => {
 			grep::Fault::Workspace { message: crate::fault(cause) }
 		},
-		omp_grep::GrepError::Walk { fault: message } => grep::Fault::Workspace { message },
+		omp_grep::GrepError::Walk { source } => grep_workspace_message(source),
 	}
 }
 fn strip_regex_error_prefix(message: &str) -> &str {
@@ -1669,6 +1669,76 @@ mod tests {
 		tool_url::{UrlResolver, docs::DocsResolver, vault::VaultResolver},
 		vault::{VaultPaths, VaultService},
 	};
+
+	#[test]
+	fn native_grep_walk_fault_renders_only_the_structured_cause() {
+		let source = omp_grep::WalkFailure::Scan {
+			path:   PathBuf::from("workspace/subdir"),
+			step:   Some("read directory"),
+			source: Some(io::Error::other("scan denied")),
+		};
+		let grep::Fault::Workspace { message } =
+			map_native_grep_fault(omp_grep::GrepError::Walk { source })
+		else {
+			panic!("expected workspace fault");
+		};
+		assert_eq!(
+			message.as_str(),
+			"native directory scan failed for workspace/subdir: read directory: scan denied"
+		);
+	}
+
+	#[test]
+	fn native_grep_boxed_faults_keep_cause_only_display() {
+		for error in [
+			omp_grep::GrepError::InvalidGlob {
+				cause: Box::new(io::Error::other("invalid glob cause")),
+			},
+			omp_grep::GrepError::Search { cause: Box::new(io::Error::other("search cause")) },
+		] {
+			let expected = match &error {
+				omp_grep::GrepError::InvalidGlob { cause } | omp_grep::GrepError::Search { cause } => {
+					cause.to_string()
+				},
+				_ => unreachable!(),
+			};
+			let grep::Fault::Workspace { message } = map_native_grep_fault(error) else {
+				panic!("expected workspace fault");
+			};
+			assert_eq!(message.as_str(), expected);
+		}
+		assert!(matches!(
+			map_native_grep_fault(omp_grep::GrepError::Timeout { timeout_ms: 0 }),
+			grep::Fault::TimedOut
+		));
+		assert!(matches!(
+			map_native_grep_fault(omp_grep::GrepError::Cancelled),
+			grep::Fault::Cancelled { .. }
+		));
+	}
+
+	#[test]
+	fn walk_stop_workspace_exposes_io_source_without_changing_display() {
+		use std::error::Error as _;
+
+		let io = io::Error::from_raw_os_error(13);
+		let expected = io.to_string();
+		let error = WalkStop::workspace(io);
+		assert_eq!(error.to_string(), expected);
+		let source = error.source().unwrap().downcast_ref::<io::Error>().unwrap();
+		assert_eq!(source.raw_os_error(), Some(13));
+		let outer = WalkError::Interrupted(error);
+		let source = outer.source().unwrap().downcast_ref::<WalkStop>().unwrap();
+		assert_eq!(
+			source
+				.source()
+				.unwrap()
+				.downcast_ref::<io::Error>()
+				.unwrap()
+				.raw_os_error(),
+			Some(13)
+		);
+	}
 
 	async fn connected_search_adapter(root: &Path) -> WorkspaceSearchAdapter {
 		let config = ServerConfig::new(root).expect("docserver config");

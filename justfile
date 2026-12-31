@@ -231,6 +231,22 @@ remote-plain-test pkg:
 remote-plain-test-features pkg features:
     NEXTEST_HIDE_PROGRESS_BAR=1 cargo nextest run -p {{ pkg }} --features {{ features }} --locked --no-fail-fast --status-level all --final-status-level all 2>&1 | cat
 
+# ADR 0078 S2: focused correctness checks, including the non-ignored benchmark harness tests.
+# Run with `just remote remote-test-shared-auth`; measurements remain opt-in below.
+[group('remote')]
+remote-test-shared-auth:
+    NEXTEST_HIDE_PROGRESS_BAR=1 cargo nextest run -p omp-driver --lib --locked -E 'test(shared_auth)' --no-tests=fail --no-fail-fast --status-level all --final-status-level all 2>&1 | cat
+    NEXTEST_HIDE_PROGRESS_BAR=1 cargo nextest run -p omp-driver --test it --locked -E 'test(child_stack_reuses_the_parent_catalog_and_authentication_objects)' --no-tests=fail --no-fail-fast --status-level all --final-status-level all 2>&1 | cat
+
+# ADR 0078 S2: full kernel/subagent measurements, fresh worker per sample. Use libtest,
+# not nextest: the orchestrator can run for hours. No live provider or real key is used.
+[group('remote')]
+remote-bench-shared-auth-full reps="9" children="1,4,16" profile="release":
+    case '{{ profile }}' in release|dev) ;; *) echo "profile must be release or dev" >&2; exit 2;; esac
+    command -v bwrap >/dev/null 2>&1 || (sudo -n apt-get update -qq && sudo -n apt-get install -y -qq bubblewrap)
+    echo "bench git sha: $(git rev-parse HEAD) (remote runner also applies the worktree patch)"
+    OMP_BENCH_REPS='{{ reps }}' OMP_BENCH_CHILDREN='{{ children }}' OMP_BENCH_PROFILE='{{ profile }}' OMP_BENCH_GIT_SHA=$(git rev-parse HEAD) cargo test --profile '{{ profile }}' -p omp-driver --lib --locked registry::shared_auth_full_bench::bench_orchestrator -- --ignored --exact --nocapture 2>&1 | cat
+
 # Run only the live REAPI gRPC tests (#[ignore]d) with --run-ignored only.
 # This recipe is called only by `remote-live-reapi`, which sets LIVE_REAPI_TESTS=1
 # so the runner preserves BUILDBUDDY_API_KEY for authentication.
