@@ -17,128 +17,135 @@ pub const FEEDBACK_NOT_KEPT: &str = "The feedback was not kept.";
 /// The `feedback` of a rejection by gates alone.
 pub const FEEDBACK_GATES: &str = "The gates that did not pass are in this record.";
 
-/// Why a run stopped or an attempt could not be decided. The `reason` of the
-/// record is [`Self::sentence`], without a name or a number.
-#[derive(
-	Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, strum::IntoStaticStr, strum::EnumIter,
-)]
-#[serde(rename_all = "kebab-case")]
-#[strum(serialize_all = "kebab-case")]
-pub enum StopCause {
-	/// Somebody cancelled the run.
-	Cancelled,
-	/// The graph cannot go on.
-	NoPhaseCanProceed,
-	/// The workflow says nothing about how to run the phase.
-	NoExecutionDetail,
-	/// The host does not start the phase.
-	CannotRun,
-	/// The host does not meet a requirement of the phase.
-	RequirementNotMet,
-	/// The sandbox or the host refused a command of the attempt.
-	CommandRefused,
-	/// The host of the phase failed.
-	HostFailed,
-	/// The journal does not show that a passed phase was isolated.
-	PassNotProven,
-	/// An interrupted attempt may have had effects.
-	EffectsUnknown,
-	/// The effects happened and no gate settled the attempt.
-	NotSettledFromEvidence,
-	/// An older omp wrote the reason as free text, and the rewrite command took
-	/// it out of the journal. The text does not say which of the others it was.
-	NotRecorded,
+// Keep the text beside each variant while retaining the public const getters.
+macro_rules! failure_vocabulary {
+	(
+		$(#[$meta:meta])*
+		pub enum $name:ident {
+			$($(#[$variant_meta:meta])* $variant:ident => ($sentence:literal, $guidance:literal),)*
+		}
+	) => {
+		failure_vocabulary! {
+			$(#[$meta])*
+			pub enum $name {
+				$($(#[$variant_meta])* $variant => $sentence,)*
+			}
+		}
+		impl $name {
+			/// What a person can do.
+			#[must_use]
+			pub const fn guidance(self) -> &'static str {
+				match self { $(Self::$variant => $guidance,)* }
+			}
+		}
+	};
+	(
+		$(#[$meta:meta])*
+		pub enum $name:ident {
+			$($(#[$variant_meta:meta])* $variant:ident => $sentence:literal,)*
+		}
+	) => {
+		$(#[$meta])*
+		pub enum $name { $($(#[$variant_meta])* $variant,)* }
+		impl $name {
+			/// The fixed sentence.
+			#[must_use]
+			pub const fn sentence(self) -> &'static str {
+				match self { $(Self::$variant => $sentence,)* }
+			}
+		}
+	};
 }
 
-impl StopCause {
-	/// The fixed sentence of the cause.
-	#[must_use]
-	pub const fn sentence(self) -> &'static str {
-		match self {
-			Self::Cancelled => "cancelled",
-			Self::NoPhaseCanProceed => "no phase can proceed",
-			Self::NoExecutionDetail => "a phase carries no execution detail",
-			Self::CannotRun => "a phase cannot run on this host",
-			Self::RequirementNotMet => "this host does not meet a requirement of a phase",
-			Self::CommandRefused => "a command of a phase was refused",
-			Self::HostFailed => "a phase failed in its host",
-			Self::PassNotProven => "a phase that passed is not shown to have been isolated",
-			Self::EffectsUnknown => {
-				"an attempt was dispatched and never settled; its effects are unknown"
-			},
-			Self::NotSettledFromEvidence => {
-				"an attempt was dispatched and never settled; its effects happened, but no gate \
-				 settled them"
-			},
-			Self::NotRecorded => "the reason of an older omp is no longer in this journal",
-		}
-	}
-
-	/// What a person can do.
-	#[must_use]
-	pub const fn guidance(self) -> &'static str {
-		match self {
-			Self::Cancelled => "Resume the run to go on.",
-			Self::NoPhaseCanProceed => "Check the inputs that the phases of the workflow declare.",
-			Self::NoExecutionDetail => "Declare how the phase runs in the workflow file.",
-			Self::CannotRun | Self::CommandRefused => {
-				"Look at what was refused, and at what the phase declares that it needs."
-			},
-			Self::RequirementNotMet => {
-				"Compare the `requires` of the phase with the sandbox settings of this machine."
-			},
-			Self::HostFailed => {
-				"Check the program, the network and the model of the phase, then resume."
-			},
-			Self::PassNotProven => "Start a new run: omp does not repeat that attempt.",
-			Self::EffectsUnknown | Self::NotSettledFromEvidence => {
-				"Look at what the attempt changed before you start a new run."
-			},
-			Self::NotRecorded => "Look at the attempts of the run.",
-		}
+failure_vocabulary! {
+	/// Why a run stopped or an attempt could not be decided. The `reason` of the
+	/// record is [`Self::sentence`], without a name or a number.
+	#[derive(
+		Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, strum::IntoStaticStr, strum::EnumIter,
+	)]
+	#[serde(rename_all = "kebab-case")]
+	#[strum(serialize_all = "kebab-case")]
+	pub enum StopCause {
+		/// Somebody cancelled the run.
+		Cancelled => ("cancelled", "Resume the run to go on."),
+		/// The graph cannot go on.
+		NoPhaseCanProceed => (
+			"no phase can proceed",
+			"Check the inputs that the phases of the workflow declare."
+		),
+		/// The workflow says nothing about how to run the phase.
+		NoExecutionDetail => (
+			"a phase carries no execution detail",
+			"Declare how the phase runs in the workflow file."
+		),
+		/// The host does not start the phase.
+		CannotRun => (
+			"a phase cannot run on this host",
+			"Look at what was refused, and at what the phase declares that it needs."
+		),
+		/// The host does not meet a requirement of the phase.
+		RequirementNotMet => (
+			"this host does not meet a requirement of a phase",
+			"Compare the `requires` of the phase with the sandbox settings of this machine."
+		),
+		/// The sandbox or the host refused a command of the attempt.
+		CommandRefused => (
+			"a command of a phase was refused",
+			"Look at what was refused, and at what the phase declares that it needs."
+		),
+		/// The host of the phase failed.
+		HostFailed => (
+			"a phase failed in its host",
+			"Check the program, the network and the model of the phase, then resume."
+		),
+		/// The journal does not show that a passed phase was isolated.
+		PassNotProven => (
+			"a phase that passed is not shown to have been isolated",
+			"Start a new run: omp does not repeat that attempt."
+		),
+		/// An interrupted attempt may have had effects.
+		EffectsUnknown => (
+			"an attempt was dispatched and never settled; its effects are unknown",
+			"Look at what the attempt changed before you start a new run."
+		),
+		/// The effects happened and no gate settled the attempt.
+		NotSettledFromEvidence => (
+			"an attempt was dispatched and never settled; its effects happened, but no gate \
+			 settled them",
+			"Look at what the attempt changed before you start a new run."
+		),
+		/// An older omp wrote the reason as free text, and the rewrite command took
+		/// it out of the journal. The text does not say which of the others it was.
+		NotRecorded => (
+			"the reason of an older omp is no longer in this journal",
+			"Look at the attempts of the run."
+		),
 	}
 }
 
-/// Why the host rejected an attempt with no judge and no reason code.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, strum::EnumIter)]
-#[serde(rename_all = "kebab-case")]
-pub enum HostCause {
-	/// The attempt was cancelled.
-	Cancelled,
-	/// The phase gave no result.
-	NoResult,
-	/// Nothing verified the phase.
-	NoEvidence,
-	/// The verification did not complete.
-	VerificationIncomplete,
-}
-
-impl HostCause {
-	/// The fixed sentence of the cause, which is also the correction.
-	#[must_use]
-	pub const fn sentence(self) -> &'static str {
-		match self {
-			Self::Cancelled => "cancelled",
-			Self::NoResult => "The delegated executor returned no text, so the phase has no result.",
-			Self::NoEvidence => {
-				"Phase has no verification evidence and does not declare accept_on_claim. Unverified \
-				 phases are rejected by default (ADR 0053 O1)."
-			},
-			Self::VerificationIncomplete => "INCONCLUSIVE: native verification did not complete.",
-		}
-	}
-
-	/// What a person can do.
-	#[must_use]
-	pub const fn guidance(self) -> &'static str {
-		match self {
-			Self::Cancelled => "Resume the run to go on.",
-			Self::NoResult => "Check the executor of the phase and its model.",
-			Self::NoEvidence => "Add a verification phase before this one.",
-			Self::VerificationIncomplete => {
-				"Run the declared checks by hand and see that their tools are installed."
-			},
-		}
+failure_vocabulary! {
+	/// Why the host rejected an attempt with no judge and no reason code.
+	#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, strum::EnumIter)]
+	#[serde(rename_all = "kebab-case")]
+	pub enum HostCause {
+		/// The attempt was cancelled.
+		Cancelled => ("cancelled", "Resume the run to go on."),
+		/// The phase gave no result.
+		NoResult => (
+			"The delegated executor returned no text, so the phase has no result.",
+			"Check the executor of the phase and its model."
+		),
+		/// Nothing verified the phase.
+		NoEvidence => (
+			"Phase has no verification evidence and does not declare accept_on_claim. Unverified \
+			 phases are rejected by default (ADR 0053 O1).",
+			"Add a verification phase before this one."
+		),
+		/// The verification did not complete.
+		VerificationIncomplete => (
+			"INCONCLUSIVE: native verification did not complete.",
+			"Run the declared checks by hand and see that their tools are installed."
+		),
 	}
 }
 
@@ -192,39 +199,76 @@ pub enum ExitFact {
 	Signal(i32),
 }
 
-/// What a person can do about a refusal. The host picks the value while it
-/// still knows which rule refused. No sentence advises to switch off a gate, a
-/// sandbox or a protection, or to approve something.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, strum::EnumIter)]
-#[serde(rename_all = "kebab-case")]
-pub enum Guidance {
-	/// The host is not in the allow-list.
-	NetworkHost,
-	/// The port is not in the allow-list.
-	NetworkPort,
-	/// Neither is.
-	NetworkHostAndPort,
-	/// The sandbox of this system is not installed or does not start.
-	InstallSandbox,
-	/// The sandbox settings are contradictory.
-	CorrectSandboxSettings,
-	/// The phase has to declare what it needs.
-	DeclareNeed,
-	/// The phase runs where omp has verified no isolation.
-	RunInOmpSandbox,
-	/// An extension host runs beside a phase that requires isolation.
-	DisableExtensions,
-	/// The external agent has no authorization for this text of the workflow.
-	ReviewExternalAgent,
-	/// The host does not meet a declared requirement.
-	CompareRequirement,
-	/// The phase left something in the repository.
-	ReviewRepository,
-	/// Texts of the run could not be deleted before a phase that omp does not
-	/// confine.
-	DeleteEvidence,
-	/// Nothing more is known.
-	ReviewCommand,
+failure_vocabulary! {
+	/// What a person can do about a refusal. The host picks the value while it
+	/// still knows which rule refused. No sentence advises to switch off a gate, a
+	/// sandbox or a protection, or to approve something.
+	#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, strum::EnumIter)]
+	#[serde(rename_all = "kebab-case")]
+	pub enum Guidance {
+		/// The host is not in the allow-list.
+		NetworkHost => "If the command needs this host, add it to sv_sandbox_allow_domains in your own \
+							 config.cfg.",
+		/// The port is not in the allow-list.
+		NetworkPort => "If the command needs this port, add it to sv_sandbox_allow_ports in your own \
+							 config.cfg.",
+		/// Neither is.
+		NetworkHostAndPort => "If the command needs this address, add the host to \
+									  sv_sandbox_allow_domains and the port to sv_sandbox_allow_ports in your \
+									  own config.cfg.",
+		/// The sandbox of this system is not installed or does not start.
+		InstallSandbox => "Check that the sandbox of this system is installed (Bubblewrap on Linux) \
+								 and starts.",
+		/// The sandbox settings are contradictory.
+		CorrectSandboxSettings => "Correct the sv_sandbox_* settings in your own config.cfg.",
+		/// The phase has to declare what it needs.
+		DeclareNeed => "Check whether the phase needs this, and declare it in the workflow file.",
+		/// The phase runs where omp has verified no isolation.
+		RunInOmpSandbox => "Let omp run the phase on this machine, where it can verify the isolation.",
+		/// An extension host runs beside a phase that requires isolation.
+		DisableExtensions => "Name the extensions in cl_disabled_extensions for this run: omp does not \
+									 confine their hosts together with the phase.",
+		/// The external agent has no authorization for this text of the workflow.
+		ReviewExternalAgent => "Read what the workflow lets the external agent do, or let omp run the \
+										phase itself.",
+		/// The host does not meet a declared requirement.
+		CompareRequirement => "Compare the `requires` of the phase with the sandbox settings of this \
+									  machine.",
+		/// The phase left something in the repository.
+		ReviewRepository => "Look at the commits and the git settings that the phase left.",
+		/// Texts of the run could not be deleted before a phase that omp does not
+		/// confine.
+		DeleteEvidence => "Read what omp reports at its start about the evidence of this run, use \
+								`omp adw evidence repair` or `purge` for it, then resume.",
+		/// Nothing more is known.
+		ReviewCommand => "Check whether the command of the phase needs this access.",
+	}
+}
+
+// Capability names are not the serialized names of Guidance.
+#[derive(strum::EnumString)]
+enum RefusalCapability {
+	#[strum(serialize = "network")]
+	Network,
+	#[strum(serialize = "sandbox")]
+	Sandbox,
+	#[strum(serialize = "workflow-grant")]
+	WorkflowGrant,
+	#[strum(serialize = "isolation")]
+	Isolation,
+	#[strum(serialize = "external-agent")]
+	ExternalAgent,
+	#[strum(
+		serialize = "write-scope",
+		serialize = "network-scope",
+		serialize = "approval-scope",
+		serialize = "posture"
+	)]
+	Requirement,
+	#[strum(serialize = "git")]
+	Git,
+	#[strum(serialize = "stored-evidence")]
+	StoredEvidence,
 }
 
 impl Guidance {
@@ -234,63 +278,16 @@ impl Guidance {
 		if refusal.key.is_some() {
 			return Self::DeclareNeed;
 		}
-		match refusal.capability.as_str() {
-			"network" => Self::NetworkHostAndPort,
-			"sandbox" => Self::InstallSandbox,
-			"workflow-grant" => Self::DeclareNeed,
-			"isolation" => Self::RunInOmpSandbox,
-			"external-agent" => Self::ReviewExternalAgent,
-			"write-scope" | "network-scope" | "approval-scope" | "posture" => Self::CompareRequirement,
-			"git" => Self::ReviewRepository,
-			"stored-evidence" => Self::DeleteEvidence,
-			_ => Self::ReviewCommand,
-		}
-	}
-
-	/// The fixed sentence.
-	#[must_use]
-	pub const fn sentence(self) -> &'static str {
-		match self {
-			Self::NetworkHost => {
-				"If the command needs this host, add it to sv_sandbox_allow_domains in your own \
-				 config.cfg."
-			},
-			Self::NetworkPort => {
-				"If the command needs this port, add it to sv_sandbox_allow_ports in your own \
-				 config.cfg."
-			},
-			Self::NetworkHostAndPort => {
-				"If the command needs this address, add the host to sv_sandbox_allow_domains and the \
-				 port to sv_sandbox_allow_ports in your own config.cfg."
-			},
-			Self::InstallSandbox => {
-				"Check that the sandbox of this system is installed (Bubblewrap on Linux) and starts."
-			},
-			Self::CorrectSandboxSettings => {
-				"Correct the sv_sandbox_* settings in your own config.cfg."
-			},
-			Self::DeclareNeed => {
-				"Check whether the phase needs this, and declare it in the workflow file."
-			},
-			Self::RunInOmpSandbox => {
-				"Let omp run the phase on this machine, where it can verify the isolation."
-			},
-			Self::DisableExtensions => {
-				"Name the extensions in cl_disabled_extensions for this run: omp does not confine \
-				 their hosts together with the phase."
-			},
-			Self::ReviewExternalAgent => {
-				"Read what the workflow lets the external agent do, or let omp run the phase itself."
-			},
-			Self::CompareRequirement => {
-				"Compare the `requires` of the phase with the sandbox settings of this machine."
-			},
-			Self::ReviewRepository => "Look at the commits and the git settings that the phase left.",
-			Self::DeleteEvidence => {
-				"Read what omp reports at its start about the evidence of this run, use `omp adw \
-				 evidence repair` or `purge` for it, then resume."
-			},
-			Self::ReviewCommand => "Check whether the command of the phase needs this access.",
+		match refusal.capability.parse::<RefusalCapability>() {
+			Ok(RefusalCapability::Network) => Self::NetworkHostAndPort,
+			Ok(RefusalCapability::Sandbox) => Self::InstallSandbox,
+			Ok(RefusalCapability::WorkflowGrant) => Self::DeclareNeed,
+			Ok(RefusalCapability::Isolation) => Self::RunInOmpSandbox,
+			Ok(RefusalCapability::ExternalAgent) => Self::ReviewExternalAgent,
+			Ok(RefusalCapability::Requirement) => Self::CompareRequirement,
+			Ok(RefusalCapability::Git) => Self::ReviewRepository,
+			Ok(RefusalCapability::StoredEvidence) => Self::DeleteEvidence,
+			Err(_) => Self::ReviewCommand,
 		}
 	}
 }

@@ -11,7 +11,6 @@ use std::path::Path;
 use omp_core::{Str, hash32::Hasher};
 use omp_review::ReviewEvent;
 use serde::{Deserialize, Serialize};
-use strum::IntoStaticStr;
 use thiserror::Error;
 
 use crate::{

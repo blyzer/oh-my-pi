@@ -83,9 +83,10 @@ pub fn failure(records: &[RunRecord], index: usize, view: &EvidenceView) -> Vec<
 				matches!(later, RunRecord::Dispatch(next) if next.phase == settle.phase && next.attempt > settle.attempt)
 			});
 			let status = match settle.status {
-				SettleStatus::Failed => "failed",
-				SettleStatus::Accepted | SettleStatus::Rejected => "rejected",
+				SettleStatus::Failed => SettleStatus::Failed,
+				SettleStatus::Accepted | SettleStatus::Rejected => SettleStatus::Rejected,
 			};
+			let status = <&str>::from(status);
 			lines.push(format!(
 				"run {}, phase `{}`, attempt {} of {allowed}: {status}{}",
 				view.run,
@@ -215,11 +216,7 @@ fn facts_lines(
 				.gates
 				.iter()
 				.map(|gate| {
-					let result = match gate.result {
-						GateFactResult::Failed => "failed",
-						GateFactResult::Inconclusive => "inconclusive",
-						GateFactResult::NotEvaluable(_) => "not-evaluable",
-					};
+					let result = <&str>::from(gate.result);
 					if gate.id.is_empty() {
 						format!("the policy ({result})")
 					} else {
@@ -228,17 +225,24 @@ fn facts_lines(
 				})
 				.collect();
 			lines.push(format!("  gates that did not pass: {}", gates.join(", ")));
-			lines.push(match facts.gates[0].result {
-				GateFactResult::Failed => {
-					"  what to do: Run the failed checks by hand and correct what they find.".to_owned()
-				},
-				GateFactResult::Inconclusive => {
-					"  what to do: Run the checks by hand and see why they give no answer.".to_owned()
-				},
-				GateFactResult::NotEvaluable(_) => {
-					"  what to do: Correct the verification policy of the project.".to_owned()
-				},
-			});
+			#[derive(strum::IntoStaticStr)]
+			enum GateAdvice {
+				#[strum(serialize = "  what to do: Run the failed checks by hand and correct what \
+				                     they find.")]
+				Failed,
+				#[strum(
+					serialize = "  what to do: Run the checks by hand and see why they give no answer."
+				)]
+				Inconclusive,
+				#[strum(serialize = "  what to do: Correct the verification policy of the project.")]
+				NotEvaluable,
+			}
+			let advice = match facts.gates[0].result {
+				GateFactResult::Failed => GateAdvice::Failed,
+				GateFactResult::Inconclusive => GateAdvice::Inconclusive,
+				GateFactResult::NotEvaluable(_) => GateAdvice::NotEvaluable,
+			};
+			lines.push(<&str>::from(advice).to_owned());
 		}
 		if let Some(program) = &facts.program {
 			let end = match facts.exit {
@@ -293,17 +297,33 @@ fn reason_guidance(code: &str) -> &'static str {
 	else {
 		return "Use the omp that wrote this run.";
 	};
-	match reason {
-		SettleReason::EvidenceUncomputable => "Check that the files of the phase can be read.",
-		SettleReason::Unverified => "Add a verification phase or criteria for this phase.",
-		SettleReason::IndependenceRequired => "Give the judge another model than the producer.",
-		SettleReason::VerdictUnparseable => {
-			"Check that the model of the judge answers with one JSON object."
-		},
-		SettleReason::AcceptNotCounted => "Look at the declared criteria that the judge left open.",
-		SettleReason::ReviewerFloor => "Look at the findings of the reviewers that block.",
-		SettleReason::JudgeExcluded => "Choose a judge that did not take part in the work.",
+	#[derive(strum::IntoStaticStr)]
+	enum ReasonAdvice {
+		#[strum(serialize = "Check that the files of the phase can be read.")]
+		EvidenceUncomputable,
+		#[strum(serialize = "Add a verification phase or criteria for this phase.")]
+		Unverified,
+		#[strum(serialize = "Give the judge another model than the producer.")]
+		IndependenceRequired,
+		#[strum(serialize = "Check that the model of the judge answers with one JSON object.")]
+		VerdictUnparseable,
+		#[strum(serialize = "Look at the declared criteria that the judge left open.")]
+		AcceptNotCounted,
+		#[strum(serialize = "Look at the findings of the reviewers that block.")]
+		ReviewerFloor,
+		#[strum(serialize = "Choose a judge that did not take part in the work.")]
+		JudgeExcluded,
 	}
+	let advice = match reason {
+		SettleReason::EvidenceUncomputable => ReasonAdvice::EvidenceUncomputable,
+		SettleReason::Unverified => ReasonAdvice::Unverified,
+		SettleReason::IndependenceRequired => ReasonAdvice::IndependenceRequired,
+		SettleReason::VerdictUnparseable => ReasonAdvice::VerdictUnparseable,
+		SettleReason::AcceptNotCounted => ReasonAdvice::AcceptNotCounted,
+		SettleReason::ReviewerFloor => ReasonAdvice::ReviewerFloor,
+		SettleReason::JudgeExcluded => ReasonAdvice::JudgeExcluded,
+	};
+	advice.into()
 }
 
 /// What the encryption of a stored text does not prevent.
@@ -321,12 +341,24 @@ fn evidence_lines(
 ) {
 	let mut stored = false;
 	for text in texts {
+		#[derive(strum::IntoStaticStr)]
+		enum EvidenceKind {
+			#[strum(serialize = "feedback")]
+			Feedback,
+			#[strum(serialize = "unresolved reference")]
+			Reference,
+			#[strum(serialize = "undeclared criterion")]
+			CriterionId,
+			#[strum(serialize = "detail")]
+			Detail,
+		}
 		let kind = match text.kind {
-			TextKind::Feedback => "feedback",
-			TextKind::Reference => "unresolved reference",
-			TextKind::CriterionId => "undeclared criterion",
-			TextKind::Detail => "detail",
+			TextKind::Feedback => EvidenceKind::Feedback,
+			TextKind::Reference => EvidenceKind::Reference,
+			TextKind::CriterionId => EvidenceKind::CriterionId,
+			TextKind::Detail => EvidenceKind::Detail,
 		};
+		let kind = <&str>::from(kind);
 		let state = match text.state {
 			TextState::Stored { .. } if view.expired => "expired".to_owned(),
 			TextState::Stored { .. } => {
@@ -398,24 +430,35 @@ fn confinement_lines(open: &PhaseDispatch, lines: &mut Vec<String>) {
 		name(&open.phase),
 		open.attempt
 	));
+	#[derive(strum::IntoStaticStr)]
+	enum ConfinementAdvice {
+		#[strum(serialize = "Declare `requires.network` (\"scoped\" or \"disabled\") for that \
+		                     phase in the workflow file. `requires.write` alone does not suffice, \
+		                     because web search and reads of addresses stay outside the sandbox. \
+		                     The phase then runs without them and without MCP servers, language \
+		                     and debug servers, direnv, the browser, subagents and Python cells. \
+		                     An extension host stays outside the sandbox with any declaration.")]
+		DeclareNetwork,
+		#[strum(serialize = "Let omp run that phase on this machine, without `executor` and \
+		                     without a remote runner.")]
+		RunLocally,
+		#[strum(
+			serialize = "Check that the sandbox of this machine is on and starts (sv_sandbox_mode)."
+		)]
+		CheckSandbox,
+		#[strum(serialize = "Start a new run: the record of an older omp does not show how the \
+		                     phase was confined.")]
+		StartNewRun,
+	}
 	let advice = match open.confinement {
-		Some(Confinement::PartlyConfined) => {
-			"Declare `requires.network` (\"scoped\" or \"disabled\") for that phase in the workflow \
-			 file. `requires.write` alone does not suffice, because web search and reads of addresses \
-			 stay outside the sandbox. The phase then runs without them and without MCP servers, \
-			 language and debug servers, direnv, the browser, subagents and Python cells. An \
-			 extension host stays outside the sandbox with any declaration."
-		},
+		Some(Confinement::PartlyConfined) => ConfinementAdvice::DeclareNetwork,
 		Some(Confinement::UnverifiedExternal | Confinement::IndependentlyConfined) => {
-			"Let omp run that phase on this machine, without `executor` and without a remote runner."
+			ConfinementAdvice::RunLocally
 		},
-		Some(Confinement::Unconfined) => {
-			"Check that the sandbox of this machine is on and starts (sv_sandbox_mode)."
-		},
-		Some(Confinement::OmpConfined) | None => {
-			"Start a new run: the record of an older omp does not show how the phase was confined."
-		},
+		Some(Confinement::Unconfined) => ConfinementAdvice::CheckSandbox,
+		Some(Confinement::OmpConfined) | None => ConfinementAdvice::StartNewRun,
 	};
+	let advice = <&str>::from(advice);
 	lines.push(format!("  to keep feedback: {advice}"));
 	if open
 		.unconfined_programs
@@ -442,13 +485,28 @@ fn shell_word(text: &str) -> String {
 /// Why a text was not stored, for a reader.
 #[must_use]
 pub const fn not_stored(cause: NotStored) -> &'static str {
-	match cause {
-		NotStored::NoKey => "the credential store of this system gave no key",
-		NotStored::NotConfined => "a phase of the run was not wholly confined by omp",
-		NotStored::NoRetentionRecord => "the run has no valid retention record",
-		NotStored::Expired => "the limit of the run had passed",
-		NotStored::PutFailed => "the store could not be written",
+	#[derive(strum::IntoStaticStr)]
+	#[strum(const_into_str)]
+	enum StorageReason {
+		#[strum(serialize = "the credential store of this system gave no key")]
+		NoKey,
+		#[strum(serialize = "a phase of the run was not wholly confined by omp")]
+		NotConfined,
+		#[strum(serialize = "the run has no valid retention record")]
+		NoRetentionRecord,
+		#[strum(serialize = "the limit of the run had passed")]
+		Expired,
+		#[strum(serialize = "the store could not be written")]
+		PutFailed,
 	}
+	let reason = match cause {
+		NotStored::NoKey => StorageReason::NoKey,
+		NotStored::NotConfined => StorageReason::NotConfined,
+		NotStored::NoRetentionRecord => StorageReason::NoRetentionRecord,
+		NotStored::Expired => StorageReason::Expired,
+		NotStored::PutFailed => StorageReason::PutFailed,
+	};
+	reason.into_str()
 }
 
 #[cfg(test)]
@@ -457,6 +515,68 @@ mod tests {
 
 	use super::*;
 	use crate::failure::{FailureFacts, GateFact, GateFactResult, HostCause, StopCause};
+
+	#[test]
+	fn diagnostic_reason_text_is_stable() {
+		for (code, expected) in [
+			("evidence-uncomputable", "Check that the files of the phase can be read."),
+			("unverified", "Add a verification phase or criteria for this phase."),
+			("independence-required", "Give the judge another model than the producer."),
+			("verdict-unparseable", "Check that the model of the judge answers with one JSON object."),
+			("accept-not-counted", "Look at the declared criteria that the judge left open."),
+			("reviewer-floor", "Look at the findings of the reviewers that block."),
+			("judge-excluded", "Choose a judge that did not take part in the work."),
+			("future-reason", "Use the omp that wrote this run."),
+		] {
+			assert_eq!(reason_guidance(code), expected);
+		}
+	}
+
+	#[test]
+	fn diagnostic_storage_text_is_stable_and_const() {
+		const NO_KEY: &str = not_stored(NotStored::NoKey);
+		assert_eq!(NO_KEY, "the credential store of this system gave no key");
+		for (cause, expected) in [
+			(NotStored::NotConfined, "a phase of the run was not wholly confined by omp"),
+			(NotStored::NoRetentionRecord, "the run has no valid retention record"),
+			(NotStored::Expired, "the limit of the run had passed"),
+			(NotStored::PutFailed, "the store could not be written"),
+		] {
+			assert_eq!(not_stored(cause), expected);
+		}
+	}
+
+	#[test]
+	fn diagnostic_gate_text_is_stable() {
+		for (result, label, advice) in [
+			(
+				GateFactResult::Failed,
+				"failed",
+				"Run the failed checks by hand and correct what they find.",
+			),
+			(
+				GateFactResult::Inconclusive,
+				"inconclusive",
+				"Run the checks by hand and see why they give no answer.",
+			),
+			(
+				GateFactResult::NotEvaluable(crate::failure::NotEvaluable::NoRequiredChecks),
+				"not-evaluable",
+				"Correct the verification policy of the project.",
+			),
+		] {
+			let facts = FailureFacts {
+				gates: vec![GateFact { id: Str::new_static("gate"), result }],
+				..FailureFacts::default()
+			};
+			let mut lines = Vec::new();
+			facts_lines(Some(&facts), None, &mut lines);
+			assert_eq!(lines, [
+				format!("  gates that did not pass: `gate` ({label})"),
+				format!("  what to do: {advice}"),
+			]);
+		}
+	}
 
 	/// ADR 0053 D6-G13 item 11: a name of the project cannot begin a line, for
 	/// example one that a CI system obeys, and no text of an old record is

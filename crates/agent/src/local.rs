@@ -15,7 +15,7 @@ use omp_session::{
 };
 use omp_tool::RegistryError;
 use serde_json::value::RawValue;
-use strum::IntoStaticStr;
+use strum::{EnumProperty, IntoStaticStr};
 
 use crate::{
 	Inference, Kernel, KernelError, KernelEvent, RunControl, TurnOutcome, TurnStop,
@@ -35,12 +35,14 @@ pub const LOCAL_INPUT_PROP: &str = "local-input";
 pub const LOCAL_CONTEXT_INCLUDED: &str = "included";
 
 /// Closed user-local executor roster.
-#[derive(Clone, Copy, Debug, Eq, IntoStaticStr, PartialEq)]
+#[derive(Clone, Copy, Debug, EnumProperty, Eq, IntoStaticStr, PartialEq)]
 #[strum(serialize_all = "snake_case")]
 pub enum LocalRunKind {
 	/// `!` — the stateful in-process Bash interpreter.
+	#[strum(props(input = "command"))]
 	Bash,
 	/// `$` — the persistent Python eval kernel.
+	#[strum(props(input = "code", language = "py"))]
 	Eval,
 }
 
@@ -57,16 +59,16 @@ pub struct LocalRun {
 
 impl LocalRun {
 	fn args(&self) -> Box<RawValue> {
-		match self.kind {
-			LocalRunKind::Bash => serde_json::value::to_raw_value(&serde_json::json!({
-				"command": self.input.as_str(),
-			})),
-			LocalRunKind::Eval => serde_json::value::to_raw_value(&serde_json::json!({
-				"language": "py",
-				"code": self.input.as_str(),
-			})),
+		let input_key = self
+			.kind
+			.get_str("input")
+			.expect("every local executor defines an input key");
+		let mut args = serde_json::json!({});
+		if let Some(language) = self.kind.get_str("language") {
+			args["language"] = serde_json::json!(language);
 		}
-		.expect("local arguments are JSON literals")
+		args[input_key] = serde_json::json!(self.input.as_str());
+		serde_json::value::to_raw_value(&args).expect("local arguments are JSON literals")
 	}
 }
 
@@ -121,10 +123,7 @@ impl<C: Inference> Kernel<C> {
 			event,
 			reason: Str::new_static("input hook returned malformed effective execution arguments"),
 		};
-		let text = match run.kind {
-			LocalRunKind::Bash => "command",
-			LocalRunKind::Eval => "code",
-		};
+		let text = run.kind.get_str("input").expect("every local executor defines an input key");
 		let input = effective[text].as_str().ok_or_else(refused)?;
 		let exclude = effective["exclude_from_context"]
 			.as_bool()
@@ -266,5 +265,23 @@ impl<C: Inference> Kernel<C> {
 		};
 		self.events.publish(KernelEvent::TurnEnded { stop });
 		dispatched.map(|_| outcome(stop, String::new(), 0, 0))
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn local_run_names_and_argument_wire_format_are_stable() {
+		for (kind, name, expected) in [
+			(LocalRunKind::Bash, "bash", r#"{"command":"say \"hi\"\nλ"}"#),
+			(LocalRunKind::Eval, "eval", r#"{"language":"py","code":"say \"hi\"\nλ"}"#),
+		] {
+			let actual_name: &'static str = kind.into();
+			assert_eq!(actual_name, name);
+			let run = LocalRun { kind, input: Str::new_static("say \"hi\"\nλ"), exclude: false };
+			assert_eq!(run.args().get(), expected, "{kind:?}");
+		}
 	}
 }
