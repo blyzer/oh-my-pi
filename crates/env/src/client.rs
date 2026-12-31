@@ -869,6 +869,86 @@ pub enum ProcessAttachmentEvent {
 	State(ProcessStateEvent),
 }
 
+/// Parameters for [`EnvClient::tail_output`]: one named-process generation,
+/// with the bytes of history read before live output (ADR 0066 D3).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct TailOutput {
+	/// The named process.
+	pub name:          Str,
+	/// The generation the output belongs to.
+	pub generation:    u64,
+	/// Upper bound on the history read before live output; clamped to 1..=64
+	/// KiB.
+	pub history_bytes: u64,
+}
+
+/// One event of an [`OutputTail`], in delivery order.
+#[derive(Clone, Debug)]
+pub enum OutputTailEvent {
+	/// The history read once before live output. `offset` is the byte the
+	/// history starts at; `aligned_at_start` is true only when that is offset 0.
+	History {
+		/// Absolute log offset of `data`.
+		offset:           u64,
+		/// The history bytes.
+		data:             bytes::Bytes,
+		/// Whether `data` starts at the log's first byte.
+		aligned_at_start: bool,
+	},
+	/// Live output at its absolute log offset.
+	Output {
+		/// Absolute log offset of `data`.
+		offset: u64,
+		/// The output bytes.
+		data:   bytes::Bytes,
+	},
+	/// A lifecycle transition of the process.
+	State(ProcessStateEvent),
+}
+
+/// A named-process output tail: history, then live output. Dropping it cancels
+/// its live attachment.
+#[derive(Debug)]
+pub struct OutputTail {
+	/// The live attachment; `None` only after drop.
+	live:    Option<ProcessAttachment>,
+	/// The history event, delivered once before live output.
+	pending: Option<OutputTailEvent>,
+}
+
+/// Largest history read before live output (ADR 0066 D3).
+const MAX_TAIL_HISTORY_BYTES: u64 = 64 * 1024;
+
+impl OutputTail {
+	/// Waits for the next tail event.
+	pub async fn next_event(&mut self) -> Result<Option<OutputTailEvent>, ClientError> {
+		if let Some(history) = self.pending.take() {
+			return Ok(Some(history));
+		}
+		let Some(live) = self.live.as_mut() else {
+			return Ok(None);
+		};
+		match live.next_event().await? {
+			Some(ProcessAttachmentEvent::Output(output)) => {
+				Ok(Some(OutputTailEvent::Output { offset: output.log_offset, data: output.data }))
+			},
+			Some(ProcessAttachmentEvent::State(state)) => Ok(Some(OutputTailEvent::State(state))),
+			Some(ProcessAttachmentEvent::Attached(_)) => {
+				Err(ClientError::UnexpectedResponse { expected: "process output or state" })
+			},
+			None => Ok(None),
+		}
+	}
+}
+
+impl Drop for OutputTail {
+	fn drop(&mut self) {
+		if let Some(live) = self.live.take() {
+			live.cancel();
+		}
+	}
+}
+
 /// A streaming blob download.
 ///
 /// Unlike a detached raw request stream, dropping an incomplete blob download
@@ -2572,6 +2652,89 @@ impl EnvClient {
 			.open(client_frame::Body::AttachOutput(request), None)
 			.await?;
 		Ok(ProcessAttachment { stream })
+	}
+
+	/// Tails one named-process generation: live output first, then capped
+	/// history (ADR 0066 D3).
+	pub async fn tail_output(&self, request: TailOutput) -> Result<OutputTail, ClientError> {
+		let name = request.name.to_string();
+		let history_bytes = request.history_bytes.clamp(1, MAX_TAIL_HISTORY_BYTES);
+		let mut live = self
+			.attach_output(AttachOutput {
+				name: name.clone(),
+				generation: request.generation,
+				after_sequence: u64::MAX,
+				max_bytes: 1,
+				..AttachOutput::default()
+			})
+			.await?;
+		let attached = match live.next_event().await {
+			Ok(Some(ProcessAttachmentEvent::Attached(attached))) => attached,
+			Ok(_) => {
+				live.cancel();
+				return Err(ClientError::UnexpectedResponse { expected: "OutputAttached" });
+			},
+			Err(error) => {
+				live.cancel();
+				return Err(error);
+			},
+		};
+		let start = attached.log_start_offset;
+		let end = attached.log_end_offset;
+		let from = start.max(end.saturating_sub(history_bytes));
+		let cursor = if from > start { from - 1 } else { from };
+		let pending = if end == cursor {
+			None
+		} else {
+			match self
+				.read_tail_history(&name, request.generation, cursor, end - cursor)
+				.await
+			{
+				Ok(data) => Some(OutputTailEvent::History {
+					offset: cursor,
+					data,
+					aligned_at_start: cursor == 0,
+				}),
+				Err(error) => {
+					live.cancel();
+					return Err(error);
+				},
+			}
+		};
+		Ok(OutputTail { live: Some(live), pending })
+	}
+
+	/// Reads the bounded history from `after_sequence` until its state frame,
+	/// then cancels the attachment.
+	async fn read_tail_history(
+		&self,
+		name: &str,
+		generation: u64,
+		after_sequence: u64,
+		max_bytes: u64,
+	) -> Result<Bytes, ClientError> {
+		let mut history = self
+			.attach_output(AttachOutput {
+				name: name.to_owned(),
+				generation,
+				after_sequence,
+				max_bytes,
+				..AttachOutput::default()
+			})
+			.await?;
+		let mut data = BytesMut::new();
+		loop {
+			match history.next_event().await {
+				Ok(Some(ProcessAttachmentEvent::Output(output))) => {
+					data.extend_from_slice(&output.data);
+				},
+				Ok(Some(ProcessAttachmentEvent::Attached(_))) => {},
+				Ok(None | Some(ProcessAttachmentEvent::State(_))) => break,
+				Err(error) => return Err(error),
+			}
+		}
+		history.cancel();
+		Ok(data.freeze())
 	}
 
 	/// Sends bytes or EOF to one generation of a server-owned named process.

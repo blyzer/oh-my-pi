@@ -27,6 +27,7 @@ mod debug;
 /// Production `UiControlOwner`: extension `omp.ui.*` requests as chat dialogs.
 pub mod extension_ui;
 mod extensions;
+mod job_output;
 mod mcp;
 pub use mcp::mcp_config_paths;
 mod misc;
@@ -533,6 +534,13 @@ impl Services for AppServices {
 
 	fn dump_raw_sse(&self) -> ServiceResult<PathBuf> {
 		debug::dump_raw_sse(&self.state)
+	}
+
+	fn job_output(
+		&self,
+		target: omp_chat::overlays::services::JobOutputTarget,
+	) -> ServiceResult<omp_chat::overlays::services::JobOutputFeed> {
+		Ok(job_output::start(&self.state.runtime, self.state.env.clone(), target))
 	}
 
 	fn branch_change_request(

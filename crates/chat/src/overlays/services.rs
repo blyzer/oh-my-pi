@@ -9,6 +9,7 @@
 //! on those engines. Every method has a default that reports the feature
 //! as unavailable, so a headless or test host needs no implementation.
 
+use parking_lot::Mutex;
 use std::{path::PathBuf, sync::Arc, time::Duration};
 
 use flume::{Receiver, Sender};
@@ -16,6 +17,7 @@ use omp_core::Str;
 use thiserror::Error;
 
 use crate::history::HistoryEntry;
+use crate::overlays::job_output::OutputWindow;
 
 /// Why a service request could not be served.
 #[derive(Clone, Debug, Error, Eq, PartialEq)]
@@ -1241,6 +1243,24 @@ impl Mutations for NoMutations {
 /// Application-supplied read feeds for commands and dashboards. Every
 /// method defaults to [`ServiceError::Unavailable`]. Mutations live on
 /// [`Mutations`], which only the controller holds.
+/// Target of a job output feed: a named process by name and generation.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct JobOutputTarget {
+	/// The named process's name.
+	pub name: Str,
+	/// The named process's generation counter.
+	pub generation: u64,
+}
+
+/// A live feed of a job's newest output line plus a cancel handle.
+#[derive(Debug)]
+pub struct JobOutputFeed {
+	/// The shared output window, updated by the application's tail task.
+	pub window: Arc<Mutex<OutputWindow>>,
+	/// The application drops this to stop tailing.
+	pub cancel: flume::Sender<()>,
+}
+
 pub trait Services: Send + Sync {
 	/// Runtime choice rosters for the curated settings selector.
 	fn settings_inventory(&self) -> ServiceResult<SettingsInventory> {
@@ -1585,6 +1605,15 @@ pub trait Services: Send + Sync {
 		_branch: &str,
 	) -> ServiceResult<Pending<Option<crate::status_band::PullRequest>>> {
 		Err(ServiceError::Unavailable { feed: "change request" })
+	}
+
+	/// The newest output line of a named shell job (ADR 0066 D4).
+	///
+	/// Returns `Unavailable` when the host has not wired job output. The
+	/// returned feed's `cancel` handle stops the application's tail task;
+	/// dropping it has the same effect.
+	fn job_output(&self, _target: JobOutputTarget) -> ServiceResult<JobOutputFeed> {
+		Err(ServiceError::Unavailable { feed: "job output" })
 	}
 }
 
