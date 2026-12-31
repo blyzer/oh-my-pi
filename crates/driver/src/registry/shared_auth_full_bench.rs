@@ -434,9 +434,50 @@ fn request_turn(body: &Json) -> (bool, Option<usize>) {
 	(parent, (!parent).then(|| child_index(&text)).flatten())
 }
 
+/// Extract the last user message text for diagnostics.
+fn request_turn_debug_text(body: &Json) -> String {
+	body["messages"]
+		.as_array()
+		.and_then(|messages| {
+			messages
+				.iter()
+				.rev()
+				.find(|message| message["role"] == "user")
+		})
+		.and_then(|message| {
+			let content = &message["content"];
+			content.as_str().map(str::to_owned).or_else(|| {
+				content.as_array().map(|parts| {
+					parts
+						.iter()
+						.filter_map(|part| part["text"].as_str())
+						.collect::<Vec<_>>()
+						.join("\n")
+				})
+			})
+		})
+		.unwrap_or_default()
+		.chars()
+		.take(200)
+		.collect()
+}
+
 async fn chat(stream: &mut TcpStream, mock: &Mock, request: &Request) -> std::io::Result<()> {
 	let body: Json = serde_json::from_slice(&request.body)?;
 	let (from_parent, child) = request_turn(&body);
+	if !from_parent && child.is_none() {
+		let tool_names: Vec<_> = body["tools"]
+			.as_array()
+			.map(|tools| {
+				tools
+					.iter()
+					.filter_map(|tool| tool["function"]["name"].as_str())
+					.collect()
+			})
+			.unwrap_or_default();
+		let text = request_turn_debug_text(&body);
+		eprintln!("UNRECOGNIZED REQUEST tools={tool_names:?} last_user={text:?}");
+	}
 	let first_parent_request =
 		from_parent && mock.parent_requests.fetch_add(1, Ordering::SeqCst) == 0;
 	let events = if first_parent_request {
