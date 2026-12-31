@@ -411,40 +411,14 @@ fn request_turn(body: &Json) -> (bool, Option<usize>) {
 	let Some(tools) = body["tools"].as_array().filter(|tools| !tools.is_empty()) else {
 		return (false, None);
 	};
-	let Some(message) = body["messages"].as_array().and_then(|messages| {
-		messages
-			.iter()
-			.rev()
-			.find(|message| message["role"] == "user")
-	}) else {
+	let Some(texts) = body["messages"]
+		.as_array()
+		.and_then(|messages| Some(messages.iter().filter(|message| message["role"] == "user")))
+	else {
 		return (false, None);
 	};
-	let content = &message["content"];
-	let text = content.as_str().map(str::to_owned).unwrap_or_else(|| {
-		content.as_array().map_or_else(String::new, |parts| {
-			parts
-				.iter()
-				.filter_map(|part| part["text"].as_str())
-				.collect::<Vec<_>>()
-				.join("\n")
-		})
-	});
-	let parent =
-		text.contains(PARENT_MARKER) && tools.iter().any(|tool| tool["function"]["name"] == "task");
-	(parent, (!parent).then(|| child_index(&text)).flatten())
-}
-
-/// Extract the last user message text for diagnostics.
-fn request_turn_debug_text(body: &Json) -> String {
-	body["messages"]
-		.as_array()
-		.and_then(|messages| {
-			messages
-				.iter()
-				.rev()
-				.find(|message| message["role"] == "user")
-		})
-		.and_then(|message| {
+	let text: String = texts
+		.filter_map(|message| {
 			let content = &message["content"];
 			content.as_str().map(str::to_owned).or_else(|| {
 				content.as_array().map(|parts| {
@@ -456,10 +430,10 @@ fn request_turn_debug_text(body: &Json) -> String {
 				})
 			})
 		})
-		.unwrap_or_default()
-		.chars()
-		.take(200)
-		.collect()
+		.collect();
+	let parent =
+		text.contains(PARENT_MARKER) && tools.iter().any(|tool| tool["function"]["name"] == "task");
+	(parent, (!parent).then(|| child_index(&text)).flatten())
 }
 
 async fn chat(stream: &mut TcpStream, mock: &Mock, request: &Request) -> std::io::Result<()> {
@@ -475,8 +449,31 @@ async fn chat(stream: &mut TcpStream, mock: &Mock, request: &Request) -> std::io
 					.collect()
 			})
 			.unwrap_or_default();
-		let text = request_turn_debug_text(&body);
-		eprintln!("UNRECOGNIZED REQUEST tools={tool_names:?} last_user={text:?}");
+		let user_texts: Vec<String> = body["messages"]
+			.as_array()
+			.map(|messages| {
+				messages
+					.iter()
+					.filter_map(|m| {
+						if m["role"] == "user" {
+							let c = &m["content"];
+							c.as_str().map(str::to_owned).or_else(|| {
+								c.as_array().map(|parts| {
+									parts
+										.iter()
+										.filter_map(|p| p["text"].as_str())
+										.collect::<Vec<_>>()
+										.join("\n")
+								})
+							})
+						} else {
+							None
+						}
+					})
+					.collect()
+			})
+			.unwrap_or_default();
+		eprintln!("DEBUG REQUEST tools={tool_names:?} user_texts={user_texts:?}");
 	}
 	let first_parent_request =
 		from_parent && mock.parent_requests.fetch_add(1, Ordering::SeqCst) == 0;
@@ -800,7 +797,7 @@ async fn measure(shared_on: bool, children: usize, scratch: &Path) -> Json {
 	let turn_ms = turn_started.elapsed().as_secs_f64() * 1000.0;
 	let turn_note = match &turn {
 		Ok(outcome) => format!("stop={:?}", outcome.stop),
-		Err(error) => format!("error: {error}"),
+		Err(_) => "error".to_owned(),
 	};
 
 	let seen = timeout(Duration::from_secs(90), async {
