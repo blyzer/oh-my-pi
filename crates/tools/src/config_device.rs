@@ -492,7 +492,9 @@ fn protocol_issue(message: Str) -> ArgIssue {
 mod tests {
 	use std::sync::Arc;
 
-	use omp_con::{Ctx, DumpOptions, DynamicVarSpec, Kv, Origin, SetSource, Value, VarFlags};
+	use omp_con::{
+		Ctx, DumpOptions, DynamicVarSpec, Kv, Origin, SetSource, Value, VarFlags, WriteProvenance,
+	};
 	use omp_core::{Str, sf};
 
 	use super::{Fault, WriteFault, render, render_with};
@@ -868,6 +870,90 @@ mod tests {
 		let refused = device.set_over(&["cl_test_device"], "cl_test_device", "maybe");
 		assert!(matches!(refused, Err(WriteFault::Refused { .. })), "{refused:?}");
 		assert_eq!(ctx.value("cl_test_device").expect("unchanged"), Value::Bool(false));
+	}
+
+	/// Mirrors the chat declaration without linking the presentation crate.
+	fn tools_expanded_session() -> Ctx {
+		let ctx = session();
+		ctx.register_dynamic_var(DynamicVarSpec {
+			name:    Str::new("cl_tools_expanded"),
+			desc:    sf!("Expands tool cards in the transcript (Ctrl+O)."),
+			ty:      <bool as omp_con::ConType>::SPEC,
+			flags:   VarFlags::SESSION.with(VarFlags::MODEL_WRITABLE),
+			default: Value::Bool(false),
+			meta:    Arc::from([]),
+		})
+		.expect("register cl_tools_expanded stand-in");
+		ctx
+	}
+
+	#[test]
+	fn device_set_writes_cl_tools_expanded_with_model_provenance() {
+		let ctx = Arc::new(tools_expanded_session());
+		let writes = ctx.subscribe_provenanced_session_writes();
+		let device = super::tool(Arc::clone(&ctx), no_redact);
+		let reply = device
+			.set("cl_tools_expanded", "true")
+			.expect("device write");
+		assert!(reply.text.as_str().contains("value: true"), "reply: {}", reply.text.as_str());
+		assert_eq!(ctx.value("cl_tools_expanded").expect("read back"), Value::Bool(true));
+		assert_eq!(ctx.value_origin("cl_tools_expanded").expect("origin"), Origin::Session);
+		assert_eq!(writes.try_iter().collect::<Vec<_>>(), [(
+			Str::new("cl_tools_expanded"),
+			Some((Value::Bool(true), WriteProvenance::Model)),
+		)]);
+	}
+
+	#[test]
+	fn device_reset_restores_cl_tools_expanded() {
+		let ctx = Arc::new(tools_expanded_session());
+		let device = super::tool(Arc::clone(&ctx), no_redact);
+		device
+			.set("cl_tools_expanded", "true")
+			.expect("device write");
+		let writes = ctx.subscribe_provenanced_session_writes();
+		device.reset("cl_tools_expanded").expect("reset own write");
+		assert_eq!(ctx.value("cl_tools_expanded").expect("restored"), Value::Bool(false));
+		assert_eq!(ctx.value_origin("cl_tools_expanded").expect("origin"), Origin::Default);
+		assert_eq!(writes.try_iter().collect::<Vec<_>>(), [(Str::new("cl_tools_expanded"), None)]);
+		assert_eq!(
+			device.reset("cl_tools_expanded"),
+			Err(WriteFault::NotWritten { name: Str::new("cl_tools_expanded") })
+		);
+	}
+
+	#[test]
+	fn writecfg_leaves_cl_tools_expanded_out_and_keeps_the_saved_preference() {
+		let ctx = Arc::new(tools_expanded_session());
+		load_config(&ctx, "cl_test_saved nerd\n");
+		let device = super::tool(Arc::clone(&ctx), no_redact);
+		device
+			.set("cl_tools_expanded", "true")
+			.expect("device write");
+		let saved = writecfg_text(&ctx);
+		assert!(!saved.contains("cl_tools_expanded"), "device write persisted: {saved}");
+		let restarted = tools_expanded_session();
+		load_config(&restarted, &saved);
+		assert_eq!(restarted.value("cl_tools_expanded").expect("new session"), Value::Bool(false));
+		assert_eq!(
+			restarted.value("cl_test_saved").expect("saved preference"),
+			Value::Str(Str::new("nerd"))
+		);
+	}
+
+	#[test]
+	fn a_type_invalid_cl_tools_expanded_value_is_refused() {
+		let ctx = Arc::new(tools_expanded_session());
+		let writes = ctx.subscribe_provenanced_session_writes();
+		let device = super::tool(Arc::clone(&ctx), no_redact);
+		let refused = device.set("cl_tools_expanded", "maybe");
+		assert!(matches!(refused, Err(WriteFault::Refused { .. })), "{refused:?}");
+		assert_eq!(ctx.value("cl_tools_expanded").expect("unchanged"), Value::Bool(false));
+		assert!(writes.try_iter().next().is_none(), "a refused write must not publish");
+		assert_eq!(
+			device.reset("cl_tools_expanded"),
+			Err(WriteFault::NotWritten { name: Str::new("cl_tools_expanded") })
+		);
 	}
 
 	#[test]

@@ -2,8 +2,8 @@
 //! plain value kind and no credential marker (ADR 0058 D2). This test binary
 //! links every declaration, so the lookup sees the production registry.
 
-use omp_con::{Ctx, SetSource, Value, ValueKind};
-use omp_tools::config_device::{ALLOWED, NAME_BARRIER_EXEMPT};
+use omp_con::{Ctx, SetSource, Value, ValueKind, VarFlags};
+use omp_tools::config_device::{ALLOWED, NAME_BARRIER_EXEMPT, WRITE_ALLOWED};
 
 const MARKERS: [&str; 6] = ["credential", "secret", "token", "key", "password", "header"];
 
@@ -33,6 +33,24 @@ fn every_allowlisted_name_is_a_declared_plain_setting() {
 			"{name} carries a credential marker and is not exempt"
 		);
 	}
+}
+
+#[test]
+fn cl_tools_expanded_is_the_only_write_allowlist_member_and_is_model_writable() {
+	assert_eq!(WRITE_ALLOWED, ["cl_tools_expanded"]);
+	assert!(!ALLOWED.contains(&"cl_tools_expanded"));
+	let ctx = Ctx::new();
+	let var = ctx
+		.vars()
+		.find(|var| var.name == "cl_tools_expanded")
+		.expect("production cl_tools_expanded declaration is linked");
+	assert_eq!(var.ty.kind, ValueKind::Bool);
+	assert_eq!(var.default(), Value::Bool(false));
+	assert!(
+		var.flags
+			.contains(VarFlags::SESSION.with(VarFlags::MODEL_WRITABLE))
+	);
+	assert!(!var.flags.contains(VarFlags::ARCHIVE));
 }
 
 #[test]
