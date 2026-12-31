@@ -439,42 +439,6 @@ fn request_turn(body: &Json) -> (bool, Option<usize>) {
 async fn chat(stream: &mut TcpStream, mock: &Mock, request: &Request) -> std::io::Result<()> {
 	let body: Json = serde_json::from_slice(&request.body)?;
 	let (from_parent, child) = request_turn(&body);
-	if !from_parent && child.is_none() {
-		let tool_names: Vec<_> = body["tools"]
-			.as_array()
-			.map(|tools| {
-				tools
-					.iter()
-					.filter_map(|tool| tool["function"]["name"].as_str())
-					.collect()
-			})
-			.unwrap_or_default();
-		let user_texts: Vec<String> = body["messages"]
-			.as_array()
-			.map(|messages| {
-				messages
-					.iter()
-					.filter_map(|m| {
-						if m["role"] == "user" {
-							let c = &m["content"];
-							c.as_str().map(str::to_owned).or_else(|| {
-								c.as_array().map(|parts| {
-									parts
-										.iter()
-										.filter_map(|p| p["text"].as_str())
-										.collect::<Vec<_>>()
-										.join("\n")
-								})
-							})
-						} else {
-							None
-						}
-					})
-					.collect()
-			})
-			.unwrap_or_default();
-		eprintln!("DEBUG REQUEST tools={tool_names:?} user_texts={user_texts:?}");
-	}
 	let first_parent_request =
 		from_parent && mock.parent_requests.fetch_add(1, Ordering::SeqCst) == 0;
 	let events = if first_parent_request {
@@ -1486,6 +1450,19 @@ mod tests {
 			.expect("messages")
 			.insert(0, json!({"role": "system", "content": PARENT_MARKER}));
 		assert_eq!(request_turn(&quoted), (false, None), "system text is not a spawn trigger");
+
+		/// A later `<system-notice>` user message must not hide an earlier
+		/// marker.
+		let mut with_notice = turn(PARENT_MARKER);
+		with_notice
+			["messages"]
+			.as_array_mut()
+			.expect("messages")
+			.push(json!({
+				"role": "user",
+				"content": "<system-notice>\nturn: 1\ncwd: /tmp/project\ndate: 2026-12-31\nactive directors: 1\n</system-notice>"
+			}));
+		assert_eq!(request_turn(&with_notice), (true, None), "marker still found across notices");
 	}
 
 	#[test]
