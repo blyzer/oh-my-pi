@@ -326,6 +326,7 @@ Source: the council's conditional-decisions review of 2026-12-16, read against t
 ## Status in omp
 
 **Status: Implemented — S1, default off.** Implementation is on `feat/adr0066-output-tests`, based on `omp2` at `232a2a03a6`. Release gate: attest the exact commit locally before integration. The attestation records are in `docs/attestations/omp2.jsonl`.
+**Status: Implemented — S1, default off.** Merged into `omp2` at `202fddc464`. Local attestation `be594c5481c4` passed on `87c9af2efe`.
 
 - `EnvClient::tail_output` reads capped history and live output using existing protocol messages. Both requests use `RunGuard`, including cancellation during setup.
 - `Services::job_output` and `AppServices` fold output into one bounded `OutputWindow`. Closing the feed also cancels pending setup.
