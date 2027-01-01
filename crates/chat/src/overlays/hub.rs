@@ -678,9 +678,9 @@ impl AgentHub {
 		let agents = self.section == Section::Agents;
 		dom! {
 			<row>
-				if agents { <text bold fg=accent bg=surface>{" 1 Agents "}</text> } else { <text fg=muted>{" 1 Agents "}</text> }
+				if agents { <pre bold fg=accent bg=surface>{" 1 Agents "}</pre> } else { <pre fg=muted>{" 1 Agents "}</pre> }
 				<icon name="dot" fg=muted/>
-				if agents { <text fg=muted>{" 2 Activity "}</text> } else { <text bold fg=accent bg=surface>{" 2 Activity "}</text> }
+				if agents { <pre fg=muted>{" 2 Activity "}</pre> } else { <pre bold fg=accent bg=surface>{" 2 Activity "}</pre> }
 			</row>
 		}.into_component()
 	}
@@ -727,11 +727,11 @@ impl AgentHub {
 			.collect::<Vec<_>>();
 		lines.push(dom! {
 			<row>
-				<text bold>{"Roster"}</text>
+				<pre bold>{"Roster"}</pre>
 				<icon name="dot" fg=muted/>
-				if flat { <text bold fg=accent bg=surface>{" Flat "}</text> } else { <text fg=muted>{" Flat "}</text> }
-				<text fg=muted>{"/"}</text>
-				if flat { <text fg=muted>{" By parent "}</text> } else { <text bold fg=accent bg=surface>{" By parent "}</text> }
+				if flat { <pre bold fg=accent bg=surface>{" Flat "}</pre> } else { <pre fg=muted>{" Flat "}</pre> }
+				<pre fg=muted>{"/"}</pre>
+				if flat { <pre fg=muted>{" By parent "}</pre> } else { <pre bold fg=accent bg=surface>{" By parent "}</pre> }
 				for ((icon, fg), label) in counts {
 					<icon name="dot" fg=muted/>
 					<icon name={icon} fg={fg}/>
@@ -2435,6 +2435,7 @@ mod tests {
 
 	fn shell_job(id: &str, generation: u64) -> JobRow {
 		JobRow {
+			started_ms: Some(1),
 			kind: Str::new_static("tool"),
 			data: Some(sf!(
 				r#"{{"job":{{"owner":{{"kind":"named_process","name":"{id}","generation":{generation}}}}}}}"#
@@ -2534,6 +2535,110 @@ mod tests {
 		assert!(hub.tick(Duration::from_secs(6)));
 		let painted = text(&mut hub);
 		assert!(painted.contains("exited 0"), "{painted}");
+	}
+
+	#[test]
+	fn rapid_selection_moves_open_one_feed() {
+		let (mut hub, feeds) = output_hub(vec![shell_job("alpha", 1), shell_job("beta", 1)], true);
+		hub.tick(Duration::ZERO);
+		hub.key(Key::Char('j'));
+		hub.tick(Duration::from_millis(100));
+		hub.key(Key::Char('k'));
+		settle(&mut hub, 200);
+		let opened = feeds.0.lock();
+		assert_eq!(opened.len(), 1);
+		assert_eq!(opened[0].0.name.as_str(), "alpha");
+	}
+
+	#[test]
+	fn status_and_generation_changes_reconcile_the_feed() {
+		let (mut hub, feeds) = output_hub(vec![shell_job("alpha", 1)], true);
+		settle(&mut hub, 0);
+		hub.jobs[0] = shell_job("alpha", 2);
+		hub.rebuild();
+		assert!(cancelled(&feeds.0.lock()[0].1));
+		settle(&mut hub, 1000);
+		assert_eq!(feeds.0.lock()[1].0.generation, 2);
+		hub.jobs[0].status = Str::new_static("completed");
+		hub.rebuild();
+		assert!(cancelled(&feeds.0.lock()[1].1));
+		assert!(hub.output.is_none());
+	}
+
+	#[test]
+	fn narrow_details_toggle_and_tab_switch_reconcile_the_feed() {
+		let (mut hub, feeds) = output_hub(vec![shell_job("alpha", 1)], true);
+		settle(&mut hub, 0);
+		let narrow = Size { width: 70, height: 24 };
+		hub.frame(narrow);
+		assert!(cancelled(&feeds.0.lock()[0].1));
+		hub.key(Key::Tab);
+		settle(&mut hub, 1000);
+		assert_eq!(feeds.0.lock().len(), 2);
+		hub.key(Key::Tab);
+		assert!(cancelled(&feeds.0.lock()[1].1));
+		hub.frame(viewport());
+		settle(&mut hub, 2000);
+		hub.key(Key::Char('2'));
+		assert_eq!(hub.section, Section::Activity);
+		assert!(cancelled(&feeds.0.lock()[2].1));
+	}
+
+	#[test]
+	fn refresh_ordering_keeps_the_feed_for_the_same_job() {
+		let (mut hub, feeds) = output_hub(vec![shell_job("alpha", 1), shell_job("beta", 1)], true);
+		settle(&mut hub, 0);
+		// A newer sibling changes the roster order but not the selected job.
+		hub.jobs[1].started_ms = Some(u64::MAX);
+		hub.refresh_rows();
+		hub.rebuild();
+		settle(&mut hub, 1000);
+		assert_eq!(hub.selected_job().expect("selected").id.as_str(), "alpha");
+		assert_eq!(hub.jobs[hub.lines[0].job].id.as_str(), "beta", "sibling moved first");
+		assert_eq!(feeds.0.lock().len(), 1);
+		assert!(!cancelled(&feeds.0.lock()[0].1));
+	}
+
+	#[test]
+	fn unavailable_and_gone_render_in_the_heading() {
+		let (mut hub, feeds) = output_hub(vec![shell_job("alpha", 1)], true);
+		settle(&mut hub, 0);
+		feeds.0.lock()[0].2.lock().set_state(JobOutputState::Gone);
+		assert!(hub.tick(Duration::from_secs(2)));
+		assert!(text(&mut hub).contains("gone"));
+		hub.output.as_mut().expect("wanted feed").feed =
+			Some(Err(super::super::services::ServiceError::Unavailable { feed: "job output" }));
+		hub.rebuild();
+		assert!(text(&mut hub).contains("unavailable"));
+	}
+
+	#[test]
+	fn output_rows_keep_scroll_arithmetic_exact_at_twenty_rows() {
+		let (mut hub, feeds) = output_hub(vec![shell_job("alpha", 1)], true);
+		settle(&mut hub, 0);
+		feeds.0.lock()[0].2.lock().push(0, b"bounded-live-line\n");
+		hub.tick(Duration::from_secs(2));
+		let small = Size { width: 120, height: 20 };
+		let frame = hub.frame(small);
+		let painted = omp_tui::frame_text(frame);
+		assert_eq!(painted.lines().count(), 20, "{painted}");
+		let output_row = |screen: &str| {
+			screen
+				.lines()
+				.position(|line| line.contains("bounded-live-line"))
+		};
+		let initial_row = output_row(&painted).expect("output visible before scrolling");
+		assert!(painted.contains("kind     tool"), "{painted}");
+		hub.key(Key::PageDown);
+		let scrolled = omp_tui::frame_text(hub.frame(small));
+		assert_eq!(scrolled.lines().count(), 20, "{scrolled}");
+		assert_eq!(output_row(&scrolled), initial_row.checked_sub(5), "{scrolled}");
+		assert!(!scrolled.contains("kind     tool"), "kind scrolled out: {scrolled}");
+		assert!(scrolled.contains("Esc:close"), "{scrolled}");
+		hub.key(Key::PageUp);
+		let restored = omp_tui::frame_text(hub.frame(small));
+		assert_eq!(output_row(&restored), Some(initial_row), "{restored}");
+		assert!(restored.contains("kind     tool"), "{restored}");
 	}
 
 	#[test]

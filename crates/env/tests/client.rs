@@ -1349,9 +1349,10 @@ fn dropping_output_tail_sends_both_cancel_frames() {
 
 #[test]
 fn history_failure_cancels_the_live_attach() {
-	let (client, transport) = EnvClient::in_process(0);
+	let (client, transport) = EnvClient::in_process(8);
 	let (requests, responses) = transport.into_parts();
-	let tailing = thread::spawn(move || block_on(client.tail_output(tail_request())));
+	let worker = client.clone();
+	let tailing = thread::spawn(move || block_on(worker.tail_output(tail_request())));
 	let live_id = expect_attach(receive(&requests), u64::MAX, 1);
 	respond(&responses, live_id, output_attached(0, 100));
 	let history_id = expect_attach(receive(&requests), 0, 100);
@@ -1363,9 +1364,25 @@ fn history_failure_cancels_the_live_attach() {
 			..frame::ProtocolError::default()
 		}),
 	);
-	expect_scoped_cancel(receive(&requests), live_id);
 	let outcome = tailing.join().expect("tail thread");
 	assert!(matches!(outcome, Err(ClientError::Protocol(_))));
+	let mut cancelled = Vec::new();
+	for _ in 0..2 {
+		let frame = receive(&requests);
+		assert_eq!(frame.request_id, 0);
+		let Some(client_frame::Body::Cancel(cancel)) = frame.body else {
+			panic!("expected cancellation, got {frame:?}");
+		};
+		let Some(frame::cancel_request::Target::TargetRequestId(id)) = cancel.target else {
+			panic!("expected request-scoped cancellation");
+		};
+		cancelled.push(id);
+	}
+	cancelled.sort_unstable();
+	let mut expected = [history_id, live_id];
+	expected.sort_unstable();
+	assert_eq!(cancelled, expected);
+	assert!(matches!(requests.recv_timeout(QUIET_PERIOD), Err(flume::RecvTimeoutError::Timeout)));
 }
 
 #[test]

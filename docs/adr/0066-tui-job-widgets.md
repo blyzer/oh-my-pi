@@ -4,7 +4,7 @@ Status: accepted by the owner on 2026-12-03, with the recommended answers to O1 
 Date: 2026-11-13 (revised 2026-11-14)
 Area: interface
 
-Research: [docs/research/tui-job-widgets.md](../research/tui-job-widgets.md) (Gap 12 of the upstream gap closure, "TUI: job widgets and auto-graph charts"; this record is that gap's first slice, so the file keeps the gap's slug). Upstream pin `c308970263` (v18.20.0); omp2 base `origin/omp2 9cb6fd638`. Citations: `upstream:` is the OMPv1 pin; bare paths are omp2. Nothing was built or run for this record. It was reviewed in three rounds by fresh-context reviewers with no human in the loop (the Elephant-Goldfish Model, "EGM", [ADR 0053](0053-independent-verdicts.md) D7); see "What the review changed".
+Research: [docs/research/tui-job-widgets.md](../research/tui-job-widgets.md) (Gap 12 of the upstream gap closure, "TUI: job widgets and auto-graph charts"; this record is that gap's first slice, so the file keeps the gap's slug). Upstream pin `c308970263` (v18.20.0); omp2 base `origin/omp2 9cb6fd638`. Citations: `upstream:` is the OMPv1 pin; bare paths are omp2. The original design review built and ran nothing. Current implementation evidence is in "Status in omp". It was reviewed in three rounds by fresh-context reviewers with no human in the loop (the Elephant-Goldfish Model, "EGM", [ADR 0053](0053-independent-verdicts.md) D7); see "What the review changed".
 
 ## Terms
 
@@ -55,7 +55,7 @@ A shell job runs in the background and the user cannot see what it is doing. `/h
 
 ## Decision
 
-**D1. Scope: one slice.** This record commits to S1 only: the newest output line of the selected running shell job, shown in the `/hub` inspector. Guaranteed coverage is `bash` with `async: true`. Foreground runs are covered only when the shell's own auto-background detaches them before the dispatcher's 30 s limit, which is unverified (O5). Widgets (sparklines, meters, a rule runtime, a status-band glance), dispatcher-detached calls, named `process` jobs, model-written specs and table charts are deferred. The alternative, a full widget plan in this record, is open question O1 (see "Open questions for the owner").
+**D1. Scope: one slice.** This record commits to S1 only: the newest output line of the selected running shell job, shown in the `/hub` inspector. Guaranteed coverage is `bash` with `async: true`. Default foreground calls detach at the dispatcher's 30 s limit as `agent_loop` jobs, so S1 does not show their output. A foreground call is covered when the shell promotes it to a named process first, for example with a short explicit timeout (O5). Its retained log starts at promotion; earlier bytes remain on the foreground card. Widgets (sparklines, meters, a rule runtime, a status-band glance), dispatcher-detached calls, named `process` jobs, model-written specs and table charts are deferred. The alternative, a full widget plan in this record, is open question O1 (see "Open questions for the owner").
 
 **D2. Gate.** `cl_hub_job_output` (bool, default `false`, flags `archive`, meta `ui.tab: "tasks"`, `ui.group: "Jobs"`, `ui.label: "Job Output in Hub"`), declared in `crates/chat/src/settings.rs`. The name says what S1 ships; a widget gate belongs to the widget record.
 - `/hub` reads it once in `open`, as it reads `cl_task_show_resolved_model_badge`. With it off, `/hub` renders exactly as today and opens no feed.
@@ -69,7 +69,7 @@ A shell job runs in the background and the user cannot see what it is doing. `/h
 2. **History.** Let H = max(S, E − `history_bytes`), and C = H − 1 if H > S, else H. If E = C (an empty log), skip this step, because envd reads `max_bytes: 0` as its 2 MiB default (`crates/envd/src/exec.rs:2083-2087`). Otherwise send `attach_output { after_sequence: C, max_bytes: E − C }`, read until its `ProcessState` frame, then cancel it. Reading from C, one byte early, lets the reader see whether H starts a line. Because the history is capped at E, the two attaches abut at E; envd's append-before-broadcast order can still repeat bytes around E, and the reader drops them by offset (D5).
 3. `OutputTail::next_event()` yields `History { offset, data, aligned_at_start: bool }` once (`offset` = C; `aligned_at_start` is true only when C = 0), then live `Output { offset, data }` and `State(ProcessState)` in order. Live events that arrive while history is read wait in the live attachment's client stream.
 
-Both attachments are held in a guard whose `Drop` calls `ProcessAttachment::cancel`, so dropping `OutputTail`, or the future that builds it, at any point sends the cancel frames. A failure in step 2 cancels step 1 before returning the error. Errors are the existing `ClientError` variants. There is no new protocol message and no envd change.
+Each attachment uses the existing `RunGuard`, which sends request-scoped cancellation on drop. Dropping `OutputTail`, or the future that builds it, cancels all attachments opened by that tail. A failure in step 2 also cancels step 1. Errors are the existing `ClientError` variants. There is no new protocol message and no envd change.
 
 Accepted costs:
 - Each opened tail leaves at most two dead subscribers in envd, pruned at that process's next output or state change.
@@ -114,9 +114,9 @@ Rules, all on absolute offsets:
 - **Bound.** The open line keeps at most its newest 4 KiB, cut at a character boundary. Memory per window stays under 16 KiB.
 - **Revision.** `revision` changes only when `line()`, the state or `skipped` changes.
 
-**D6. The inspector "Output" rows.** For the selected job, `/hub` wants a feed when all hold: the gate is on; the inspector is visible (`Section::Agents`, and the split layout or narrow details); `JobRow.status` is `running`; and `data` parses to a `named_process` owner. Anything else wants no feed: malformed or absent `data`, an `agent_loop` owner, a subagent job, or a `process` job.
+**D6. The inspector "Output" rows.** For the selected job, `/hub` wants a feed when all hold: the gate is on; the inspector is visible (`Section::Agents`, and the split layout or narrow details); `JobRow.status` is `running`; and `data.job.owner` parses to a `named_process` owner. Anything else wants no feed: malformed or absent `data`, an `agent_loop` owner, a subagent job, or a `process` job.
 
-- **Reconcile.** `AgentHub` keeps `Option<Arc<dyn Services>>` (set in `open`, `None` in `with_rows`) and at most one feed, keyed by job id, name and generation. `rebuild` ends with `sync_feed()`, which computes the wanted key. If it differs from the held key, the held feed is cancelled at once, and the new one opens on the first `tick` at which the wanted key has been unchanged for 300 ms, so moving the cursor through the roster does not open a feed per row. Every path that changes the selection, the inspector's visibility or the job's status goes through `rebuild`: refresh, select, filter and sort, resize, tab switch and the narrow-details toggle. Closing `/hub` drops the hub and its feed. An open `/hub` therefore holds at most one feed, and a closed one none.
+- **Reconcile.** `AgentHub` keeps `Option<Arc<dyn Services>>` (set in `open`, `None` in `with_rows`) and at most one feed, keyed by job id, name and generation. `rebuild` starts with `sync_output()`, which computes the wanted key. If it differs from the held key, the held feed is cancelled at once, and the new one opens on the first `tick` at which the wanted key has been unchanged for 300 ms, so moving the cursor through the roster does not open a feed per row. Every path that changes the selection, the inspector's visibility or the job's status goes through `rebuild`: refresh, select, filter and sort, resize, tab switch and the narrow-details toggle. Closing `/hub` drops the hub and its feed. An open `/hub` therefore holds at most one feed, and a closed one none.
 - **Repaint.** While a feed is wanted or held, `tick` stores `now + 1 s` as its next check, and `next_wake` returns the earlier of that and `self.ui.next_wake()`; a newly wanted feed asks for an immediate tick. `tick` locks the window, and rebuilds and returns `true` only when `revision` changed. So `/hub` repaints at most once a second and only on change.
 - **Rows.** Three rows after "elapsed" and before "Data", each a single one-row component as every inspector entry is: a blank `<text>`, the heading `Output` (`<text bold fg=accent>`), and one `<text truncate>` holding `line()`, or a muted placeholder. The placeholder is `no output yet`, or `no complete line yet` while inside a dropped line. When the window is not plain running, the heading row appends a muted state: `skipped`, `exited 0`, `stopped`, `failed`, `gone`, or `unavailable: <error>`. The section adds three rows to an inspector of about twenty and keeps the scroll arithmetic exact.
 - **Roster.** The roster rows do not change: their status is the DOM's, and the live process state shows only in the Output heading.
@@ -148,7 +148,7 @@ Rules, all on absolute offsets:
   - `Services::job_output`, `JobOutputTarget`, `JobOutputFeed` in `crates/chat/src/overlays/services.rs`.
   - `OutputWindow`, `JobOutputState` in `crates/chat/src/overlays/job_output.rs`.
   - `AppServices::job_output` and its task in `crates/app/src/chat_services/mod.rs`.
-  - `sync_feed`, the tick and wake changes and the three inspector rows in `crates/chat/src/overlays/hub.rs`.
+  - `sync_output`, the tick and wake changes and the three inspector rows in `crates/chat/src/overlays/hub.rs`.
 - **Unit tests, `crates/chat/src/overlays/job_output.rs`:**
   - `overlap_below_next_is_dropped`
   - `gap_marks_skipped_and_joins_mid_line`
@@ -197,7 +197,7 @@ Rules, all on absolute offsets:
   6. Create `<project>/go`; wait for that row to read `live-two`.
   7. Resize to 30×90 (process winsize plus the debug `resize` op) and wait for the repaint without the inspector.
   8. Resize back to 40×120 and wait for the row to read `live-two` again; this proves the feed reopened and read history.
-  9. `C-c C-c`; `assert_restored`.
+  9. Press Escape to close `/hub`, then `C-c C-c`; `assert_restored`. The modal overlay owns keys and ignores `C-c` while open.
 - **Acceptance:** gate on, the selected running shell job's newest output line appears in the inspector and updates while `/hub` is open; gate off, the existing `/hub` tests and all P7 cases pass unchanged; no feed exists while the inspector is hidden or `/hub` is closed.
 - **Gate:** `cl_hub_job_output`, default off. **Depends on:** none.
 - **Verify:** `just test-pkg omp-env`, `just test-pkg omp-chat`, `just test-pkg omp-app`, `just e2e-p7`, `just lint`.
@@ -232,7 +232,7 @@ S1 ports no upstream code. It follows upstream's model-free fallback, the newest
 - **O2. Answered 2026-12-03: the recommendation is accepted.** Default. When does `cl_hub_job_output` default on? Recommendation: after S1's tests pass in CI for one release and the owner has used it.
 - **O3. Answered 2026-12-03: the recommendation is accepted.** Named `process` jobs. Add a generation prop to their `<job>` (a schema change) or a name-only lookup to `EnvClient` (additive)? Recommendation: the lookup.
 - **O4. Answered 2026-12-03: the recommendation is accepted.** `widget` role , if model specs are ever built: a new role or an alias of `smol`? Recommendation: the alias.
-- **O5. Answered 2026-12-03: the recommendation is accepted.** Foreground coverage. Does a foreground `bash` reach envd as a named process (the shell's auto-background, possibly shortened by the invocation deadline at `crates/driver/src/headless/kernel.rs:1283`), or does the dispatcher's 30 s limit detach it first as an `agent_loop` job? Recommendation: settle it with a P3 detached-jobs case before S1 merges, and state the answer in this record.
+- **O5. Verified 2027-01-01.** The default foreground `bash` becomes an `agent_loop` job at the dispatcher's 30 s limit. It is not covered by S1. The shell's configured threshold is 60 s, and the invocation deadline does not shorten that threshold. With an explicit 3 s tool timeout, the shell promotes the execution to a named process first. P3 proves both paths through `EnvToolExecutor` and a real environment, then tails bytes produced after promotion (`crates/e2e/tests/p3_detached_jobs.rs`, `foreground` tests). Use `async: true` for guaranteed coverage. This resolves the pre-merge evidence requirement without changing foreground policy.
 - **O6. Answered 2026-12-03: the recommendation is accepted.** envd slot release. Cancelling a `ProcessAttach` request does not release its stream slot (`crates/envd/src/server/connection.rs:910-913`; the `DataStream` arm at `:914-917` does). Recommendation: a one-line `omp-envd` fix with its own test at the envd seam, as a separate change; S1 does not depend on it on owner connections.
 - **O7. Answered 2026-12-03: the recommendation is accepted.** UTF-8 carry helper. `AGENTS.md` asks for `xutf` for UTF-8 handling. No chunk-carry decoder was found in `xutf` 1.6.0 (its `read` module is a strict `BufRead` decoder), and `OutputStream::decode` uses the standard library (`crates/agent/src/dispatch.rs:999-1016`). Recommendation: implement S1's carry in `OutputWindow` with `xutf` if a suitable API exists, else follow `OutputStream::decode` and record the exception in the S1 PR.
 
@@ -325,11 +325,21 @@ Source: the council's conditional-decisions review of 2026-12-16, read against t
 
 ## Status in omp
 
-**Status: Not started.** Reusable today: `EnvClient::attach_output` and `ProcessAttachment::cancel`, the `Services` feed pattern, the `/hub` inspector and the `AgentView` tick pattern, `omp_tui::decompose`, the P7 PTY harness.
+**Status: Implemented — S1, default off.** Implementation is on `feat/adr0066-output-tests`, based on `omp2` at `232a2a03a6`. Release gate: attest the exact commit locally before integration. The attestation records are in `docs/attestations/omp2.jsonl`.
+
+- `EnvClient::tail_output` reads capped history and live output using existing protocol messages. Both requests use `RunGuard`, including cancellation during setup.
+- `Services::job_output` and `AppServices` fold output into one bounded `OutputWindow`. Closing the feed also cancels pending setup.
+- `AgentHub::open` reads `cl_hub_job_output`. Selection, generation, status and visibility changes reconcile the single feed. The inspector shows the newest line and terminal/error state.
+- `crates/env/tests/client.rs` covers protocol order, capped history, failure and drop cancellation. App tests cover setup cancellation, history/live folding, process states and errors.
+- `crates/app/tests/it/envd_contract.rs` covers history/live boundaries, exited generations and stale-generation rejection against real envd.
+- P3 resolves foreground coverage (O5). The P7 real-PTY case proves line updates, resize-hide/reopen, closing the hub and clean terminal restoration.
+- O7: chunk carry uses `std::str::from_utf8`, following the existing output decoder. `xutf`'s strict reader does not supply this incremental lossy carry interface. Each visible line enters `omp_tui::decompose` before storage.
+- Limits remain explicit: default foreground `agent_loop` jobs and named `process` jobs have no feed. Widgets, charts and model specs remain deferred. The owner-connection slot-release follow-up is O6.
 
 ## Amendment (2026-12-16): owner acceptance wording
 
 - "Not owner-approved" describes the state before the owner decision recorded in the header (2026-12-03; recommended answers to O1 to O7). The label stays **Not started**. Implementation is gated by `cl_hub_job_output`, default off.
+- "Not owner-approved" describes the state before the owner decision recorded in the header (2026-12-03; recommended answers to O1 to O7). At that review, the implementation label stayed **Not started**. The current status is above. Implementation is gated by `cl_hub_job_output`, default off.
 
 ## References
 
