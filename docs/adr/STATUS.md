@@ -119,6 +119,21 @@ Totals: 25 implemented, 23 partially implemented, 2 not started.
 
 
 
+| [0088](0088-banded-prompts.md) | Prompts are compiled templates assembled in stability bands | Proposed | Banded prompt assembly partially implemented; full SlotClass enforcement not yet wired. | - |
+| [0089](0089-one-production-composition.md) | One production composition: the driver composes, the app presents | Proposed | Single production composition in use; multiple experimental paths exist in tests. | - |
+| [0090](0090-rpc-parity-with-omp-v1.md) | RPC parity with omp v1 is chosen per command and proven black-box | Proposed | RPC parity improved but not complete. | - |
+| [0091](0091-document-authority.md) | Documents have one authority: revisioned mutations and conflict-typed rebase | Proposed | Authority partially enforced; some bypasses remain. | - |
+| [0092](0092-credentials-and-secret-masking.md) | Stored credentials are encrypted; secrets are masked where text leaves the machine | Proposed | Masking incomplete on model requests. | - |
+| [0093](0093-importing-v1-and-foreign-sessions.md) | Earlier installs and foreign sessions are copied once into native form | Proposed | Import partially supported; foreign session import not fully implemented. | - |
+| [0094](0094-edit-engine-dialects.md) | One edit engine speaks several versioned dialects | Partially implemented | Edit engine exists; one primitive per concern not fully enforced. | - |
+| [0095](0095-one-primitive-per-concern.md) | One primitive per concern | Proposed | Rule documented but not enforced in tool registry. | - |
+| [0096](0096-clean-rewrite-of-pi.md) | A clean rewrite of pi: port behavior, not shape | Proposed | No clean rewrite has occurred. | - |
+| [0097](0097-extension-trust-chain.md) | Extensions are locked, signed, and admitted by operator grant | Proposed | Extension trust partially implemented; full trust chain not yet enforced. | - |
+| [0100](0100-edit-anchoring.md) | Edits MUST be anchored by content hash and staged in a revisioned Session before any host write | Proposed | Verify tests not yet passing. | - |
+| [0101](0101-edit-conflict.md) | Conflict resolution MUST use typed rebase with three-way diff; never silent best-effort writes | Proposed | Verify tests not yet passing. | - |
+| [0102](0102-edit-errors.md) | Model-facing edit errors MUST match exact v1 strings where possible | Proposed | Verify tests not yet passing. | - |
+| [0103](0103-edit-composition.md) | There MUST be exactly one production composition point for the edit engine | Proposed | Verify tests not yet passing. | - |
+| [0104](0104-tree-sitter-resolution.md) | Tree-sitter resolution MUST be the only block-resolution mechanism in production | Proposed | Verify tests not yet passing. | - |
 ## Code departing from the decision text (owner decision needed)
 
 - [0024](0024-small-permanent-roster.md) Every permanent tool taxes every turn; the roster stays small and fixed: Wire roster latched per session (amended 2026-10-05); prompt prefix not yet stable.
