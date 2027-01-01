@@ -22,7 +22,7 @@ pub mod env;
 pub mod key;
 /// Immutable per-session snapshot composition.
 pub mod session;
-use session::SecretSessionSnapshot;
+use session::{SecretSessionError, SecretSessionSnapshot};
 
 /// Lowers the host-held credential grants into the exact Core-side grants
 /// consumed by the credential CONTROL factory.
@@ -142,8 +142,9 @@ mod mask_tests {
 		fs::create_dir_all(&agent).expect("agent dir");
 		fs::create_dir_all(&project).expect("project dir");
 		fs::write(agent.join(SECRETS_FILE), "not: [valid\n").expect("malformed secrets");
-		let error = provider_mask_from(&agent, &project, WorkspaceTrust::Untrusted)
-			.expect_err("a malformed secrets file must fail closed");
+		let Err(error) = provider_mask_from(&agent, &project, WorkspaceTrust::Untrusted) else {
+			panic!("a malformed secrets file must fail closed");
+		};
 		assert!(
 			matches!(error, ProviderMaskError::Session(SecretSessionError::Config(_))),
 			"{error:?}"
@@ -165,8 +166,9 @@ mod mask_tests {
 			.expect("outside file");
 		symlink(scratch.path().join("elsewhere.yml"), project.join(PROJECT_DIR).join(SECRETS_FILE))
 			.expect("outside link");
-		let error = provider_mask_from(&agent, &project, WorkspaceTrust::Trusted)
-			.expect_err("a project secrets file outside the root must fail closed");
+		let Err(error) = provider_mask_from(&agent, &project, WorkspaceTrust::Trusted) else {
+			panic!("a project secrets file outside the root must fail closed");
+		};
 		assert!(
 			matches!(error, ProviderMaskError::Session(SecretSessionError::Config(_))),
 			"{error:?}"

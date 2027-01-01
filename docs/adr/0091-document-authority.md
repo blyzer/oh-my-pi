@@ -76,14 +76,14 @@ rg -n "fn validate_revisions" crates/tools/src/ast_edit.rs
 
 ## Re-audit (2027-01-01)
 
-The typed-rebase contract is already this record. `ast_edit` still bypasses the authority (`crates/tools/src/ast_edit.rs`). That is implementation, not an accepted exception.
+The typed-rebase contract is already this record. `DocumentHost` now commits `ast_edit` bytes through the authority. A writer that does not implement `commit_file` still uses its own disk path.
 
 ## Settlement (2027-01-01)
 
 EGM pass on `22a595d0b6`, recorded in `docs/research/egm-0091-0092-0094-2027-01-01.md`. Five personas, one model family, so not an independent multi-model review. The Elephant checked the cited symbols.
 
 - Exact stands. `AGENTS.md` and `PHILOSOPHY.md` now say exact. The rebase code is not made fuzzy.
-- `ast_edit` is not an accepted exception. It must submit through the authority. That code change is not in this pass.
+- `ast_edit` is not an accepted exception. When its writer implements `commit_file`, including `DocumentHost`, the resolver commits through that method and does not rename the file itself. A non-authority writer still uses the disk path. No live document-server commit was run for this change.
 
 ## References
 

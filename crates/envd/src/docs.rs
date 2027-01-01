@@ -1340,6 +1340,60 @@ impl DocumentHost {
 		Ok(response)
 	}
 
+	/// Commits `content` as the whole file through the document authority.
+	///
+	/// Called from `ast_edit`'s synchronous resolver. The commit runs on another
+	/// thread so a caller already on this runtime does not deadlock it.
+	pub(crate) fn commit_file_text_blocking(&self, path: &Path, content: &[u8]) -> io::Result<()> {
+		let host = self.clone();
+		let path = path.to_path_buf();
+		let content = Bytes::copy_from_slice(content);
+		let work = async move { host.commit_file_text(&path, content).await };
+		let handle = tokio::runtime::Handle::try_current().map_err(|_| {
+			io::Error::new(io::ErrorKind::Unsupported, "document authority has no runtime")
+		})?;
+		std::thread::spawn(move || handle.block_on(work))
+			.join()
+			.map_err(|_| io::Error::other("document authority commit thread panicked"))?
+	}
+
+	async fn commit_file_text(&self, path: &Path, content: Bytes) -> io::Result<()> {
+		let uri = url::Url::from_file_path(path)
+			.map_err(|()| io::Error::new(io::ErrorKind::InvalidInput, "path has no file URI"))?;
+		let cancel = CancellationToken::new();
+		let mut lease = self
+			.open(Str::new(uri.as_str()), None, &cancel)
+			.await
+			.map_err(|error| io::Error::other(error.to_string()))?;
+		let revision = lease
+			.revision()
+			.map_err(|error| io::Error::other(error.to_string()))?;
+		let mutation = pb::TextMutation {
+			base_revision: Some(revision),
+			change:        Some(pb::text_mutation::Change::ProposedContent(content)),
+			stale_policy:  pb::StalePolicy::RebaseNonOverlapping as i32,
+			format_policy: pb::FormatPolicy::Disabled as i32,
+		};
+		let transaction_id = file_commit_id();
+		let response = self
+			.commit(&mut lease, transaction_id, mutation, &cancel)
+			.await
+			.map_err(|error| io::Error::other(error.to_string()));
+		let closed = self.close(lease, &cancel).await;
+		let response = response?;
+		closed.map_err(|error| io::Error::other(error.to_string()))?;
+		match response.outcome {
+			Some(commit_transaction_response::Outcome::Committed(_)) => Ok(()),
+			Some(commit_transaction_response::Outcome::Rejected(_)) => {
+				Err(io::Error::other("document authority rejected the rewrite"))
+			},
+			Some(commit_transaction_response::Outcome::PartiallyCommitted(_)) => {
+				Err(io::Error::other("document authority partially committed the rewrite"))
+			},
+			None => Err(io::Error::other("document authority omitted the commit outcome")),
+		}
+	}
+
 	/// Commits one text mutation against the lease's pinned base revision.
 	///
 	/// The lease advances only after a committed operation; rejected and partial
@@ -2927,4 +2981,13 @@ mod tests {
 		let recovered = recovered.expect("read after document-server restart");
 		assert_eq!(recovered.as_ref(), expected.as_bytes());
 	}
+}
+
+fn file_commit_id() -> Bytes {
+	static NEXT: AtomicU64 = AtomicU64::new(1);
+	let n = NEXT.fetch_add(1, Ordering::Relaxed);
+	let mut bytes = [0_u8; 16];
+	bytes[..8].copy_from_slice(&n.to_le_bytes());
+	bytes[8..12].copy_from_slice(&std::process::id().to_le_bytes());
+	Bytes::copy_from_slice(&bytes)
 }

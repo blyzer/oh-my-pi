@@ -8,10 +8,29 @@ use std::{fmt, fs, io, path::Path};
 
 use omp_tool::WriteScopeDenied;
 
+/// What a writer did with one file.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum AuthorityWrite {
+	/// This writer is not the document authority. The caller uses its own disk
+	/// path.
+	Unsupported,
+	/// The document authority committed the bytes.
+	Committed,
+}
+
 /// The limit on what a tool changes by itself, asked at each change.
 pub trait DirectWrites: fmt::Debug + Send + Sync {
 	/// The limit that holds now, or `None` where a tool may write as the user.
 	fn limit(&self) -> Option<&dyn LimitedWrites>;
+
+	/// Commits `content` through the document authority.
+	///
+	/// The default is [`AuthorityWrite::Unsupported`]. An authority writer must
+	/// not fall back to its own disk write: a commit error is returned as `Err`.
+	fn commit_file(&self, path: &Path, content: &[u8]) -> io::Result<AuthorityWrite> {
+		let _ = (path, content);
+		Ok(AuthorityWrite::Unsupported)
+	}
 }
 
 /// The writers of a confined session. None of them follows a link that a

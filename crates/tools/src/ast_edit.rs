@@ -601,6 +601,12 @@ impl StagedProposalAction for AstEditAction {
 		) {
 			return Ok(serde_json::json!({ "rejected": true }));
 		}
+		if let Some(payload) = self
+			.apply_through_authority()
+			.map_err(ProposalError::from)?
+		{
+			return Ok(payload);
+		}
 		let applied = match self.writes.limit() {
 			Some(limit) => self.apply_within(limit),
 			None => self.apply(),
@@ -610,6 +616,43 @@ impl StagedProposalAction for AstEditAction {
 }
 
 impl AstEditAction {
+	/// Writes every prepared file through the document authority.
+	///
+	/// `Ok(None)` means this writer is not an authority and the caller must
+	/// use its disk path. The first file decides. A later file that is not an
+	/// authority is an error, because an earlier file may already have
+	/// committed.
+	fn apply_through_authority(&self) -> Result<Option<serde_json::Value>, ProposalActionError> {
+		let mut committed = false;
+		for item in &self.prepared {
+			match self
+				.writes
+				.commit_file(&item.absolute, item.updated.as_bytes())
+			{
+				Ok(crate::direct_writes::AuthorityWrite::Unsupported) if !committed => {
+					return Ok(None);
+				},
+				Ok(crate::direct_writes::AuthorityWrite::Unsupported) => {
+					return Err(ProposalActionError::Io {
+						path:   item.absolute.clone(),
+						source: std::io::Error::other(
+							"document authority stopped before every rewrite committed",
+						),
+					});
+				},
+				Ok(crate::direct_writes::AuthorityWrite::Committed) => committed = true,
+				Err(source) => {
+					return Err(ProposalActionError::Io { path: item.absolute.clone(), source });
+				},
+			}
+		}
+		if committed {
+			self.applied(None).map(Some)
+		} else {
+			Ok(None)
+		}
+	}
+
 	fn apply(&self) -> Result<serde_json::Value, ProposalActionError> {
 		validate_revisions(&self.prepared)?;
 		let generation = SystemTime::now()
@@ -1053,6 +1096,45 @@ mod tests {
 			parse_errors_total: 0,
 			files_searched:     1,
 		}
+	}
+
+	#[test]
+	fn an_authority_writer_commits_without_a_disk_rename() {
+		use crate::direct_writes::{AuthorityWrite, DirectWrites};
+
+		#[derive(Debug)]
+		struct Authority {
+			committed: std::sync::Mutex<Vec<(PathBuf, Vec<u8>)>>,
+		}
+
+		impl DirectWrites for Authority {
+			fn limit(&self) -> Option<&dyn crate::direct_writes::LimitedWrites> {
+				None
+			}
+
+			fn commit_file(&self, path: &Path, content: &[u8]) -> std::io::Result<AuthorityWrite> {
+				self
+					.committed
+					.lock()
+					.expect("lock")
+					.push((path.to_path_buf(), content.to_vec()));
+				Ok(AuthorityWrite::Committed)
+			}
+		}
+
+		let root = tempfile::tempdir().expect("tempdir");
+		let path = root.path().join("sample.rs");
+		fs::write(&path, b"fn old() {}\n").expect("fixture");
+		let authority = Arc::new(Authority { committed: std::sync::Mutex::new(Vec::new()) });
+		let mut staged = action(root.path(), &path, b"fn old() {}\n", "fn new() {}\n");
+		staged.writes = authority.clone();
+		staged
+			.finalize(&ProposalDecision::Resolve { reason: sf!("Apply the reviewed rewrite.") })
+			.expect("authority commit");
+		assert_eq!(fs::read(&path).expect("unchanged disk"), b"fn old() {}\n");
+		let committed = authority.committed.lock().expect("lock");
+		assert_eq!(committed.len(), 1);
+		assert_eq!(committed[0].1, b"fn new() {}\n");
 	}
 
 	#[test]
