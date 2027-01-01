@@ -9,7 +9,6 @@
 //! on those engines. Every method has a default that reports the feature
 //! as unavailable, so a headless or test host needs no implementation.
 
-use parking_lot::Mutex;
 use std::{path::PathBuf, sync::Arc, time::Duration};
 
 use flume::{Receiver, Sender};
@@ -17,8 +16,7 @@ use omp_core::Str;
 use parking_lot::Mutex;
 use thiserror::Error;
 
-use crate::history::HistoryEntry;
-use crate::overlays::job_output::OutputWindow;
+use crate::{history::HistoryEntry, overlays::job_output::OutputWindow};
 
 /// Why a service request could not be served.
 #[derive(Clone, Debug, Error, Eq, PartialEq)]
@@ -1248,7 +1246,7 @@ impl Mutations for NoMutations {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct JobOutputTarget {
 	/// The named process's name.
-	pub name: Str,
+	pub name:       Str,
 	/// The named process's generation counter.
 	pub generation: u64,
 }
