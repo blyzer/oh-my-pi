@@ -76,6 +76,19 @@ Gaps:
 Unverified: nothing was built or run for this record, and whether every caller reaches
 `compose_kernel` with equivalent options was not compared.
 
+## Verify
+
+```sh
+rg -n "pub async fn compose_kernel" crates/driver/src/headless/kernel.rs
+rg -n "compose_kernel\(" crates/app/src crates/driver/src -g '*.rs'
+```
+
+**Expected:** the function is defined, and callers exist in chat, session ops, standalone tools, subagent, cleanse, compress and ADW. This does not prove every caller passes equivalent options, and it does not prove `Kernel::new` is unreachable.
+
+## Re-audit (2027-01-01)
+
+The single-composition rule is already this record. `compose_kernel` is still the production constructor (`crates/driver/src/headless/kernel.rs:2657`) and is still called from the shipped paths named above. The sdk gap is an exception the owner has to accept or close. It is not a new decision, so no new ADR number is added.
+
 ## References
 
 - 0001 (modes as architecture tests), 0002 (one owner), 0005 (views are projections),

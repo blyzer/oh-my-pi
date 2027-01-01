@@ -12,7 +12,7 @@ rewrite of `pi`: port observable behavior, not TS shape.
   dispatch delegates to `omp-envd` entry points and does not make app the host.
 - `crates/driver`: headless coding-agent composition — discovery, con context
   and cfg execution, registries, environment wiring, and subagent spawn.
-  `compose_kernel` is the production construction boundary. `crates/driver` +
+  `compose_kernel` is the production construction boundary (0089). `crates/driver` +
   `crates/app` = the production stack (driver composes, app presents); other
   libraries NEVER build a second production stack.
 - `crates/journal`: authoritative `.oms` journal and blob CAS. `crates/dom`:
@@ -583,6 +583,8 @@ clone).
   process-tree cleanup.
 - File edits go through the envd document authority (versioned CAS + fuzzy
   3-way rebase, typed conflict ranges) — never pi's direct disk read/write.
+  The implemented contract, the exact-rebase mismatch, and the `ast_edit` gap
+  are in 0091. Dialect selection is in 0094.
 - Tools: minimal fixed wire roster; optional capabilities/MCP ride `dyn`
   builtin devices — NEVER pi's discoverable `loadMode`/dynamic schema
   mutation (prompt-cache invalidation). Versioned identities (`name@rev`);
