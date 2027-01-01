@@ -21,13 +21,14 @@ use omp_ext::workspace_trust::WorkspaceTrust;
 use omp_proto::{
 	document::v1::{
 		self as pb, LspWriteScope, client_frame, commit_transaction_response, document_target,
-		server_frame,
+		read_document_response, read_selection, server_frame,
 	},
 	lsp::{Diagnostic, Severity},
 };
 #[cfg(feature = "cap-ssh")]
 use omp_ssh::SshService;
 use parking_lot::{Mutex, RwLock};
+use prost::Message;
 use thiserror::Error;
 #[cfg(unix)]
 use tokio::net::UnixStream;
@@ -1345,15 +1346,66 @@ impl DocumentHost {
 	/// Each item is `(path, previous, next)`. A rejected transaction changes
 	/// nothing. A partial commit is rolled back to `previous` before this
 	/// returns an error.
+	pub(crate) fn read_base_blocking(&self, path: &Path) -> io::Result<(Vec<u8>, Vec<u8>)> {
+		let host = self.clone();
+		let path = path.to_path_buf();
+		let work = async move { host.read_base(&path).await };
+		let handle = tokio::runtime::Handle::try_current().map_err(|_| {
+			io::Error::new(io::ErrorKind::Unsupported, "document authority has no runtime")
+		})?;
+		std::thread::spawn(move || handle.block_on(work))
+			.join()
+			.map_err(|_| io::Error::other("document authority read thread panicked"))?
+	}
+
+	async fn read_base(&self, path: &Path) -> io::Result<(Vec<u8>, Vec<u8>)> {
+		let uri = url::Url::from_file_path(path)
+			.map_err(|()| io::Error::new(io::ErrorKind::InvalidInput, "path has no file URI"))?;
+		let cancel = CancellationToken::new();
+		let lease = self
+			.open(Str::new(uri.as_str()), None, &cancel)
+			.await
+			.map_err(|error| io::Error::other(error.to_string()))?;
+		let revision = lease
+			.revision()
+			.map_err(|error| io::Error::other(error.to_string()))?;
+		let response = self
+			.read(
+				&lease,
+				pb::ReadSelection {
+					selection: Some(read_selection::Selection::Whole(pb::WholeDocument {})),
+				},
+				&cancel,
+			)
+			.await;
+		let closed = self.close(lease, &cancel).await;
+		let response = response.map_err(|error| io::Error::other(error.to_string()))?;
+		closed.map_err(|error| io::Error::other(error.to_string()))?;
+		let bytes = match response.body {
+			Some(read_document_response::Body::Content(content)) => content.to_vec(),
+			_ => return Err(io::Error::other("document authority omitted the file bytes")),
+		};
+		let mut encoded = Vec::new();
+		revision
+			.encode(&mut encoded)
+			.map_err(|error| io::Error::other(error.to_string()))?;
+		Ok((bytes, encoded))
+	}
+
 	pub(crate) fn commit_files_text_blocking(
 		&self,
-		files: &[(&Path, &[u8], &[u8])],
+		files: &[(&Path, &[u8], &[u8], &[u8])],
 	) -> io::Result<()> {
 		let host = self.clone();
 		let owned = files
 			.iter()
-			.map(|(path, previous, next)| {
-				((*path).to_path_buf(), Bytes::copy_from_slice(previous), Bytes::copy_from_slice(next))
+			.map(|(path, previous, next, revision)| {
+				(
+					(*path).to_path_buf(),
+					Bytes::copy_from_slice(previous),
+					Bytes::copy_from_slice(next),
+					Bytes::copy_from_slice(revision),
+				)
 			})
 			.collect::<Vec<_>>();
 		let work = async move { host.commit_files_text(owned).await };
@@ -1365,25 +1417,25 @@ impl DocumentHost {
 			.map_err(|_| io::Error::other("document authority commit thread panicked"))?
 	}
 
-	async fn commit_files_text(&self, files: Vec<(PathBuf, Bytes, Bytes)>) -> io::Result<()> {
+	async fn commit_files_text(&self, files: Vec<(PathBuf, Bytes, Bytes, Bytes)>) -> io::Result<()> {
 		if files.is_empty() {
 			return Ok(());
 		}
 		let cancel = CancellationToken::new();
 		let mut leases = Vec::with_capacity(files.len());
 		let mut operations = Vec::with_capacity(files.len());
-		for (path, _previous, next) in &files {
+		for (path, _previous, next, pinned) in &files {
+			if pinned.is_empty() {
+				return Err(io::Error::other("ast_edit preview did not pin an authority revision"));
+			}
+			let revision = pb::Revision::decode(pinned.as_ref())
+				.map_err(|error| io::Error::other(error.to_string()))?;
 			let uri = url::Url::from_file_path(path)
 				.map_err(|()| io::Error::new(io::ErrorKind::InvalidInput, "path has no file URI"))?;
-			let lease = self
-				.open(Str::new(uri.as_str()), None, &cancel)
-				.await
-				.map_err(|error| io::Error::other(error.to_string()))?;
-			let revision = lease
-				.revision()
-				.map_err(|error| io::Error::other(error.to_string()))?;
 			operations.push(pb::DocumentMutation {
-				document:  Some(lease_target(&lease)),
+				document:  Some(pb::DocumentTarget {
+					target: Some(document_target::Target::Uri(uri.to_string())),
+				}),
 				operation: Some(pb::document_mutation::Operation::Text(pb::TextMutation {
 					base_revision: Some(revision),
 					change:        Some(pb::text_mutation::Change::ProposedContent(next.clone())),
@@ -1391,7 +1443,6 @@ impl DocumentHost {
 					format_policy: pb::FormatPolicy::Disabled as i32,
 				})),
 			});
-			leases.push(lease);
 		}
 		let transaction_id = file_commit_id();
 		let response = self
@@ -1434,13 +1485,13 @@ impl DocumentHost {
 
 	async fn rollback_landed_files(
 		&self,
-		files: &[(PathBuf, Bytes, Bytes)],
+		files: &[(PathBuf, Bytes, Bytes, Bytes)],
 		partial: &pb::TransactionPartiallyCommitted,
 		cancel: &CancellationToken,
 	) -> io::Result<()> {
 		let mut operations = Vec::new();
 		for operation in partial.committed_operations.iter().rev() {
-			let Some((_, previous, _)) = files.get(operation.operation_index as usize) else {
+			let Some((_, previous, ..)) = files.get(operation.operation_index as usize) else {
 				return Err(io::Error::other(
 					"partial transaction named an unknown file; rollback could not be planned",
 				));
@@ -2998,6 +3049,60 @@ mod tests {
 	}
 
 	#[tokio::test]
+	async fn an_editor_change_after_preview_is_not_overwritten() {
+		let project = tempfile::tempdir().expect("workspace");
+		let project_root = std::fs::canonicalize(project.path()).expect("canonical workspace");
+		let socket_dir = tempfile::tempdir().expect("socket directory");
+		let socket = socket_dir.path().join("document.sock");
+		let path = project_root.join("edited.txt");
+		std::fs::write(&path, "fn old() {}\n").expect("seed");
+		let (server, host) = TestDocServer::start(&project_root, &socket).await;
+		let result = time::timeout(TEST_TIMEOUT, async {
+			let config = crate::docserver::ServerConfig::new(&project_root).expect("config");
+			let uri = Str::from(config.file_uri(&path).expect("uri").to_string());
+			let (preview, revision) = host.read_base(&path).await.expect("preview pin");
+			assert_eq!(preview, b"fn old() {}\n");
+			let cancel = CancellationToken::new();
+			let mut lease = host.open(uri, None, &cancel).await.expect("open");
+			let edited = host
+				.commit(
+					&mut lease,
+					file_commit_id(),
+					pb::TextMutation {
+						base_revision: None,
+						change:        Some(pb::text_mutation::Change::ProposedContent(
+							Bytes::from_static(b"fn edited() {}\n"),
+						)),
+						stale_policy:  pb::StalePolicy::Fail as i32,
+						format_policy: pb::FormatPolicy::Disabled as i32,
+					},
+					&cancel,
+				)
+				.await
+				.expect("editor change");
+			assert!(matches!(
+				edited.outcome,
+				Some(commit_transaction_response::Outcome::Committed(_))
+			));
+			host.close(lease, &cancel).await.expect("close");
+			let rejected = host
+				.commit_files_text(vec![(
+					path.clone(),
+					Bytes::from_static(b"fn old() {}\n"),
+					Bytes::from_static(b"fn new() {}\n"),
+					Bytes::from(revision),
+				)])
+				.await;
+			assert!(rejected.is_err(), "a preview pin must not replace the editor head");
+			let (after, _) = host.read_base(&path).await.expect("authority bytes");
+			assert_eq!(after, b"fn edited() {}\n");
+		})
+		.await;
+		server.stop().await;
+		result.expect("editor conflict test timed out");
+	}
+
+	#[tokio::test]
 	async fn a_stale_second_file_does_not_leave_the_first_rewrite() {
 		let project = tempfile::tempdir().expect("workspace");
 		let project_root = std::fs::canonicalize(project.path()).expect("canonical workspace");
@@ -3155,6 +3260,7 @@ mod tests {
 						first_path.clone(),
 						Bytes::from_static(b"one\n"),
 						Bytes::from_static(b"LANDED\n"),
+						Bytes::new(),
 					)],
 					&partial,
 					&cancel,

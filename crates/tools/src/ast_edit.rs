@@ -214,6 +214,9 @@ struct Prepared {
 	replacements: u32,
 	before:       [u8; 32],
 	after:        [u8; 32],
+	/// Opaque authority revision captured with `original`. Empty for a disk
+	/// read.
+	revision:     Vec<u8>,
 }
 
 impl Tool for AstEdit {
@@ -391,28 +394,42 @@ impl Tool for AstEdit {
 					)));
 					return;
 				}
-				let mut original = Vec::with_capacity(byte_len as usize);
-				let read_result = omp_walker::open_file(&absolute).and_then(|file| {
-					file
-						.take(MAX_FILE_BYTES + 1)
-						.read_to_end(&mut original)
-						.map(|_| ())
-				});
-				if let Err(error) = read_result {
-					let message = Str::new(error.to_string());
-					// Walks leave process files out, so the caller named this one.
-					if omp_walker::process_refusal(&error).is_some() {
-						yield done(Err(Fault { message }));
-						return;
-					}
-					push_advisory(
-						&mut advisories,
-						&mut advisories_total,
-						file.relative_path,
-						message,
-					);
-					continue;
-				}
+				let (original, revision) = match self.writes.read_base(&absolute) {
+					Ok(Some(pinned)) => pinned,
+					Ok(None) => {
+						let mut original = Vec::with_capacity(byte_len as usize);
+						let read_result = omp_walker::open_file(&absolute).and_then(|file| {
+							file
+								.take(MAX_FILE_BYTES + 1)
+								.read_to_end(&mut original)
+								.map(|_| ())
+						});
+						if let Err(error) = read_result {
+							let message = Str::new(error.to_string());
+							if omp_walker::process_refusal(&error).is_some() {
+								yield done(Err(Fault { message }));
+								return;
+							}
+							push_advisory(
+								&mut advisories,
+								&mut advisories_total,
+								file.relative_path,
+								message,
+							);
+							continue;
+						}
+						(original, Vec::new())
+					},
+					Err(error) => {
+						push_advisory(
+							&mut advisories,
+							&mut advisories_total,
+							file.relative_path,
+							Str::new(error.to_string()),
+						);
+						continue;
+					},
+				};
 				if original.len() as u64 > MAX_FILE_BYTES {
 					push_advisory(
 						&mut advisories,
@@ -464,6 +481,7 @@ impl Tool for AstEdit {
 						original,
 						updated,
 						replacements,
+						revision,
 					});
 				}
 			}
@@ -625,7 +643,14 @@ impl AstEditAction {
 		let files = self
 			.prepared
 			.iter()
-			.map(|item| (item.absolute.as_path(), item.original.as_slice(), item.updated.as_bytes()))
+			.map(|item| {
+				(
+					item.absolute.as_path(),
+					item.original.as_slice(),
+					item.updated.as_bytes(),
+					item.revision.as_slice(),
+				)
+			})
 			.collect::<Vec<_>>();
 		match self.writes.commit_files(&files) {
 			Ok(crate::direct_writes::AuthorityWrite::Unsupported) => Ok(None),
@@ -1070,6 +1095,7 @@ mod tests {
 				replacements: 1,
 				before:       *Hash32::sum(original).as_bytes(),
 				after:        *Hash32::sum(updated.as_bytes()).as_bytes(),
+				revision:     Vec::new(),
 			}],
 			files:              vec![ChangedFile {
 				path:         Str::new("sample.rs"),
@@ -1102,11 +1128,11 @@ mod tests {
 
 			fn commit_files(
 				&self,
-				files: &[(&Path, &[u8], &[u8])],
+				files: &[(&Path, &[u8], &[u8], &[u8])],
 			) -> std::io::Result<AuthorityWrite> {
 				let mut committed = self.committed.lock().expect("lock");
 				assert!(committed.is_empty(), "one transaction, not one call per file");
-				for (path, _previous, next) in files {
+				for (path, _previous, next, _revision) in files {
 					committed.push(((*path).to_path_buf(), next.to_vec()));
 				}
 				Ok(AuthorityWrite::Committed)

@@ -292,9 +292,13 @@ impl DirectWrites for DocumentHost {
 			.map(|boundary| boundary as &dyn LimitedWrites)
 	}
 
+	fn read_base(&self, path: &std::path::Path) -> std::io::Result<Option<(Vec<u8>, Vec<u8>)>> {
+		self.read_base_blocking(path).map(Some)
+	}
+
 	fn commit_files(
 		&self,
-		files: &[(&std::path::Path, &[u8], &[u8])],
+		files: &[(&std::path::Path, &[u8], &[u8], &[u8])],
 	) -> std::io::Result<omp_tools::direct_writes::AuthorityWrite> {
 		self.commit_files_text_blocking(files)?;
 		Ok(omp_tools::direct_writes::AuthorityWrite::Committed)

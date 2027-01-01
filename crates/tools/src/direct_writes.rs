@@ -23,13 +23,23 @@ pub trait DirectWrites: fmt::Debug + Send + Sync {
 	/// The limit that holds now, or `None` where a tool may write as the user.
 	fn limit(&self) -> Option<&dyn LimitedWrites>;
 
+	/// Reads the authority bytes and the revision they were read at.
+	///
+	/// `Ok(None)` means this writer is not an authority. The pair is
+	/// `(bytes, revision)`. The revision is opaque to the caller.
+	fn read_base(&self, path: &Path) -> io::Result<Option<(Vec<u8>, Vec<u8>)>> {
+		let _ = path;
+		Ok(None)
+	}
+
 	/// Commits every file in one document transaction.
 	///
-	/// Each item is `(path, previous, next)`. The default is
+	/// Each item is `(path, previous, next, revision)`. `previous` and
+	/// `revision` are the preview pin. The default is
 	/// [`AuthorityWrite::Unsupported`]. An authority writer must not fall back
-	/// to its own disk write: a commit error is returned as `Err`. A later
-	/// conflict must not leave an earlier file committed.
-	fn commit_files(&self, files: &[(&Path, &[u8], &[u8])]) -> io::Result<AuthorityWrite> {
+	/// to its own disk write, and must not replace `revision` with the live
+	/// head. A later conflict must not leave an earlier file committed.
+	fn commit_files(&self, files: &[(&Path, &[u8], &[u8], &[u8])]) -> io::Result<AuthorityWrite> {
 		let _ = files;
 		Ok(AuthorityWrite::Unsupported)
 	}
