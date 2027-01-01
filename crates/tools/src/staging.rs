@@ -85,6 +85,9 @@ pub enum ProposalActionError {
 		/// Document whose revision changed.
 		path: PathBuf,
 	},
+	/// The session may not change one of the staged documents.
+	#[error(transparent)]
+	Denied(#[from] omp_tool::WriteScopeDenied),
 	/// A filesystem operation failed.
 	#[error("staged proposal filesystem operation failed")]
 	Io {

@@ -637,7 +637,8 @@ impl ControlAuthority for ProductionEnvdControlAuthority {
 }
 
 struct ProductionMcpControlFactory {
-	mcp: Arc<McpService>,
+	mcp:   Arc<McpService>,
+	hooks: Arc<omp_contract::HookGate>,
 }
 
 impl ControlAuthorityFactory for ProductionMcpControlFactory {
@@ -652,11 +653,17 @@ impl ControlAuthorityFactory for ProductionMcpControlFactory {
 			.ok_or_else(|| {
 				ControlCompositionError::unavailable("mcp", "the Environment MCP manager is not bound")
 			})?;
-		Ok(Arc::new(ProductionMcpControlAuthority { identity, control, cancellation }))
+		Ok(Arc::new(ProductionMcpControlAuthority {
+			identity,
+			control,
+			cancellation,
+			hooks: Arc::clone(&self.hooks),
+		}))
 	}
 }
 
 struct ProductionMcpControlAuthority {
+	hooks:        Arc<omp_contract::HookGate>,
 	identity:     Arc<ControlConnectionIdentity>,
 	control:      McpControl,
 	cancellation: CancellationToken,
@@ -700,13 +707,16 @@ impl ControlAuthority for ProductionMcpControlAuthority {
 		arguments: serde_json::Map<String, serde_json::Value>,
 	) -> Result<serde_json::Value, ControlProtocolError> {
 		self.authorize(&context, operation.as_str(), &arguments)?;
+		let mut arguments = serde_json::Value::Object(arguments);
+		if operation == "omp.mcp.invoke" {
+			self
+				.control
+				.admit_invoke(&context, &self.hooks, &mut arguments)
+				.await?;
+		}
 		self
 			.control
-			.dispatch_with_cancel(
-				operation.as_str(),
-				serde_json::Value::Object(arguments),
-				self.cancellation.child_token(),
-			)
+			.dispatch_with_cancel(operation.as_str(), arguments, self.cancellation.child_token())
 			.await
 			.map_err(|error| {
 				ControlProtocolError::new(
@@ -924,25 +934,6 @@ pub(in crate::server) fn production_control_authorities(
 	);
 	let registry_owner = RegistryControlFactory::new(manifests.as_ref().clone());
 	let callbacks = CallbackDispatcherSlot::new();
-	let device_factory = DeviceControlFactory::new(
-		Arc::clone(&registry_owner),
-		callbacks.clone(),
-		Arc::new(ProductionDeviceCatalogObserver),
-		Arc::new(ProductionDeviceInvocationAdmission),
-	);
-	#[cfg(feature = "cap-forge")]
-	let forge_devices = {
-		let client = crate::forge_adapter::LiveForgeDeviceClient::default();
-		client.bind(device_factory.forge_invoker());
-		client
-	};
-	#[cfg(feature = "cap-ci")]
-	let ci_devices = {
-		let client = crate::forge_adapter::LiveCiDeviceClient::default();
-		client.bind(device_factory.ci_invoker());
-		client
-	};
-	let devices: Arc<dyn ControlAuthorityFactory> = device_factory;
 	let extension_settings = extensions
 		.iter()
 		.map(|extension| {
@@ -963,6 +954,25 @@ pub(in crate::server) fn production_control_authorities(
 		extension_settings,
 		extension_tool_call_timeout,
 	);
+	let device_factory = DeviceControlFactory::new(
+		Arc::clone(&registry_owner),
+		callbacks.clone(),
+		Arc::new(ProductionDeviceCatalogObserver),
+		Arc::new(ProductionDeviceInvocationAdmission { hooks: hooks.admission_gate() }),
+	);
+	#[cfg(feature = "cap-forge")]
+	let forge_devices = {
+		let client = crate::forge_adapter::LiveForgeDeviceClient::default();
+		client.bind(device_factory.forge_invoker());
+		client
+	};
+	#[cfg(feature = "cap-ci")]
+	let ci_devices = {
+		let client = crate::forge_adapter::LiveCiDeviceClient::default();
+		client.bind(device_factory.ci_invoker());
+		client
+	};
+	let devices: Arc<dyn ControlAuthorityFactory> = device_factory;
 	hooks.bind_mcp_drop_journal(Arc::clone(telemetry), session_id.clone());
 	let hooks_factory: Arc<dyn ControlAuthorityFactory> = hooks.clone();
 	let envd: Arc<dyn ControlAuthorityFactory> = Arc::new(ProductionEnvdControlFactory {
@@ -1017,7 +1027,10 @@ pub(in crate::server) fn production_control_authorities(
 			hooks.continuations(),
 			Arc::new(UnboundAgentsControlFactory),
 		)),
-		Arc::new(ProductionMcpControlFactory { mcp: Arc::clone(mcp) }),
+		Arc::new(ProductionMcpControlFactory {
+			mcp:   Arc::clone(mcp),
+			hooks: hooks.admission_gate(),
+		}),
 	);
 	ProductionControlBindings {
 		factory: Arc::new(

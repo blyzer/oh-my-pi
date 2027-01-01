@@ -55,6 +55,11 @@ pub struct ShellExecHost {
 impl ShellExecHost {
 	/// Binds shell execution to the workspace root URI used for sessions and
 	/// detached processes.
+	///
+	/// # Errors
+	///
+	/// [`ExecError::InvalidCwd`] when `cwd_uri` names no local directory: the
+	/// sandbox needs one, and without it commands would run unconfined.
 	pub(crate) fn new(
 		host: ExecHost,
 		blobs: BlobHost,
@@ -62,14 +67,14 @@ impl ShellExecHost {
 		resolvers: Arc<ResolverTable<UrlResolver>>,
 		settings: ShellSettings,
 		sandbox: &SandboxSettings,
-	) -> Self {
+	) -> Result<Self, ExecError> {
+		let root = Url::parse(&cwd_uri)
+			.ok()
+			.and_then(|uri| uri.to_file_path().ok())
+			.ok_or_else(|| ExecError::InvalidCwd { uri: cwd_uri.clone() })?;
 		host.configure_shell(&settings);
-		if let Ok(uri) = Url::parse(&cwd_uri)
-			&& let Ok(root) = uri.to_file_path()
-		{
-			host.configure_sandbox(sandbox, &root);
-		}
-		Self { host, blobs, cwd_uri, resolvers, settings }
+		host.configure_sandbox(sandbox, &root);
+		Ok(Self { host, blobs, cwd_uri, resolvers, settings })
 	}
 }
 impl ShellExecHost {
@@ -681,6 +686,7 @@ mod tests {
 			ShellSettings::default(),
 			&SandboxSettings::default(),
 		)
+		.expect("a local workspace")
 	}
 
 	#[cfg(unix)]
@@ -719,7 +725,8 @@ mod tests {
 			Arc::new(ResolverTable::default()),
 			ShellSettings::default(),
 			&SandboxSettings { mode: ExecSandboxMode::Off, ..SandboxSettings::default() },
-		);
+		)
+		.expect("a local workspace");
 		let tool = omp_tools::shell::shell(host);
 		let caps = PromptCaps::for_tool(
 			CapsBase {
@@ -819,7 +826,8 @@ mod tests {
 			Arc::new(ResolverTable::default()),
 			ShellSettings::default(),
 			&SandboxSettings { mode: ExecSandboxMode::WorkspaceWrite, ..SandboxSettings::default() },
-		);
+		)
+		.expect("a local workspace");
 		let session = host
 			.open_session(SessionOptions::default())
 			.await
@@ -974,7 +982,8 @@ mod tests {
 			Arc::new(ResolverTable::default()),
 			ShellSettings::default(),
 			&SandboxSettings { mode: ExecSandboxMode::WorkspaceWrite, ..SandboxSettings::default() },
-		);
+		)
+		.expect("a local workspace");
 		let approver = tokio::spawn(async move {
 			let request = inbox.recv().await.expect("sandbox approval ticket");
 			let reason = request
@@ -1157,7 +1166,8 @@ mod tests {
 				deny_domains: deny.iter().copied().map(Str::new_static).collect(),
 				..SandboxSettings::default()
 			},
-		);
+		)
+		.expect("a local workspace");
 		AmendingHost { host, prompts, approver }
 	}
 

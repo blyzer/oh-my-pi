@@ -142,7 +142,17 @@ impl History {
 		} else {
 			options.write(true).truncate(true);
 		}
-		let mut file = options.create(true).open(history_file_path)?;
+		let file = options.create(true).open(history_file_path)?;
+		self.write_to(file, unsaved_items_only, write_timestamps)
+	}
+
+	/// Writes history to an already opened `file`.
+	pub(crate) fn write_to(
+		&mut self,
+		mut file: impl Write,
+		unsaved_items_only: bool,
+		write_timestamps: bool,
+	) -> Result<(), error::Error> {
 		for item in &mut self.items {
 			if unsaved_items_only && !item.dirty {
 				continue;

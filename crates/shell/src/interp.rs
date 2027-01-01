@@ -5,7 +5,7 @@ use std::{
 	collections::VecDeque,
 	ffi::{OsStr, OsString},
 	fs,
-	future::Future,
+	future::{self, Future},
 	io,
 	io::Write,
 	iter,
@@ -13,6 +13,7 @@ use std::{
 	pin::Pin,
 	sync::Arc,
 	thread,
+	time::Duration,
 };
 
 use itertools::Itertools;
@@ -21,11 +22,13 @@ use tokio_util::sync::CancellationToken;
 use crate::{
 	ShellFd, SourceInfo,
 	arithmetic::{self, ExpandAndEvaluate},
+	background::{self, JobPlace},
 	commands::{self, CommandArg},
 	env::{EnvironmentLookup, EnvironmentScope, ScopeGuard, valid_variable_name},
-	error, expansion, extendedtests, extensions, ioutils, jobs, openfiles,
+	error, expansion, extendedtests, extensions, ioutils, jobs, keywords, openfiles,
 	openfiles::{OpenFile, OpenFileEntry, OpenFiles},
 	parser::ast::{self, CommandPrefixOrSuffixItem},
+	processes::CancelGrace,
 	results::{ExecutionExitCode, ExecutionResult, ExecutionSpawnResult, ExecutionWaitResult},
 	shell::Shell,
 	sys, timing,
@@ -90,7 +93,19 @@ pub trait SpawnObserver: Send + Sync {
 	/// Reports a freshly spawned external child. `pgid` is the child's process
 	/// group id when known (always its own pid under `NewProcessGroup`).
 	fn on_spawn(&self, pid: i32, pgid: Option<i32>);
+
+	/// How long a cancelled run leaves its children to a host that ends them
+	/// itself. Asked once the run is cancelled, so a host sets it before it
+	/// cancels. The shell kills what is left after that.
+	///
+	/// Zero, the default, kills at once. It is also the right answer as long as
+	/// the host has not cancelled the run: a builtin such as `timeout` cancels
+	/// its command in the same way, and nobody else signals those children.
+	fn cancel_grace(&self) -> Duration {
+		Duration::ZERO
+	}
 }
+
 /// File-operation admission consulted by in-process shell filesystem access.
 ///
 /// Implementations receive the complete requested operation so protected
@@ -102,6 +117,32 @@ pub trait PathPolicy: Send + Sync {
 	/// Checks whether `path` (absolute) may be mutated or removed.
 	fn check_write(&self, path: &Path) -> Result<(), PathDenied>;
 
+	/// Checks whether the entry `path` (absolute) names, and not what a link
+	/// there leads to, may get another name: be renamed, moved by copying, or
+	/// linked.
+	///
+	/// A rule names a path, so an entry under another name would be out of it. A
+	/// policy that denies more than writes overrides this to refuse an entry
+	/// that is denied, or is a directory above one.
+	fn check_move(&self, path: &Path) -> Result<(), PathDenied> {
+		self.check_write(path)
+	}
+
+	/// Checks whether the entry `path` (absolute) names may be removed. A link
+	/// there is judged by where it stands, and not by where it leads, because
+	/// removing it changes nothing there.
+	fn check_remove(&self, path: &Path) -> Result<(), PathDenied> {
+		self.check_write(path)
+	}
+
+	/// Whether `path` (absolute) may be mutated, asked to choose how a file is
+	/// handed to a command and not because the script tried to write it. A
+	/// policy that records what [`PathPolicy::check_write`] refuses overrides
+	/// this to answer without a record.
+	fn admits_write(&self, path: &Path) -> bool {
+		self.check_write(path).is_ok()
+	}
+
 	/// Opens `path` for the requested operation after atomically authorizing it.
 	///
 	/// A refusal is [`OpenError::Denied`]; an admitted open the filesystem
@@ -109,6 +150,18 @@ pub trait PathPolicy: Send + Sync {
 	/// callers report it as the ordinary failure it is, not as a sandbox
 	/// denial.
 	fn open(&self, path: &Path, request: OpenRequest) -> Result<fs::File, OpenError>;
+
+	/// Does the same for a named pipe, but never waits for its other end. The
+	/// file gets `O_NONBLOCK`, and an open for writing while nobody reads is an
+	/// [`OpenError::Io`] with `ENXIO`. A policy that does not override this
+	/// blocks the thread until the other end is there.
+	fn open_without_waiting(
+		&self,
+		path: &Path,
+		request: OpenRequest,
+	) -> Result<fs::File, OpenError> {
+		self.open(path, request)
+	}
 }
 
 /// Failure of one [`PathPolicy::open`].
@@ -171,12 +224,27 @@ pub struct PathDenied {
 	pub access: PathAccess,
 }
 
+impl PathDenied {
+	/// The denial `error` carries when a policy, rather than the filesystem,
+	/// refused an open (see [`OpenError`]).
+	pub(crate) fn from_open(error: &io::Error) -> Option<Self> {
+		error.get_ref()?.downcast_ref::<Self>().cloned()
+	}
+}
+
 /// Rewrites external-command launches with a sandbox prefix and environment
 /// filter.
 pub trait SpawnWrapper: Send + Sync {
 	/// Launcher program and prefix arguments to prepend before the resolved
-	/// program, if any.
+	/// program, if any. Asked for once per launch, right before it: a wrapper
+	/// may bring its policy up to date here.
 	fn launcher(&self) -> Option<(&OsStr, &[OsString])>;
+
+	/// Whether launches get a [`SpawnWrapper::launcher`]. Meant to cost nothing,
+	/// unlike asking for the launcher itself.
+	fn confines(&self) -> bool {
+		self.launcher().is_some()
+	}
 
 	/// Returns whether an exported environment variable may reach external
 	/// children.
@@ -230,6 +298,10 @@ pub trait ProcessScope: Send + Sync {
 pub struct ExecutionParameters {
 	/// The open files tracked by the current context.
 	open_files:               OpenFiles,
+	/// The terminals among the standard streams the caller set. Redirections do
+	/// not change this: they act on `open_files`.
+	#[cfg(unix)]
+	run_terminals:            crate::sys::commands::RunTerminals,
 	/// Policy for how to manage spawned external processes.
 	pub process_group_policy: ProcessGroupPolicy,
 	/// Whether external commands spawned in this context should reparent out of
@@ -239,6 +311,8 @@ pub struct ExecutionParameters {
 	pub detach_reparent:      bool,
 	/// Optional cancellation token shared with callers.
 	cancel_token:             Option<CancellationToken>,
+	/// What the host has to end the children of a run that it cancels.
+	cancel_grace:             CancelGrace,
 	/// Optional command-output marker hook.
 	command_output_marker:    Option<Arc<dyn ExternalCommandOutputMarker>>,
 	/// Whether command-output marking was disabled by shell syntax that can
@@ -259,12 +333,37 @@ pub struct ExecutionParameters {
 	/// Whether builtins must preserve the embedding process's image and global
 	/// state.
 	protect_host_process:     bool,
+	/// Fires when a redirection begins to wait for the other end of a named
+	/// pipe, for whoever has something else to do meanwhile.
+	pipe_wait_begun:          Option<CancellationToken>,
+	/// Whether the redirections are those of an `exec` that keeps them.
+	kept_by_exec:             bool,
 }
 
 impl ExecutionParameters {
 	/// Assigns a cancellation token for this execution.
 	pub fn set_cancel_token(&mut self, token: CancellationToken) {
 		self.cancel_token = Some(token);
+		self.cancel_grace = CancelGrace::new(self.spawn_observer.clone());
+	}
+
+	/// Gives this execution a cancellation token of its own, which also fires
+	/// with the one it had. They share the grace of the run.
+	pub(crate) fn split_cancel_token(&mut self) -> CancellationToken {
+		let token = self
+			.cancel_token
+			.as_ref()
+			.map_or_else(CancellationToken::new, CancellationToken::child_token);
+		self.cancel_token = Some(token.clone());
+		token
+	}
+
+	pub(crate) const fn pipe_wait_begun(&self) -> Option<&CancellationToken> {
+		self.pipe_wait_begun.as_ref()
+	}
+
+	pub(crate) const fn cancel_grace(&self) -> &CancelGrace {
+		&self.cancel_grace
 	}
 
 	/// Returns the cancellation token, if present.
@@ -301,6 +400,7 @@ impl ExecutionParameters {
 
 	/// Assigns a spawn-observer hook for this execution.
 	pub fn set_spawn_observer(&mut self, observer: Arc<dyn SpawnObserver>) {
+		self.cancel_grace = CancelGrace::new(Some(observer.clone()));
 		self.spawn_observer = Some(observer);
 	}
 
@@ -447,12 +547,32 @@ impl ExecutionParameters {
 
 	/// Sets the given file descriptor to the provided open file.
 	///
+	/// This is for the caller that starts a run. A terminal set here as a
+	/// standard stream is the run's own, which a sandboxed command may get; see
+	/// [`Self::stream_devices`].
+	///
 	/// # Arguments
 	///
 	/// * `fd` - The file descriptor number to set.
 	/// * `file` - The open file to set.
 	pub fn set_fd(&mut self, fd: ShellFd, file: OpenFile) {
+		#[cfg(unix)]
+		self.run_terminals.record(fd, &file);
 		self.open_files.set_fd(fd, file);
+	}
+
+	/// The character devices a sandboxed command of this run may get as standard
+	/// input, output or error: the harmless ones and the run's own terminals.
+	/// For a stream the caller did not set, that is this process's own.
+	#[cfg(unix)]
+	pub fn stream_devices(&self) -> crate::sys::commands::AdmittedDevices {
+		crate::sys::commands::AdmittedDevices::for_streams(&self.run_terminals)
+	}
+
+	/// The open files these parameters set themselves, without the shell's.
+	#[cfg(unix)]
+	pub(crate) const fn own_open_files(&self) -> &OpenFiles {
+		&self.open_files
 	}
 
 	/// Iterates over all open file descriptors in this context.
@@ -754,11 +874,42 @@ async fn try_spawn_pipeline_as_job<SE: extensions::ShellExtensions>(
 	let mut subshell = shell.clone();
 	subshell.options_mut().interactive = false;
 
-	let spawn_results = spawn_pipeline_processes(pipeline, &mut subshell, params).await?;
+	let mut params = params.clone();
+	let aborted = params.split_cancel_token();
+	let waits = CancellationToken::new();
+	params.pipe_wait_begun = Some(waits.clone());
+	let cancel_token = params.cancel_token();
+	let cancel_grace = params.cancel_grace.clone();
+	let pipeline = pipeline.clone();
+	let mut spawning =
+		Box::pin(async move { spawn_pipeline_processes(&pipeline, &mut subshell, &params).await });
+	let spawn_results = tokio::select! {
+		biased;
+		spawned = &mut spawning => spawned?,
+		// The other end of a named pipe may be opened only by what the script does
+		// next, so the script goes on, and the job starts its program later.
+		() = waits.cancelled() => {
+			let job = background::go_on_as_job(aborted, async move {
+				let mut result = ExecutionResult::success();
+				for spawned in spawning.await? {
+					result = match spawned
+						.wait_with_grace(cancel_token.clone(), &cancel_grace)
+						.await?
+					{
+						ExecutionWaitResult::Completed(result) => result,
+						ExecutionWaitResult::Stopped(_) => ExecutionResult::stopped(),
+					};
+				}
+				Ok(result)
+			});
+			let task = jobs::JobTask::Internal(job);
+			return Ok(Some(jobs::Job::new([task], command_line, jobs::JobState::Running)));
+		},
+	};
 	let mut tasks = VecDeque::new();
 
 	for spawn_result in spawn_results {
-		if let ExecutionWaitResult::Stopped(child) = spawn_result.poll().await? {
+		if let ExecutionWaitResult::Stopped(child) = spawn_result.poll(cancel_token.clone()).await? {
 			tasks.push_back(jobs::JobTask::External(child));
 		}
 	}
@@ -769,6 +920,80 @@ async fn try_spawn_pipeline_as_job<SE: extensions::ShellExtensions>(
 
 	Ok(Some(jobs::Job::new(tasks, command_line, jobs::JobState::Running)))
 }
+/// Where a job that is not one external program runs. Only a call of a builtin
+/// that never blocks can do without a thread. What else a command consists of
+/// does not matter: expansions and substitutions have threads of their own, and
+/// a redirection does not block (see [`open_redirection`]).
+fn place_of_job<SE: extensions::ShellExtensions>(
+	ao_list: &ast::AndOrList,
+	shell: &Shell<SE>,
+) -> JobPlace {
+	if ao_list.additional.is_empty()
+		&& let ast::Pipeline { timed: None, bang: false, seq } = &ao_list.first
+		&& let [ast::Command::Simple(command)] = seq.as_slice()
+		&& never_blocks(command, shell)
+	{
+		JobPlace::Runtime
+	} else {
+		JobPlace::Thread
+	}
+}
+
+/// Whether `command` is known to be a builtin that never blocks, or one that
+/// only waits for such a builtin or for a program. If in doubt, it is not.
+fn never_blocks<SE: extensions::ShellExtensions>(
+	command: &ast::SimpleCommand,
+	shell: &Shell<SE>,
+) -> bool {
+	// A name that is one by itself, not the result of an expansion.
+	let is_plain = |word: &str| {
+		!word.is_empty()
+			&& word
+				.bytes()
+				.all(|byte| byte.is_ascii_alphanumeric() || b"/._-+:,@%".contains(&byte))
+			&& !keywords::KEYWORDS.contains(word)
+	};
+	let is_shadowed =
+		|name: &str| shell.aliases().contains_key(name) || shell.funcs().get(name).is_some();
+	let Some(name) = command.word_or_name.as_ref().map(|name| &*name.value) else {
+		return false;
+	};
+	let Some(builtin) = shell.builtins().get(name) else {
+		return false;
+	};
+	if builtin.disabled || is_shadowed(name) {
+		return false;
+	}
+	if builtin.never_blocks {
+		return true;
+	}
+	let Some(name_at) = builtin.wrapped_command else {
+		return false;
+	};
+	let args: Vec<&str> = command
+		.suffix
+		.iter()
+		.flat_map(|suffix| &suffix.0)
+		.filter_map(|item| match item {
+			CommandPrefixOrSuffixItem::Word(word)
+			| CommandPrefixOrSuffixItem::AssignmentWord(_, word) => Some(&*word.value),
+			CommandPrefixOrSuffixItem::ProcessSubstitution(..) => Some("<()"),
+			CommandPrefixOrSuffixItem::IoRedirect(_) => None,
+		})
+		.collect();
+	let Some(wrapped) = name_at(&args).and_then(|at| args.get(..=at)) else {
+		return false;
+	};
+	// An expansion before the name could move it.
+	wrapped.iter().all(|word| is_plain(word))
+		&& wrapped.last().is_some_and(|name| {
+			!is_shadowed(name)
+				&& shell
+					.builtins()
+					.get(*name)
+					.is_none_or(|builtin| builtin.disabled || builtin.never_blocks)
+		})
+}
 
 fn spawn_async_ao_list_in_task<SE: extensions::ShellExtensions>(
 	ao_list: &ast::AndOrList,
@@ -776,19 +1001,18 @@ fn spawn_async_ao_list_in_task<SE: extensions::ShellExtensions>(
 	params: &ExecutionParameters,
 ) -> jobs::Job {
 	// Clone the inputs.
+	let place = place_of_job(ao_list, shell);
 	let mut cloned_shell = shell.clone();
-	let cloned_params = params.clone();
 	let cloned_ao_list = ao_list.clone();
 
 	// Mark the child shell as not interactive; we don't want it messing with the
 	// terminal too much.
 	cloned_shell.options_mut().interactive = false;
 
-	let join_handle = tokio::spawn(async move {
-		cloned_ao_list
-			.execute(&mut cloned_shell, &cloned_params)
-			.await
-	});
+	let join_handle =
+		background::spawn_job(place, cloned_shell, params.clone(), async move |mut shell, params| {
+			cloned_ao_list.execute(&mut shell, &params).await
+		});
 
 	jobs::Job::new(
 		[jobs::JobTask::Internal(join_handle)],
@@ -968,7 +1192,10 @@ async fn spawn_pipeline_processes(
 	}
 
 	for (current_pipeline_index, command) in pipeline.seq.iter().enumerate() {
-		ensure_not_cancelled(params)?;
+		if let Err(error) = ensure_not_cancelled(params) {
+			leave_to_host(spawn_results, params).await;
+			return Err(error);
+		}
 		//
 		// We run a command directly in the current shell if either of the following is
 		// true:
@@ -1019,9 +1246,32 @@ async fn spawn_pipeline_processes(
 			}
 		};
 
-		let spawn_result = command
+		let spawned = command
 			.execute_in_pipeline(pipeline_context, cmd_params)
-			.await?;
+			.await;
+		let spawn_result = match spawned {
+			Ok(ExecutionSpawnResult::Completed(result)) if !run_in_current_shell => {
+				// What an error does to the control flow ends with the subshell.
+				ExecutionResult::from(result.exit_code).into()
+			},
+			Err(error)
+				if pipeline_len > 1 && !matches!(error.kind(), error::ErrorKind::Interrupted) =>
+			{
+				// The stage failed before it started, for example in an expansion. The
+				// others still run, and are waited for, whatever becomes of the error.
+				let result = if run_in_current_shell {
+					Err(error)
+				} else {
+					commands::contain_stage_error(Err(error), shell, &mut params.stderr(shell))
+				};
+				ExecutionSpawnResult::StartedTask(tokio::spawn(future::ready(result)))
+			},
+			Err(error) => {
+				leave_to_host(spawn_results, params).await;
+				return Err(error);
+			},
+			Ok(spawned) => spawned,
+		};
 
 		// Update the process group ID if something was spawned.
 		if let ExecutionSpawnResult::StartedProcess(child) = &spawn_result {
@@ -1036,26 +1286,60 @@ async fn spawn_pipeline_processes(
 	Ok(spawn_results)
 }
 
+/// Waits for the children of a cancelled pipeline until the host has ended them
+/// or its grace is over. Without a grace they are dropped, which kills them.
+async fn leave_to_host(
+	children: impl IntoIterator<Item = ExecutionSpawnResult>,
+	params: &ExecutionParameters,
+) {
+	if params.cancel_grace.deadline().is_some() {
+		futures::future::join_all(
+			children
+				.into_iter()
+				.map(|child| child.wait_with_grace(params.cancel_token(), &params.cancel_grace)),
+		)
+		.await;
+	}
+}
+
 async fn wait_for_pipeline_processes_and_update_status(
 	pipeline: &ast::Pipeline,
 	mut process_spawn_results: VecDeque<ExecutionSpawnResult>,
 	shell: &mut Shell<impl extensions::ShellExtensions>,
 	params: &ExecutionParameters,
 ) -> Result<ExecutionResult, error::Error> {
-	ensure_not_cancelled(params)?;
 	let mut result = ExecutionResult::success();
 	let mut stopped_children = vec![];
 	let mut last_failure_exit_code: Option<ExecutionExitCode> = None;
+	let mut first_error = None;
 
 	// Clear our the pipeline status so we can start filling it out.
 	shell.last_pipeline_statuses_mut().clear();
 
 	while let Some(child) = process_spawn_results.pop_front() {
-		ensure_not_cancelled(params)?;
-		let wait_result = if !stopped_children.is_empty() {
-			child.poll().await?
+		if let Err(error) = ensure_not_cancelled(params) {
+			leave_to_host(iter::once(child).chain(process_spawn_results), params).await;
+			return Err(error);
+		}
+		let waited = if !stopped_children.is_empty() {
+			child.poll(params.cancel_token()).await
 		} else {
-			child.wait_with_cancel(params.cancel_token()).await?
+			child
+				.wait_with_grace(params.cancel_token(), &params.cancel_grace)
+				.await
+		};
+		let wait_result = match waited {
+			Ok(wait_result) => wait_result,
+			Err(error) if matches!(error.kind(), error::ErrorKind::Interrupted) => {
+				leave_to_host(process_spawn_results, params).await;
+				return Err(error);
+			},
+			// An error that ends the command does so once every stage has ended.
+			Err(error) => {
+				let exit_code = ExecutionExitCode::from(&error);
+				first_error.get_or_insert(error);
+				ExecutionWaitResult::Completed(exit_code.into())
+			},
 		};
 
 		match wait_result {
@@ -1109,7 +1393,7 @@ async fn wait_for_pipeline_processes_and_update_status(
 		writeln!(params.stderr(shell), "\r{formatted}")?;
 	}
 
-	Ok(result)
+	first_error.map_or(Ok(result), Err)
 }
 
 impl<SE: extensions::ShellExtensions> ExecuteInPipeline<SE> for ast::Command {
@@ -1142,19 +1426,27 @@ impl<SE: extensions::ShellExtensions> ExecuteInPipeline<SE> for ast::Command {
 						let compound = compound.clone();
 						let redirects = redirects.clone();
 						let mut params = params;
-						Ok(ExecutionSpawnResult::StartedTask(tokio::spawn(async move {
-							if let Some(redirects) = &redirects {
-								for redirect in &redirects.0 {
-									setup_redirect(&mut shell, &mut params, redirect).await?;
+						let limits = shell.stage_limits.clone().until(params.cancel_token());
+						Ok(commands::spawn_stage(limits, async move {
+							let result = async {
+								if let Some(redirects) = &redirects {
+									for redirect in &redirects.0 {
+										setup_redirect(&mut shell, &mut params, redirect).await?;
+									}
 								}
+								compound.execute(&mut shell, &params).await
 							}
-							compound.execute(&mut shell, &params).await
-						})))
+							.await;
+							commands::contain_stage_error(result, &shell, &mut params.stderr(&shell))
+						}))
 					},
 					mut shell => {
 						if let Some(redirects) = redirects {
 							for redirect in &redirects.0 {
-								setup_redirect(&mut shell, &mut params, redirect).await?;
+								if let Err(error) = setup_redirect(&mut shell, &mut params, redirect).await
+								{
+									return fail_redirected_command(&shell, &params, error);
+								}
 							}
 						}
 
@@ -1173,7 +1465,11 @@ impl<SE: extensions::ShellExtensions> ExecuteInPipeline<SE> for ast::Command {
 				// Set up any additional redirects.
 				if let Some(redirects) = redirects {
 					for redirect in &redirects.0 {
-						setup_redirect(&mut pipeline_context.shell, &mut params, redirect).await?;
+						if let Err(error) =
+							setup_redirect(&mut pipeline_context.shell, &mut params, redirect).await
+						{
+							return fail_redirected_command(&pipeline_context.shell, &params, error);
+						}
 					}
 				}
 
@@ -1195,6 +1491,17 @@ impl<SE: extensions::ShellExtensions> ExecuteInPipeline<SE> for ast::Command {
 			},
 		}
 	}
+}
+
+/// Ends a command whose redirection failed, and that command only. The message
+/// goes to the standard error that the redirections before the failed one left.
+/// A sandbox denial and an interruption still end the script.
+fn fail_redirected_command<SE: extensions::ShellExtensions>(
+	shell: &Shell<SE>,
+	params: &ExecutionParameters,
+	error: error::Error,
+) -> Result<ExecutionSpawnResult, error::Error> {
+	commands::contain_stage_error(Err(error), shell, &mut params.stderr(shell)).map(Into::into)
 }
 
 enum WhileOrUntil {
@@ -1297,6 +1604,10 @@ fn execute_coprocess<'a, SE: extensions::ShellExtensions>(
 		// Crete a subshell that the coprocess will own and run in.
 		let mut child_shell = shell.clone();
 		child_shell.options_mut().interactive = false;
+		// The ends of the parent are closed in it. With its own copy of the writing
+		// end of its input it would never see the end of that.
+		child_shell.open_files_mut().remove_fd(stdout_fd);
+		child_shell.open_files_mut().remove_fd(stdin_fd);
 
 		// Setup redirection for the coprocess's shell's stdin/stdout.
 		let mut child_params = params.clone();
@@ -1308,8 +1619,9 @@ fn execute_coprocess<'a, SE: extensions::ShellExtensions>(
 			.set_fd(OpenFiles::STDOUT_FD, stdout_writer.into());
 
 		let body = coproc.body.clone();
-		let cancel_token = child_params.cancel_token();
-		let join_handle = tokio::spawn(async move {
+		let run = async move |mut child_shell: Shell<SE>, child_params: ExecutionParameters| {
+			let cancel_token = child_params.cancel_token();
+			let cancel_grace = child_params.cancel_grace.clone();
 			let pipeline_context = PipelineExecutionContext {
 				shell:            commands::ShellForCommand::ParentShell(&mut child_shell),
 				process_group_id: None,
@@ -1318,11 +1630,15 @@ fn execute_coprocess<'a, SE: extensions::ShellExtensions>(
 			let spawn_result = body
 				.execute_in_pipeline(pipeline_context, child_params)
 				.await?;
-			match spawn_result.wait_with_cancel(cancel_token).await? {
+			match spawn_result
+				.wait_with_grace(cancel_token, &cancel_grace)
+				.await?
+			{
 				ExecutionWaitResult::Completed(result) => Ok(result),
 				ExecutionWaitResult::Stopped(_) => Ok(ExecutionResult::stopped()),
 			}
-		});
+		};
+		let join_handle = background::spawn_job(JobPlace::Thread, child_shell, child_params, run);
 
 		let job = shell.jobs_mut().add_as_current(jobs::Job::new(
 			[jobs::JobTask::Internal(join_handle)],
@@ -1719,6 +2035,7 @@ impl<SE: extensions::ShellExtensions> ExecuteInPipeline<SE> for ast::SimpleComma
 			.as_ref()
 			.map(|won| CommandPrefixOrSuffixItem::Word(won.clone()));
 
+		params.kept_by_exec = is_exec_of_redirections(self);
 		let mut assignments = vec![];
 		let mut args: Vec<CommandArg> = vec![];
 		let mut command_takes_assignments = false;
@@ -1732,6 +2049,9 @@ impl<SE: extensions::ShellExtensions> ExecuteInPipeline<SE> for ast::SimpleComma
 			match item {
 				CommandPrefixOrSuffixItem::IoRedirect(redirect) => {
 					if let Err(e) = setup_redirect(&mut context.shell, &mut params, redirect).await {
+						if matches!(e.kind(), error::ErrorKind::Interrupted) {
+							return Err(e);
+						}
 						writeln!(params.stderr(&context.shell), "error: {e}")?;
 						return Ok(ExecutionResult::general_error().into());
 					}
@@ -2177,7 +2497,7 @@ pub(crate) async fn setup_redirect(
 			}
 
 			let expanded_file_path = expanded_fields.remove(0);
-			setup_redirect_output_and_error_to(shell, params, &expanded_file_path, *append)?;
+			setup_redirect_output_and_error_to(shell, params, &expanded_file_path, *append).await?;
 		},
 
 		ast::IoRedirect::File(specified_fd_num, kind, target) => {
@@ -2254,14 +2574,16 @@ pub(crate) async fn setup_redirect(
 					};
 
 					let fd_num = specified_fd_num.unwrap_or(default_fd_if_unspecified);
-					#[cfg(unix)]
-					if params.protect_host_process() {
-						options.mode(0o666 & !shell.virtual_umask());
-					}
-
-					let opened_file = shell
-						.open_file(&options, &expanded_file_path, params, access)
-						.map_err(|error| redirection_error(&expanded_file_path, &error))?;
+					let opened_file =
+						open_redirection(shell, &options, &expanded_file_path, params, access).await?;
+					#[cfg(target_os = "linux")]
+					let opened_file = if access == PathAccess::Read {
+						confine_opened_file(params, opened_file)
+							.await
+							.map_err(|error| redirection_error(&expanded_file_path, &error))?
+					} else {
+						opened_file
+					};
 
 					params.open_files.set_fd(fd_num, opened_file);
 				},
@@ -2343,7 +2665,8 @@ pub(crate) async fn setup_redirect(
 						// given by `expanded`.
 						setup_redirect_output_and_error_to(
 							shell, params, &expanded, false, /* append? */
-						)?;
+						)
+						.await?;
 					} else {
 						return Err(error::ErrorKind::InvalidRedirection.into());
 					}
@@ -2361,11 +2684,11 @@ pub(crate) async fn setup_redirect(
 						| ast::IoFileRedirectKind::Append
 						| ast::IoFileRedirectKind::ReadAndWrite
 						| ast::IoFileRedirectKind::Clobber => {
-							let (substitution_fd, substitution_file) =
+							// Nothing names the descriptor that an argument would get. After an
+							// `exec` it would stay open unseen, and a `>( )` never see the end of
+							// its input.
+							let (_, target_file) =
 								setup_process_substitution(shell, params, substitution_kind, subshell_cmd)?;
-
-							let target_file = substitution_file.try_clone()?;
-							params.open_files.set_fd(substitution_fd, substitution_file);
 
 							let fd_num =
 								specified_fd_num.unwrap_or_else(|| get_default_fd_for_redirect_kind(kind));
@@ -2416,19 +2739,62 @@ pub(crate) async fn setup_redirect(
 
 	Ok(())
 }
+/// Puts what a sandboxed command may get in the place of a file that a
+/// redirection just opened for reading (see
+/// [`crate::sys::commands::confine_input`]). Done here, before the file has a
+/// duplicate, every command and builtin that uses the descriptor reads on from
+/// where the last one stopped, as with the file itself. Without a launcher the
+/// file stays. A file too large to copy fails the redirection.
+#[cfg(target_os = "linux")]
+async fn confine_opened_file(params: &ExecutionParameters, file: OpenFile) -> io::Result<OpenFile> {
+	if !params
+		.spawn_wrapper()
+		.is_some_and(|wrapper| wrapper.confines())
+	{
+		return Ok(file);
+	}
+	let file = match file {
+		OpenFile::File(file) => file,
+		other => return Ok(other),
+	};
+	let policy = params.path_policy().cloned();
+	// A large file takes a while to copy.
+	tokio::task::spawn_blocking(move || {
+		crate::sys::commands::confine_input(file, |path| {
+			policy.is_some_and(|policy| policy.admits_write(path))
+		})
+	})
+	.await
+	.map_err(io::Error::other)?
+	.map(OpenFile::from)
+}
+
+/// Opens the file of a redirection. For a named pipe that waits until its other
+/// end is open too, but blocks no thread.
+async fn open_redirection(
+	shell: &Shell<impl extensions::ShellExtensions>,
+	options: &fs::OpenOptions,
+	path: &Path,
+	params: &ExecutionParameters,
+	access: PathAccess,
+) -> Result<OpenFile, error::Error> {
+	let opened = shell.open_file_or_wait(options, path, params, access).await;
+	opened.map_err(|error| {
+		if error.kind() == io::ErrorKind::Interrupted {
+			error::ErrorKind::Interrupted.into()
+		} else {
+			redirection_error(path, &error).into()
+		}
+	})
+}
+
 fn redirection_error(path: &Path, error: &io::Error) -> error::ErrorKind {
-	error
-		.get_ref()
-		.and_then(|source| source.downcast_ref::<PathDenied>())
-		.map_or_else(
-			|| {
-				error::ErrorKind::RedirectionFailure(
-					path.to_string_lossy().to_string(),
-					error.to_string(),
-				)
-			},
-			|denied| error::ErrorKind::PathDenied(denied.clone()),
-		)
+	PathDenied::from_open(error).map_or_else(
+		|| {
+			error::ErrorKind::RedirectionFailure(path.to_string_lossy().to_string(), error.to_string())
+		},
+		error::ErrorKind::PathDenied,
+	)
 }
 
 /// Sets up redirection of both stdout and stderr to the same file, given by
@@ -2440,7 +2806,7 @@ fn redirection_error(path: &Path, error: &io::Error) -> error::ErrorKind {
 /// * `params` - The execution parameters to modify.
 /// * `file_path` - The path to the file to redirect output and error to.
 /// * `append` - Whether to append. If `false`, the file will be truncated.
-fn setup_redirect_output_and_error_to(
+async fn setup_redirect_output_and_error_to(
 	shell: &Shell<impl extensions::ShellExtensions>,
 	params: &mut ExecutionParameters,
 	file_path: &str,
@@ -2454,23 +2820,13 @@ fn setup_redirect_output_and_error_to(
 		.write(true)
 		.truncate(!append)
 		.append(append);
-	#[cfg(unix)]
-	if params.protect_host_process() {
-		file_options.mode(0o666 & !shell.virtual_umask());
-	}
 
-	let stdout_file = shell
-		.open_file(
-			&file_options,
-			&abs_file_path,
-			params,
-			if append {
-				PathAccess::Append
-			} else {
-				PathAccess::Truncate
-			},
-		)
-		.map_err(|error| redirection_error(&abs_file_path, &error))?;
+	let access = if append {
+		PathAccess::Append
+	} else {
+		PathAccess::Truncate
+	};
+	let stdout_file = open_redirection(shell, &file_options, &abs_file_path, params, access).await?;
 
 	let stderr_file = stdout_file.try_clone()?;
 
@@ -2492,19 +2848,33 @@ const fn get_default_fd_for_redirect_kind(kind: &ast::IoFileRedirectKind) -> She
 	}
 }
 
+/// Whether `command` is an `exec` that opens files for the shell itself.
+fn is_exec_of_redirections(command: &ast::SimpleCommand) -> bool {
+	command
+		.word_or_name
+		.as_ref()
+		.is_some_and(|name| &*name.value == "exec")
+		&& command.suffix.as_ref().is_some_and(|suffix| {
+			suffix
+				.0
+				.iter()
+				.all(|item| matches!(item, CommandPrefixOrSuffixItem::IoRedirect(_)))
+		})
+}
+
 fn setup_process_substitution(
 	shell: &Shell<impl extensions::ShellExtensions>,
 	params: &ExecutionParameters,
 	kind: &ast::ProcessSubstitutionKind,
 	subshell_cmd: &ast::SubshellCommand,
 ) -> Result<(ShellFd, OpenFile), error::Error> {
-	// TODO(execute): Don't execute synchronously!
 	// Execute in a subshell.
-	let mut subshell = shell.clone();
+	let subshell = shell.clone();
 
 	// Set up execution parameters for the child execution.
 	let mut child_params = params.clone();
 	child_params.process_group_policy = ProcessGroupPolicy::SameProcessGroup;
+	child_params.kept_by_exec = false;
 
 	// Starting at 63 (a.k.a. 64-1)--and decrementing--look for an
 	// available fd before starting the substitution command.
@@ -2534,13 +2904,12 @@ fn setup_process_substitution(
 	// Asynchronously spawn off the subshell; we intentionally don't block on its
 	// completion.
 	let subshell_cmd = subshell_cmd.to_owned();
-	tokio::spawn(async move {
-		// Intentionally ignore the result of the subshell command.
-		let _ = subshell_cmd
-			.list
-			.execute(&mut subshell, &child_params)
-			.await;
-	});
+	background::spawn_substitution(
+		params.kept_by_exec,
+		subshell,
+		child_params,
+		async move |mut shell, params| subshell_cmd.list.execute(&mut shell, &params).await,
+	);
 
 	Ok((candidate_fd_num, target_file))
 }
@@ -2656,6 +3025,254 @@ mod sandbox_tests {
 			}
 			Ok(options.open(path)?)
 		}
+	}
+
+	/// Runs `script` under `policy` and returns whether it succeeded, with
+	/// everything it wrote to its standard output and error.
+	#[cfg(unix)]
+	async fn run_captured(
+		shell: &mut Shell,
+		script: &str,
+		policy: Option<Arc<dyn PathPolicy>>,
+	) -> crate::TestResult<(bool, String)> {
+		use std::io::{Read as _, Seek as _};
+
+		let mut output = tempfile::tempfile()?;
+		let mut params = shell.default_exec_params();
+		if let Some(policy) = policy {
+			params.set_path_policy(policy);
+		}
+		params.set_fd(OpenFiles::STDOUT_FD, output.try_clone()?.into());
+		params.set_fd(OpenFiles::STDERR_FD, output.try_clone()?.into());
+		let result = shell
+			.run_string(script, &SourceInfo::from("(path policy test)"), &params)
+			.await?;
+		output.rewind()?;
+		let mut text = String::new();
+		output.read_to_string(&mut text)?;
+		Ok((result.is_success(), text))
+	}
+
+	/// Accepts every binding and keeps none, so that `bind` runs.
+	#[cfg(unix)]
+	struct NoBindings;
+
+	#[cfg(unix)]
+	impl crate::interfaces::KeyBindings for NoBindings {
+		fn select_keymap(&mut self, _keymap: crate::interfaces::KeyMap) -> Result<(), io::Error> {
+			Ok(())
+		}
+
+		fn get_current(
+			&self,
+		) -> std::collections::HashMap<crate::interfaces::KeySequence, crate::interfaces::KeyAction>
+		{
+			std::collections::HashMap::new()
+		}
+
+		fn get_untranslated(&self, _bytes: &[u8]) -> Option<&crate::interfaces::KeyAction> {
+			None
+		}
+
+		fn bind(
+			&mut self,
+			_seq: crate::interfaces::KeySequence,
+			_action: crate::interfaces::KeyAction,
+		) -> Result<(), io::Error> {
+			Ok(())
+		}
+
+		fn try_unbind(&mut self, _seq: crate::interfaces::KeySequence) -> bool {
+			false
+		}
+
+		fn define_macro(
+			&mut self,
+			_seq: crate::interfaces::KeySequence,
+			_target: crate::interfaces::KeySequence,
+		) -> Result<(), io::Error> {
+			Ok(())
+		}
+
+		fn get_macros(
+			&self,
+		) -> std::collections::HashMap<crate::interfaces::KeySequence, crate::interfaces::KeySequence>
+		{
+			std::collections::HashMap::new()
+		}
+	}
+
+	/// A shell in `dir` with history and key bindings, and no history file.
+	#[cfg(unix)]
+	async fn interactive_shell(dir: &Path) -> crate::TestResult<Shell> {
+		let no_history = dir.join("no-history").to_string_lossy().into_owned();
+		Ok(Shell::builder()
+			.builtins(crate::builtins::default_builtins())
+			.var("HISTFILE", ShellVariable::new(no_history))
+			.interactive(true)
+			.profile(crate::ProfileLoadBehavior::Skip)
+			.rc(crate::RcLoadBehavior::Skip)
+			.key_bindings(Arc::new(tokio::sync::Mutex::new(NoBindings)))
+			.working_dir(dir.to_path_buf())
+			.build()
+			.await?)
+	}
+
+	/// What a script made persistent outlives the run it did so in, `/dev/null`
+	/// and an earlier pipe included, although the run itself has streams of both
+	/// kinds. The run's own pipe goes, under each number the script gave it.
+	#[cfg(unix)]
+	#[tokio::test]
+	async fn release_run_files_keeps_what_the_script_opened() -> crate::TestResult<()> {
+		let mut shell = Shell::builder()
+			.builtins(crate::builtins::default_builtins())
+			.build()
+			.await?;
+		let source = SourceInfo::from("(release test)");
+
+		let (_kept_reader, kept) = io::pipe()?;
+		let mut params = shell.default_exec_params();
+		params.set_fd(6, kept.into());
+		shell.run_string("exec 5>&6", &source, &params).await?;
+
+		let (_run_reader, run) = io::pipe()?;
+		let mut params = shell.default_exec_params();
+		params.set_fd(OpenFiles::STDIN_FD, openfiles::null()?);
+		params.set_fd(OpenFiles::STDOUT_FD, run.try_clone()?.into());
+		params.set_fd(OpenFiles::STDERR_FD, run.into());
+		shell
+			.run_string("exec 3>/dev/null 4>&1", &source, &params)
+			.await?;
+		assert!(shell.persistent_open_files().try_fd(4).is_some(), "`exec` keeps the run's pipe");
+
+		shell.release_run_files(&params);
+		let kept = |fd| shell.persistent_open_files().try_fd(fd).is_some();
+		assert!(kept(3), "the script's /dev/null");
+		assert!(kept(5), "the pipe of an earlier run");
+		for fd in [OpenFiles::STDOUT_FD, OpenFiles::STDERR_FD, 4] {
+			assert!(!kept(fd), "the run's pipe as {fd}");
+		}
+		Ok(())
+	}
+
+	/// Every `history` option that opens a file asks the path policy, whether
+	/// the script names the file or `HISTFILE` does.
+	#[cfg(unix)]
+	#[tokio::test]
+	async fn history_files_consult_path_policy() -> crate::TestResult<()> {
+		let allowed = tempfile::tempdir()?;
+		let denied = tempfile::tempdir()?;
+		let secret = denied.path().join("secret");
+		std::fs::write(&secret, "hidden-content\n")?;
+		std::fs::write(allowed.path().join("input"), "allowed-content\n")?;
+		let policy: Arc<dyn PathPolicy> = Arc::new(RootPolicy(allowed.path().to_path_buf()));
+		let secret = secret.display();
+
+		for script in [
+			std::format!("history -r {secret}"),
+			std::format!("history -n {secret}"),
+			std::format!("HISTFILE={secret}; history -r"),
+		] {
+			let mut shell = interactive_shell(allowed.path()).await?;
+			let (success, output) = run_captured(&mut shell, &script, Some(policy.clone())).await?;
+			assert!(!success, "{script}");
+			assert!(output.contains("sandbox denied read"), "{script}: {output}");
+			let (_, listed) = run_captured(&mut shell, "history", Some(policy.clone())).await?;
+			for text in [output, listed] {
+				assert!(!text.contains("hidden-content"), "{script}: {text}");
+			}
+		}
+
+		let mut shell = interactive_shell(allowed.path()).await?;
+		// A relative path names a file in the shell's working directory.
+		let (success, output) =
+			run_captured(&mut shell, "history -r input; history", Some(policy.clone())).await?;
+		assert!(success, "{output}");
+		assert!(output.contains("allowed-content"), "{output}");
+		let (success, output) =
+			run_captured(&mut shell, "history -w saved", Some(policy.clone())).await?;
+		assert!(success, "{output}");
+		assert_eq!(std::fs::read_to_string(allowed.path().join("saved"))?, "allowed-content\n");
+
+		for option in ["-w", "-a"] {
+			let script = std::format!("history {option} {secret}");
+			let (success, _) = run_captured(&mut shell, &script, Some(policy.clone())).await?;
+			assert!(!success, "{script}");
+		}
+		assert_eq!(std::fs::read_to_string(denied.path().join("secret"))?, "hidden-content\n");
+		Ok(())
+	}
+
+	/// `bind -f` asks the path policy for the file it names and for each file
+	/// that one includes.
+	#[cfg(unix)]
+	#[tokio::test]
+	async fn bindings_files_consult_path_policy() -> crate::TestResult<()> {
+		let allowed = tempfile::tempdir()?;
+		let denied = tempfile::tempdir()?;
+		let secret = denied.path().join("secret");
+		std::fs::write(&secret, "set mark-directories off\n")?;
+		std::fs::write(allowed.path().join("input"), "set mark-directories off\n")?;
+		std::fs::write(
+			allowed.path().join("includes"),
+			std::format!("$include {}\n", secret.display()),
+		)?;
+		let policy: Arc<dyn PathPolicy> = Arc::new(RootPolicy(allowed.path().to_path_buf()));
+		let mut shell = interactive_shell(allowed.path()).await?;
+
+		for script in [std::format!("bind -f {}", secret.display()), "bind -f includes".into()] {
+			let (success, output) = run_captured(&mut shell, &script, Some(policy.clone())).await?;
+			assert!(!success, "{script}");
+			assert!(output.contains("sandbox denied read"), "{script}: {output}");
+			assert!(!output.contains("mark-directories"), "{script}: {output}");
+			assert!(shell.completion_config().fallback_options.mark_directories, "{script}");
+		}
+
+		let (success, output) =
+			run_captured(&mut shell, "bind -f input", Some(policy.clone())).await?;
+		assert!(success, "{output}");
+		assert!(!shell.completion_config().fallback_options.mark_directories);
+		Ok(())
+	}
+
+	/// What `compgen` and the `PS4` trace prompt read or list on a script's
+	/// behalf stays under the script's path policy. Without a policy each script
+	/// shows the marker, so its absence is the policy's work.
+	#[cfg(unix)]
+	#[tokio::test]
+	async fn completion_and_trace_prompt_consult_path_policy() -> crate::TestResult<()> {
+		let allowed = tempfile::tempdir()?;
+		let denied = tempfile::tempdir()?;
+		let secret = denied.path().join("hidden-entry");
+		std::fs::write(&secret, "hidden-content\n")?;
+		let policy: Arc<dyn PathPolicy> = Arc::new(RootPolicy(allowed.path().to_path_buf()));
+		let dir = denied.path().display();
+		let secret = secret.display();
+
+		for (script, marker) in [
+			(std::format!("compgen -W '$(<{secret})'"), "hidden-content"),
+			(std::format!("compgen -C 'echo \"$(<{secret})\"'"), "hidden-content"),
+			(std::format!("f() {{ COMPREPLY=(\"$(<{secret})\"); }}; compgen -F f"), "hidden-content"),
+			(std::format!("PS4='$(<{secret}) '; set -x; echo traced"), "hidden-content"),
+			(std::format!("compgen -G '{dir}/*'"), "hidden-entry"),
+			(std::format!("compgen -f {dir}/"), "hidden-entry"),
+		] {
+			for confined in [false, true] {
+				let mut shell = Shell::builder()
+					.builtins(crate::builtins::default_builtins())
+					.working_dir(allowed.path().to_path_buf())
+					.build()
+					.await?;
+				let policy = confined.then(|| policy.clone());
+				let (_, output) = run_captured(&mut shell, &script, policy).await?;
+				assert_eq!(
+					output.contains(marker),
+					!confined,
+					"{script}, confined: {confined}: {output}"
+				);
+			}
+		}
+		Ok(())
 	}
 
 	#[tokio::test]

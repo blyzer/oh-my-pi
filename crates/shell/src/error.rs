@@ -98,6 +98,15 @@ pub enum ErrorKind {
 	#[error("failed to execute command '{0}': {1}")]
 	FailedToExecuteCommand(String, #[source] io::Error),
 
+	/// A sandboxed command would get a descriptor that reaches past its sandbox.
+	#[error("cannot pass descriptor {descriptor} to a sandboxed command: it is {kind}")]
+	SandboxDescriptor {
+		/// The descriptor number in the command.
+		descriptor: crate::ShellFd,
+		/// What the descriptor refers to.
+		kind:       &'static str,
+	},
+
 	/// History item was not found.
 	#[error("history item not found")]
 	HistoryItemNotFound,
@@ -248,6 +257,28 @@ pub enum ErrorKind {
 	#[error("threading error")]
 	ThreadingError(#[from] task::JoinError),
 
+	/// As many pipeline stages run as this process allows at the same time.
+	#[error("cannot start another pipeline stage: {limit} are running")]
+	TooManyStages {
+		/// The number of stages that may run at the same time.
+		limit: usize,
+	},
+
+	/// As many background jobs run as this process allows at the same time.
+	#[error("cannot start another background job: {limit} are running")]
+	TooManyJobs {
+		/// The number of jobs that may run at the same time.
+		limit: usize,
+	},
+
+	/// The system refused the thread that a pipeline stage runs on.
+	#[error("cannot start a thread for a pipeline stage: {0}")]
+	StageThread(#[source] io::Error),
+
+	/// The thread of a pipeline stage panicked.
+	#[error("a pipeline stage ended without a result")]
+	StageLost,
+
 	/// An invalid signal was referenced.
 	#[error("{signal}: invalid signal specification")]
 	InvalidSignal {
@@ -389,11 +420,23 @@ pub trait BuiltinError: error::Error + ConvertibleToExitCode + Send + Sync {
 	fn as_io_error(&self) -> Option<&io::Error> {
 		None
 	}
+
+	/// Whether this is a refusal by the path policy (see
+	/// [`Error::is_path_denied`]).
+	fn is_path_denied(&self) -> bool {
+		self
+			.as_io_error()
+			.is_some_and(|error| interp::PathDenied::from_open(error).is_some())
+	}
 }
 
 impl BuiltinError for Error {
 	fn as_io_error(&self) -> Option<&io::Error> {
 		self.as_io_error()
+	}
+
+	fn is_path_denied(&self) -> bool {
+		self.is_path_denied()
 	}
 }
 
@@ -422,7 +465,9 @@ impl From<&ErrorKind> for results::ExecutionExitCode {
 			ErrorKind::ParseError(..) => Self::InvalidUsage,
 			ErrorKind::FunctionParseError(..) => Self::InvalidUsage,
 			ErrorKind::TestCommandParseError(..) => Self::InvalidUsage,
-			ErrorKind::FailedToExecuteCommand(..) => Self::CannotExecute,
+			ErrorKind::FailedToExecuteCommand(..) | ErrorKind::SandboxDescriptor { .. } => {
+				Self::CannotExecute
+			},
 			ErrorKind::FunctionNameShadowsSpecialBuiltin { .. } => Self::InvalidUsage,
 			ErrorKind::IoError(io_err) => io_err.into(),
 			ErrorKind::BuiltinError(inner, ..) => inner.as_exit_code(),
@@ -480,6 +525,18 @@ impl Error {
 			ErrorKind::BuiltinError(inner, _) => inner.as_io_error(),
 			_ => None,
 		}
+	}
+
+	/// Whether the path policy, rather than the filesystem, refused an access,
+	/// also where a builtin or `source` reports the refusal as its own error.
+	pub fn is_path_denied(&self) -> bool {
+		let io_error = match &self.kind {
+			ErrorKind::PathDenied(_) => return true,
+			ErrorKind::BuiltinError(inner, _) => return inner.is_path_denied(),
+			ErrorKind::IoError(error) | ErrorKind::FailedSourcingFile(_, error) => error,
+			_ => return false,
+		};
+		interp::PathDenied::from_open(io_error).is_some()
 	}
 
 	/// Converts this error into the appropriate control flow based on the

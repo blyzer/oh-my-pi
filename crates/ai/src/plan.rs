@@ -958,6 +958,8 @@ mod tests {
 			reasoning:         CallSetting::Unset,
 			verbosity:         CallSetting::Unset,
 			cache_retention:   CallSetting::Unset,
+			cache_limit:       Default::default(),
+			cache_scope:       Default::default(),
 			service_tier:      CallSetting::Unset,
 			sampling:          crate::call::Sampling::default(),
 			max_output_tokens: None,

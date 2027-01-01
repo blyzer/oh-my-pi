@@ -12,7 +12,7 @@ use std::{
 use futures::FutureExt;
 use tokio::{task::JoinHandle, time};
 
-use crate::{ExecutionResult, error, processes, sys, traps};
+use crate::{ExecutionResult, error, job_queue, processes, sys, traps};
 pub(crate) type JobJoinHandle = JoinHandle<Result<ExecutionResult, error::Error>>;
 pub(crate) type JobResult = (Job, Result<ExecutionResult, error::Error>);
 
@@ -105,7 +105,10 @@ impl JobTask {
 					},
 				}
 			},
-			Self::Internal(handle) => Ok(JobTaskWaitResult::Completed(handle.await??)),
+			Self::Internal(handle) => {
+				let _waits = job_queue::waits_for(handle.id());
+				Ok(JobTaskWaitResult::Completed(handle.await??))
+			},
 		}
 	}
 
@@ -613,7 +616,15 @@ impl Job {
 		let pgid = self.process_group_id();
 
 		while let Some(task) = self.tasks.back_mut() {
-			match task.wait(wait_for_terminate).await? {
+			let waited = task.wait(wait_for_terminate).await;
+			if waited.is_err() && !task.is_external() {
+				// It is over too, and to wait for its handle again would panic.
+				self.tasks.pop_back();
+				if self.tasks.is_empty() {
+					self.state = JobState::Done;
+				}
+			}
+			match waited? {
 				JobTaskWaitResult::Completed(execution_result) => {
 					result = execution_result;
 					self.tasks.pop_back();

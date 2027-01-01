@@ -6,11 +6,18 @@
 
 pub mod blob;
 mod chain;
+pub mod cleanup;
 pub mod data;
+pub mod diagnostic;
 mod entry;
+pub mod evidence;
+pub mod failure;
 pub mod gc;
 pub mod idempotency;
 pub mod kind;
+mod linefile;
+pub mod retention;
+pub mod rewrite;
 pub mod runlog;
 pub mod sse;
 pub mod ulid;
@@ -19,6 +26,7 @@ use std::{
 	fs::{self, File, OpenOptions},
 	io::{self, BufRead, BufReader, Write as _},
 	path::{Path, PathBuf},
+	time::{Duration, Instant},
 };
 
 pub use chain::{abandoned, live_chain};
@@ -40,6 +48,103 @@ const READ_BUFFER: usize = 64 << 10;
 /// Conventional journal file extension.
 pub const FILE_EXTENSION: &str = "oms";
 
+#[cfg(unix)]
+pub(crate) fn refuse_symlink_directory(path: &Path) -> io::Result<()> {
+	let metadata = fs::symlink_metadata(path)?;
+	if metadata.file_type().is_symlink() {
+		return Err(io::Error::new(io::ErrorKind::InvalidInput, "refusing symlink directory"));
+	}
+	if !metadata.is_dir() {
+		return Err(io::Error::new(io::ErrorKind::InvalidInput, "path is not a directory"));
+	}
+	Ok(())
+}
+
+#[cfg(unix)]
+pub(crate) fn fchmod_dir_private_no_follow(path: &Path) -> io::Result<()> {
+	use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
+	refuse_symlink_directory(path)?;
+	let directory = OpenOptions::new()
+		.read(true)
+		.custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+		.open(path)?;
+	directory.set_permissions(fs::Permissions::from_mode(0o700))
+}
+
+#[cfg(unix)]
+pub(crate) fn create_private_directory(path: &Path) -> io::Result<()> {
+	match fs::symlink_metadata(path) {
+		Ok(_) => refuse_symlink_directory(path),
+		Err(error) if error.kind() == io::ErrorKind::NotFound => {
+			let mut builder = fs::DirBuilder::new();
+			use std::os::unix::fs::DirBuilderExt as _;
+			builder.mode(0o700);
+			match builder.create(path) {
+				Ok(()) => fchmod_dir_private_no_follow(path),
+				Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+					refuse_symlink_directory(path)
+				},
+				Err(error) => Err(error),
+			}
+		},
+		Err(error) => Err(error),
+	}
+}
+
+#[cfg(not(unix))]
+pub(crate) fn create_private_directory(path: &Path) -> io::Result<()> {
+	fs::create_dir_all(path)
+}
+
+/// Creates the directory `path` for its owner alone, or takes the rights of
+/// others from the one that is there. Its parent has to exist.
+///
+/// # Errors
+///
+/// Returns an I/O error if a symbolic link stands there, or if the directory
+/// cannot be created or secured.
+pub fn secure_directory(path: &Path) -> io::Result<()> {
+	create_private_directory(path)?;
+	#[cfg(unix)]
+	fchmod_dir_private_no_follow(path)?;
+	Ok(())
+}
+
+/// How long a resume or an act of a person tries to get the lock of a journal.
+/// A cleanup pass of another omp holds it while it reads that journal.
+pub const LOCK_PATIENCE: Duration = Duration::from_secs(2);
+/// The time between two tries.
+pub const LOCK_POLL: Duration = Duration::from_millis(20);
+
+/// Repeats `attempt` while its error is `locked`, for [`LOCK_PATIENCE`] at
+/// most. It blocks the thread.
+///
+/// # Errors
+///
+/// The last error of `attempt`.
+pub fn patiently<T, E>(
+	mut attempt: impl FnMut() -> Result<T, E>,
+	locked: impl Fn(&E) -> bool,
+) -> Result<T, E> {
+	let began = Instant::now();
+	loop {
+		match attempt() {
+			Err(error) if locked(&error) && began.elapsed() < LOCK_PATIENCE => {
+				std::thread::sleep(LOCK_POLL);
+			},
+			done => return done,
+		}
+	}
+}
+
+impl JournalError {
+	/// Whether another process, or another part of this one, holds the journal.
+	#[must_use]
+	pub const fn is_locked(&self) -> bool {
+		matches!(self, Self::Locked { .. } | Self::NamespaceLocked { .. })
+	}
+}
+
 /// The invocation principal a session is named by: the lowercase hex SHA-256
 /// of its journal path as spelled.
 ///
@@ -55,6 +160,24 @@ pub fn session_principal(journal: &Path) -> Str {
 			.to_hex()
 			.as_str(),
 	)
+}
+
+/// Creates an owner-only ADW journal directory and returns its path.
+///
+/// # Errors
+///
+/// Returns an I/O error if a directory cannot be created or secured.
+pub fn create_adw_directory(data_dir: &Path, leaf: &str) -> io::Result<PathBuf> {
+	if !matches!(leaf, "runs" | "delegated") {
+		return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid ADW journal directory"));
+	}
+	fs::create_dir_all(data_dir)?;
+	let adw = data_dir.join("adw");
+	create_private_directory(&adw)?;
+	#[cfg(unix)]
+	fchmod_dir_private_no_follow(&adw)?;
+	create_private_directory(&adw.join(leaf))?;
+	Ok(adw.join(leaf))
 }
 
 /// The single writer for one session journal.
@@ -78,6 +201,8 @@ pub struct Journal {
 	entry_count:          usize,
 	recovered_tail_bytes: u64,
 	vocabulary:           Vocabulary,
+	/// Whether the file gets nothing more. The caller still gets each entry.
+	withheld:             bool,
 }
 
 impl Journal {
@@ -102,20 +227,65 @@ impl Journal {
 		path: impl AsRef<Path>,
 		vocabulary: Vocabulary,
 	) -> Result<Self, JournalError> {
-		let path = path.as_ref().to_path_buf();
+		Self::create_inner(path.as_ref(), vocabulary, false)
+	}
+
+	/// Creates an owner-only journal with the supplied vocabulary.
+	///
+	/// # Errors
+	///
+	/// As [`Self::create_with`].
+	pub fn create_private_with(
+		path: impl AsRef<Path>,
+		vocabulary: Vocabulary,
+	) -> Result<Self, JournalError> {
+		Self::create_inner(path.as_ref(), vocabulary, true)
+	}
+
+	/// Creates an owner-only journal with the built-in vocabulary.
+	///
+	/// # Errors
+	///
+	/// As [`Self::create`].
+	pub fn create_private(path: impl AsRef<Path>) -> Result<Self, JournalError> {
+		Self::create_private_with(path, Vocabulary::builtin())
+	}
+
+	fn create_inner(
+		path: &Path,
+		vocabulary: Vocabulary,
+		private: bool,
+	) -> Result<Self, JournalError> {
+		let path = path.to_path_buf();
 		if let Some(parent) = path
 			.parent()
 			.filter(|parent| !parent.as_os_str().is_empty())
 		{
 			fs::create_dir_all(parent)?;
 		}
-		let namespace = JournalNamespaceLock::acquire_shared(&path)?;
-		let lock = WriterLock::acquire(&path)?;
-		let file = OpenOptions::new()
-			.create_new(true)
-			.append(true)
-			.read(true)
-			.open(&path)?;
+		#[cfg(unix)]
+		let private_files = if private {
+			Some(Self::create_private_files(&path)?)
+		} else {
+			None
+		};
+		#[cfg(not(unix))]
+		let private_files = {
+			let _ = private;
+			None
+		};
+		let (namespace, lock, file) = if let Some(files) = private_files {
+			files
+		} else {
+			let namespace = JournalNamespaceLock::acquire_shared(&path)?;
+			let lock = WriterLock::acquire(&path)?;
+			let file = OpenOptions::new()
+				.create_new(true)
+				.append(true)
+				.read(true)
+				.open(&path)?;
+			(namespace, lock, file)
+		};
 		Ok(Self {
 			path,
 			file,
@@ -126,7 +296,46 @@ impl Journal {
 			entry_count: 0,
 			recovered_tail_bytes: 0,
 			vocabulary,
+			withheld: false,
 		})
+	}
+
+	/// The no-follow open protects the final parent component, not its
+	/// ancestors.
+	#[cfg(unix)]
+	fn create_private_files(
+		path: &Path,
+	) -> Result<(JournalNamespaceLock, WriterLock, File), JournalError> {
+		use std::os::unix::fs::OpenOptionsExt as _;
+
+		use cap_std::fs::{Dir, OpenOptions as CapOpenOptions, OpenOptionsExt as _};
+		let parent = path
+			.parent()
+			.filter(|p| !p.as_os_str().is_empty())
+			.unwrap_or_else(|| Path::new("."));
+		let name = path
+			.file_name()
+			.ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "journal has no file name"))?;
+		let directory = OpenOptions::new()
+			.read(true)
+			.custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+			.open(parent)?;
+		let directory = Dir::from_std_file(directory);
+		let mut lock_options = CapOpenOptions::new();
+		lock_options.create(true).read(true).write(true);
+		let namespace_file = directory
+			.open_with(".journal-gc.lock", &lock_options)?
+			.into_std();
+		let namespace =
+			JournalNamespaceLock::lock_shared(namespace_file, JournalNamespaceLock::path(path))?;
+		let mut sidecar = name.to_os_string();
+		sidecar.push(".lock");
+		let lock_file = directory.open_with(sidecar, &lock_options)?.into_std();
+		let lock = WriterLock::lock(lock_file, path)?;
+		let mut options = CapOpenOptions::new();
+		options.create_new(true).append(true).read(true).mode(0o600);
+		let file = directory.open_with(name, &options)?.into_std();
+		Ok((namespace, lock, file))
 	}
 
 	/// Opens an existing journal, returning its committed entries.
@@ -184,6 +393,7 @@ impl Journal {
 				entry_count: entries.len(),
 				recovered_tail_bytes: torn_len,
 				vocabulary,
+				withheld: false,
 			},
 			entries,
 		))
@@ -281,11 +491,19 @@ impl Journal {
 		};
 		let mut encoded = Vec::with_capacity(entry.data.len() + 160);
 		sse::encode_with(&entry, &mut encoded, &self.vocabulary).map_err(map_sse_write_error)?;
-		self.file.write_all(&encoded)?;
-		self.file.sync_data()?;
+		if !self.withheld {
+			self.file.write_all(&encoded)?;
+			self.file.sync_data()?;
+		}
 		self.ids.insert(id);
 		self.entry_count += 1;
 		Ok(entry)
+	}
+
+	/// Writes nothing to the file from now on. It stays a valid journal of the
+	/// entries before.
+	pub fn withhold_everything(&mut self) {
+		self.withheld = true;
 	}
 
 	/// Returns the journal file path.
@@ -498,6 +716,35 @@ fn validate_genesis_version(entries: &[Entry]) -> Result<(), JournalError> {
 	Ok(())
 }
 
+/// Whether the journal at `path` holds a frame of a newer build, also behind a
+/// damaged one. An older build cannot judge such a file, so it is not a
+/// damaged one either.
+pub(crate) fn holds_newer(path: &Path, vocabulary: &Vocabulary) -> io::Result<bool> {
+	let mut reader = BufReader::with_capacity(READ_BUFFER, File::open(path)?);
+	let mut block = Vec::new();
+	let mut first = true;
+	loop {
+		match read_block(&mut reader, &mut block)? {
+			Block::End | Block::Torn => return Ok(false),
+			// The line that reached the cap is still unread.
+			Block::TooLarge => {
+				reader.skip_until(b'\n')?;
+			},
+			Block::Complete if block == b"\n" || block == b"\r\n" => continue,
+			Block::Complete => match parse_frame_with(&block, vocabulary) {
+				Err(SseError::UnknownKind { .. }) => return Ok(true),
+				Ok(entry)
+					if first && validate_genesis_version(std::slice::from_ref(&entry)).is_err() =>
+				{
+					return Ok(true);
+				},
+				_ => {},
+			},
+		}
+		first = false;
+	}
+}
+
 /// Stable sidecar lock shared by journal writers and atomic replacement.
 ///
 /// The sidecar is deliberately never deleted: unlinking a lock file allows a
@@ -530,6 +777,10 @@ impl JournalNamespaceLock {
 			.read(true)
 			.write(true)
 			.open(&path)?;
+		Self::lock_shared(file, path)
+	}
+
+	fn lock_shared(file: File, path: PathBuf) -> Result<Self, JournalError> {
 		match File::try_lock_shared(&file) {
 			Ok(()) => Ok(Self { _file: file }),
 			Err(fs::TryLockError::WouldBlock) => Err(JournalError::NamespaceLocked { path }),
@@ -589,6 +840,10 @@ impl WriterLock {
 			.read(true)
 			.write(true)
 			.open(Self::sidecar(path))?;
+		Self::lock(file, path)
+	}
+
+	fn lock(file: File, path: &Path) -> Result<Self, JournalError> {
 		match file.try_lock() {
 			Ok(()) => Ok(Self { _file: file }),
 			Err(fs::TryLockError::WouldBlock) => {

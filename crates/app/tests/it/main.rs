@@ -9,6 +9,8 @@ mod adw_cfg;
 mod anonymize_cli;
 #[cfg(unix)]
 mod attach_client;
+#[cfg(all(feature = "cap-browser", any(target_os = "linux", target_os = "macos")))]
+mod browser_relay_token;
 mod config;
 #[cfg(unix)]
 mod config_device_allowlist;

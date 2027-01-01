@@ -532,6 +532,7 @@ pub(crate) fn vault_fault(error: VaultError) -> Fault {
 		VaultError::File(error) => Fault::Source {
 			message: sf!("Cannot read vault configuration '{}'.", error.path().display()),
 		},
+		VaultError::ProcessFile(refused) => Fault::Source { message: sf!("{refused}") },
 		VaultError::Io { operation, path, .. } => Fault::Source {
 			message: sf!("Cannot {operation} vault path '{}'.", path.display()),
 		},

@@ -1029,6 +1029,13 @@ impl<'a, R: ?Sized + io::BufRead> Tokenizer<'a, R> {
 				|| (matches!(state.quote_mode, QuoteMode::Double(_)) && !state.in_escape))
 				&& (c == '$' || c == '`')
 			{
+				// A here-document whose body has not started yet belongs to this line,
+				// not to the expansion. With it pending, the words read inside the
+				// expansion would be queued to follow its body. Errors end the
+				// tokenizer, so they need not restore it.
+				let here_state = mem::take(&mut self.cross_state.here_state);
+				let here_tags = mem::take(&mut self.cross_state.current_here_tags);
+
 				// TODO(tokenizer): handle quoted $ or ` in a double quote
 				if c == '$' {
 					// Consume the '$' so we can peek beyond.
@@ -1190,6 +1197,9 @@ impl<'a, R: ?Sized + io::BufRead> Tokenizer<'a, R> {
 						}
 					}
 				}
+
+				self.cross_state.here_state = here_state;
+				self.cross_state.current_here_tags = here_tags;
 			}
 			//
 			// [Extension]
@@ -1808,6 +1818,26 @@ HERE2
 	#[test]
 	fn tokenize_double_quoted_arithmetic_expression() -> Result<()> {
 		assert_ron_snapshot!(test_tokenizer(r#"x"$((1+2))"y"#)?);
+		Ok(())
+	}
+
+	/// A here-document whose body has not started yet belongs to the outer
+	/// line. The words of an expansion on that line stay in the expansion.
+	#[test]
+	fn tokenize_expansion_while_a_here_doc_is_pending() -> Result<()> {
+		for expansion in [
+			"$(echo a; echo b)",
+			"\"$(echo a; echo b)\"",
+			"$((1 + 2))",
+			"$[1 + 2]",
+			"${x:-a b}",
+			"$(cat <<IN\ninner\nIN\n)",
+		] {
+			let script = std::format!("cat <<EOF; echo {expansion}\nbody\nEOF\n");
+			let tokens = tokenize_str(&script)?;
+			let words: Vec<&str> = tokens.iter().map(Token::to_str).collect();
+			assert!(words.contains(&expansion), "{expansion:?} is not one word of {words:?}");
+		}
 		Ok(())
 	}
 

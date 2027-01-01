@@ -18,7 +18,12 @@ use std::{
 use bytes::Bytes;
 use flate2::{read::GzDecoder, write::GzEncoder};
 use omp_core::{
-	Hash32, Str, dirs::home_dir, encoding::hex, fs::replace_file_atomically, sf, shorten_home_path,
+	Hash32, Str,
+	dirs::home_dir,
+	encoding::hex,
+	fs::replace_file_atomically,
+	process_files::{ProcessFileRefused, names_process},
+	sf, shorten_home_path,
 };
 use omp_edit::{
 	modes::hashline::{
@@ -69,6 +74,7 @@ use super::{
 };
 use crate::{
 	docserver::fs::{self, LocalFs},
+	write_boundary::WriteBoundary,
 	write_scope::{self, WriteScope},
 };
 
@@ -507,6 +513,11 @@ impl EditDocuments for DocumentHost {
 					move_paths.push(None);
 				},
 				EditAction::Move { destination, content } => {
+					if let Some(document) = &prepared.lease.head().document {
+						self
+							.admit_move_uri(&document.uri, false)
+							.map_err(edit_invalid_commit)?;
+					}
 					let raw = persisted_edit_bytes(prepared, content)?;
 					let destination_uri =
 						resolve_move_destination(self, destination).map_err(edit_invalid_commit)?;
@@ -535,7 +546,11 @@ impl EditDocuments for DocumentHost {
 		let response = self
 			.commit_transaction(transaction_id.clone(), operations, &CancellationToken::new())
 			.await
-			.map_err(edit_unknown)?;
+			.map_err(|error| match error {
+				// Refused before the request was sent: nothing changed.
+				DocumentError::WriteScope(denied) => edit_invalid_commit(denied),
+				error => edit_unknown(error),
+			})?;
 		let committed = match response.outcome {
 			Some(commit_transaction_response::Outcome::Committed(committed))
 				if committed.transaction_id == transaction_id =>
@@ -908,6 +923,8 @@ fn resolve_document_for_prepare(
 		let relative = normalize_relative(Path::new(input))?;
 		(root_path.join(relative), None)
 	};
+	omp_walker::refuse_process_path(&candidate).map_err(fault_text)?;
+	host.read_guard().admit(&candidate).map_err(fault_text)?;
 	if candidate == root_path || !candidate.starts_with(&root_path) {
 		return Err("document path escapes or names the workspace root".into());
 	}
@@ -1006,7 +1023,9 @@ fn find_unique_workspace_suffix(root: &Path, suffix: &Path) -> Result<Option<Pat
 				continue;
 			};
 			if kind.is_dir() {
-				pending.push(path);
+				if !names_process(&path) {
+					pending.push(path);
+				}
 			} else if kind.is_file()
 				&& path
 					.strip_prefix(root)
@@ -1703,7 +1722,7 @@ impl WriteDocuments for DocumentHost {
 		let Some(services) = self.resource_mutations() else {
 			return Ok(None);
 		};
-		write_scope::admit_uri(&request.uri).map_err(scope_rejected)?;
+		self.admit_uri(&request.uri).map_err(scope_rejected)?;
 		let byte_len = request.content.len() as u64;
 		let revision = match request.capability {
 			MutationCapability::Ssh => {
@@ -1859,6 +1878,11 @@ impl WriteDocuments for DocumentHost {
 		// Before any effect (parent directories included): plan mode and a
 		// read-only subagent change nothing but the plan file.
 		write_scope::admit_path(&resolved.path).map_err(scope_rejected)?;
+		// The file tools write from this process, where the exec sandbox does not
+		// apply, so a confined session asks its policy here.
+		self
+			.admit_boundary(&resolved.path)
+			.map_err(scope_rejected)?;
 		// Before any folder is created and on either branch: a protected
 		// location is never written, even by an approved request (ADR 0072 D5).
 		crate::exec_settings::refuse_protected_write(&resolved.path, &self.protected_writes())
@@ -1885,18 +1909,27 @@ impl WriteDocuments for DocumentHost {
 			.path
 			.parent()
 			.ok_or_else(|| write_rejected("document path has no parent directory"))?;
-		tokio::fs::create_dir_all(parent)
-			.await
-			.map_err(write_rejected)?;
+		match self.write_boundary() {
+			Some(boundary) => boundary
+				.create_parents(&resolved.path)
+				.map_err(write_rejected)?,
+			None => tokio::fs::create_dir_all(parent)
+				.await
+				.map_err(write_rejected)?,
+		}
 
 		let content = Bytes::copy_from_slice(request.content.as_bytes());
 		let absolute_path = Str::from(resolved.path.to_string_lossy().into_owned());
 		self.invalidate_late_diagnostics_path(&absolute_path);
 		if !resolved.use_document_host {
-			atomic_write_plain(&resolved.path, &content).map_err(write_rejected)?;
+			match self.write_boundary() {
+				Some(boundary) => boundary.replace(&resolved.path, write_rejected, |mut file| {
+					io::Write::write_all(&mut file, &content).map_err(write_rejected)
+				})?,
+				None => atomic_write_plain(&resolved.path, &content).map_err(write_rejected)?,
+			}
 			let resolved_path = Str::from(resolved.path.to_string_lossy().into_owned());
-			let made_executable =
-				mark_executable_for_shebang(&resolved.path, request.content.as_bytes());
+			let made_executable = self.mark_executable(&resolved.path, request.content.as_bytes());
 			let snapshot_tag = record_write_snapshot(self, resolved_path.clone(), content.clone());
 			return Ok(PlainWriteResult {
 				resolved_path,
@@ -1996,7 +2029,7 @@ impl WriteDocuments for DocumentHost {
 		let resolved_path = document_path(head)
 			.map_err(|message| WriteCommitError::EffectsUnknown { reason: Str::from(message) })?;
 		let made_executable =
-			mark_executable_for_shebang(Path::new(resolved_path.as_str()), request.content.as_bytes());
+			self.mark_executable(Path::new(resolved_path.as_str()), request.content.as_bytes());
 		let snapshot_tag = record_write_snapshot(self, resolved_path.clone(), content.clone());
 		Ok(PlainWriteResult {
 			resolved_path,
@@ -2149,11 +2182,21 @@ fn resolve_plain_write_from_root(root: &Path, input: &str) -> Result<ResolvedPla
 		.strip_prefix(ancestor)
 		.map_err(|_| "document path could not be resolved from its existing ancestor")?;
 	let path = join_nonempty_suffix(canonical_ancestor, suffix);
+	refuse_process_file(&path).map_err(fault_text)?;
 	let use_document_host = path != canonical_root && path.starts_with(&canonical_root);
 	let uri = Url::from_file_path(&path)
 		.map_err(|()| "document path cannot be represented as a file URI".to_owned())?;
 	let display_path = display_write_path(&path, &canonical_root);
 	Ok(ResolvedPlainWrite { uri: Str::from(uri.as_str()), path, display_path, use_document_host })
+}
+
+/// Refuses a resolved write target that belongs to a process: a write reads the
+/// old content first, and may be told to replace only part of it.
+fn refuse_process_file(resolved: &Path) -> Result<(), ProcessFileRefused> {
+	if names_process(resolved) {
+		return Err(ProcessFileRefused { path: resolved.to_path_buf() });
+	}
+	Ok(())
 }
 
 fn canonical_workspace_root(root: &Path) -> Result<PathBuf, String> {
@@ -2184,7 +2227,7 @@ fn display_write_path(path: &Path, workspace_root: &Path) -> Str {
 fn read_file_prefix(path: &Path, limit: u64) -> Result<Bytes, String> {
 	use io::Read as _;
 
-	let file = std_fs::File::open(path).map_err(fault_text)?;
+	let file = omp_walker::open_file(path).map_err(fault_text)?;
 	let mut prefix = Vec::with_capacity(usize::try_from(limit).unwrap_or(16 * 1024));
 	file
 		.take(limit)
@@ -2364,7 +2407,11 @@ async fn commit_conflict_content(
 			&CancellationToken::new(),
 		)
 		.await
-		.map_err(write_unknown)?;
+		.map_err(|error| match error {
+			// Refused before the request was sent: nothing changed.
+			DocumentError::WriteScope(denied) => scope_rejected(denied),
+			error => write_unknown(error),
+		})?;
 	let committed = match response.outcome {
 		Some(commit_transaction_response::Outcome::Committed(committed))
 			if committed.transaction_id == transaction_id =>
@@ -2442,6 +2489,16 @@ fn write_rejected(cause: impl std::fmt::Display) -> WriteCommitError {
 /// model-facing fault boundary.
 fn write_unknown(cause: impl std::fmt::Display) -> WriteCommitError {
 	WriteCommitError::EffectsUnknown { reason: sf!("{cause}") }
+}
+
+impl DocumentHost {
+	/// Makes a written script executable. Returns whether that changed its mode.
+	fn mark_executable(&self, path: &Path, content: &[u8]) -> bool {
+		match self.write_boundary() {
+			Some(boundary) => content.starts_with(b"#!") && boundary.make_executable(path),
+			None => mark_executable_for_shebang(path, content),
+		}
+	}
 }
 
 #[cfg(unix)]
@@ -2713,6 +2770,76 @@ mod tests {
 			.await
 			.expect("an unprotected outside write");
 		assert_eq!(std_fs::read(&sibling).expect("sibling bytes"), b"ok");
+	}
+
+	#[cfg(unix)]
+	#[tokio::test]
+	async fn write_tool_cannot_reach_the_adw_tree() {
+		let home = std::env::var_os("HOME")
+			.or_else(|| std::env::var_os("USERPROFILE"))
+			.expect("home");
+		let sandbox = tempfile::tempdir_in(&home).expect("sandbox");
+		let real = std_fs::canonicalize(sandbox.path()).expect("canonical sandbox");
+		let workspace = real.join("workspace");
+		let data = real.join("data");
+		let adw = data.join("adw");
+		std_fs::create_dir_all(&workspace).expect("workspace");
+		std_fs::create_dir_all(&adw).expect("adw");
+		let journal = adw.join("run.oms");
+		std_fs::write(&journal, b"keep").expect("fixture");
+		std::os::unix::fs::symlink(&adw, workspace.join("alias")).expect("symlink");
+		let environment = crate::docserver::environment::Environment::new(
+			crate::docserver::ServerConfig::new(&workspace).expect("server config"),
+		)
+		.expect("environment");
+		let (client, server) = tokio::io::duplex(64 * 1024);
+		tokio::spawn(async move {
+			let _ = crate::docserver::connection::serve_connection(
+				environment,
+				server,
+				crate::docserver::connection::ConnectionConfig::default(),
+			)
+			.await;
+		});
+		let host = DocumentHost::connect(client).await.expect("document host");
+		host.extend_protected_writes(&crate::exec_settings::protected_write_paths(&data, &real));
+		let relative = sandbox
+			.path()
+			.strip_prefix(&home)
+			.expect("home-relative sandbox");
+		let tilde = Path::new("~").join(relative).join("data/adw/run.oms");
+		for spelling in [
+			journal.clone(),
+			workspace.join("../data/adw/run.oms"),
+			workspace.join("alias/run.oms"),
+			tilde,
+		] {
+			let result = host
+				.write_plain(PlainWriteRequest {
+					path:            Str::from(spelling.to_string_lossy().into_owned()),
+					content:         Str::from("changed"),
+					format_policy:   FormatPolicy::Disabled,
+					guard_generated: false,
+				})
+				.await;
+			assert!(matches!(result, Err(WriteCommitError::Rejected(_))), "{spelling:?}: {result:?}");
+		}
+		assert_eq!(std_fs::read(journal).expect("journal"), b"keep");
+		use omp_tools::write::SpecialWriteControl;
+		let control = SpecialWriteControl::new();
+		let archive = format!("{}:member.txt", adw.join("runs").join("planted.tar").display());
+		for spelling in [
+			archive.clone(),
+			format!("../data/adw/runs/planted.tar:member.txt"),
+			format!("alias/runs/planted.tar:member.txt"),
+		] {
+			let label = spelling.clone();
+			let result = host
+				.write_archive_member(Str::from(spelling), Bytes::from_static(b"x"), control.clone())
+				.await;
+			assert!(result.is_err(), "{label}: {result:?}");
+		}
+		assert!(!adw.join("runs").join("planted.tar").exists(), "archive write created a file");
 	}
 
 	#[test]
@@ -3076,6 +3203,99 @@ mod tests {
 		}
 	}
 
+	/// A file tool gives nothing another name that the command sandbox knows by
+	/// its name: no rename, no hard link, also through a link, no edit that
+	/// moves.
+	#[cfg(unix)]
+	#[tokio::test]
+	async fn a_tool_moves_nothing_out_of_a_rule_of_the_sandbox() {
+		let sandbox = tempfile::tempdir().expect("sandbox");
+		let ws = std_fs::canonicalize(sandbox.path()).expect("canonical sandbox");
+		for directory in [".git/hooks", "secret"] {
+			std_fs::create_dir_all(ws.join(directory)).expect("directories");
+		}
+		for file in [".git/hooks/x", "secret/key", "plain", "edited"] {
+			std_fs::write(ws.join(file), "content\n").expect("file");
+		}
+		std::os::unix::fs::symlink(ws.join(".git/hooks/x"), ws.join("to-hook")).expect("link");
+		let environment = crate::docserver::environment::Environment::new(
+			crate::docserver::ServerConfig::new(&ws).expect("server config"),
+		)
+		.expect("environment");
+		let (client, server) = tokio::io::duplex(64 * 1024);
+		tokio::spawn(async move {
+			let _ = crate::docserver::connection::serve_connection(
+				environment,
+				server,
+				crate::docserver::connection::ConnectionConfig::default(),
+			)
+			.await;
+		});
+		let host = DocumentHost::connect(client).await.expect("document host");
+		host.extend_named_locations((vec![ws.join("secret/key")], vec![ws.join(".git")]));
+		let cancel = CancellationToken::new();
+		let uri = |name: &str| {
+			url::Url::from_file_path(ws.join(name))
+				.expect("file URI")
+				.to_string()
+		};
+
+		for (from, to, moves) in [
+			("secret/key", "new", false),
+			("secret", "new", false),
+			(".git", "new", false),
+			// A tool may change what is in `.git`.
+			(".git/hooks/x", ".git/hooks/y", true),
+			(".git/hooks/y", ".git/hooks/x", true),
+			("plain", "other", true),
+			("other", "plain", true),
+		] {
+			let request = pb::RenamePathRequest {
+				source_uri: uri(from),
+				destination_uri: uri(to),
+				..Default::default()
+			};
+			let result = host.rename(request, &cancel).await;
+			assert_eq!(result.is_ok(), moves, "{from} to {to}: {result:?}");
+			assert_eq!(ws.join(from).exists(), !moves, "{from}");
+		}
+		for (from, links) in
+			[("secret/key", false), (".git/hooks/x", false), ("to-hook", false), ("plain", true)]
+		{
+			let request = pb::CreateHardLinkRequest {
+				source_uri: uri(from),
+				link_uri: uri("linked"),
+				follow_source_symlinks: pb::FollowSymlinks::Yes as i32,
+				..Default::default()
+			};
+			let result = host.create_hard_link(request, &cancel).await;
+			assert_eq!(result.is_ok(), links, "{from}: {result:?}");
+			assert_eq!(ws.join("linked").exists(), links, "{from}");
+		}
+		for (from, moves) in [("secret/key", false), ("edited", true)] {
+			let lease = host
+				.open(uri(from).into(), None, &cancel)
+				.await
+				.expect("lease");
+			let mut prepared = prepared_for_test(lease, &ws.join(from));
+			let proposal = EditProposal {
+				action:        EditAction::Move {
+					destination: Str::new_static("edit-moved"),
+					content:     Bytes::from_static(b"moved\n"),
+				},
+				base_revision: prepared.base_revision.clone(),
+				stale_policy:  StalePolicy::RebaseNonOverlapping,
+				format_policy: FormatPolicy::Disabled,
+			};
+			let batch = host.start_clipboard_batch();
+			let result =
+				EditDocuments::commit(&host, vec![&mut prepared], vec![proposal], batch).await;
+			let error = result.err();
+			assert_eq!(error.is_none(), moves, "{from}, moved by an edit: {error:?}");
+			assert_eq!(ws.join("edit-moved").exists(), moves, "{from}");
+		}
+	}
+
 	fn prepared_for_test(lease: DocumentLease, path: &Path) -> PreparedDocument {
 		let base_revision = revision_identity(lease.head()).expect("revision identity");
 		PreparedDocument {
@@ -3317,26 +3537,30 @@ fn write_archive_member_blocking(
 	if !control.begin_effects() {
 		return Err(special_write_cancelled());
 	}
+	refuse_host_protected_write(host, &final_path)?;
 	if let Some(parent) = final_path.parent() {
-		std_fs::create_dir_all(parent).map_err(special_fault)?;
+		refuse_host_protected_write(host, parent)?;
+		if host.write_boundary().is_none() {
+			std_fs::create_dir_all(parent).map_err(special_fault)?;
+		}
 	}
-	atomic_replace(&final_path, |output| match (format_for_path(&final_path), exists) {
+	replace_archive(host, &final_path, |output| match (format_for_path(&final_path), exists) {
 		(archive::ArchiveFormat::Zip, true) => {
-			let input = std_fs::File::open(&final_path).map_err(special_fault)?;
+			let input = omp_walker::open_file(&final_path).map_err(special_fault)?;
 			rewrite_zip_member(input, output, &target.member_path, &content)
 		},
 		(archive::ArchiveFormat::Zip, false) => {
 			create_zip_member(output, &target.member_path, &content)
 		},
 		(archive::ArchiveFormat::Tar, true) => {
-			let input = std_fs::File::open(&final_path).map_err(special_fault)?;
+			let input = omp_walker::open_file(&final_path).map_err(special_fault)?;
 			rewrite_tar_member(input, output, &target.member_path, &content)
 		},
 		(archive::ArchiveFormat::Tar, false) => {
 			create_tar_member(output, &target.member_path, &content)
 		},
 		(archive::ArchiveFormat::TarGz, true) => {
-			let input = std_fs::File::open(&final_path).map_err(special_fault)?;
+			let input = omp_walker::open_file(&final_path).map_err(special_fault)?;
 			let mut decoder = GzDecoder::new(input);
 			let limit = archive::MAX_TAR_ARCHIVE_BYTES;
 			let mut decoded = Vec::new();
@@ -3360,7 +3584,7 @@ fn write_archive_member_blocking(
 			Ok(())
 		},
 		(archive::ArchiveFormat::TarZst, true) => {
-			let input = std_fs::File::open(&final_path).map_err(special_fault)?;
+			let input = omp_walker::open_file(&final_path).map_err(special_fault)?;
 			let mut decoder = zstd::stream::read::Decoder::new(input).map_err(special_fault)?;
 			let limit = archive::MAX_TAR_ARCHIVE_BYTES;
 			let mut decoded = Vec::new();
@@ -3431,7 +3655,7 @@ fn archive_member_exists(
 			<&'static str>::from(format)
 		)));
 	}
-	let file = std_fs::File::open(path).map_err(special_fault)?;
+	let file = omp_walker::open_file(path).map_err(special_fault)?;
 	let archive = omp_ar::Archive::with_format(file, format).map_err(special_fault)?;
 	Ok(archive
 		.entry(member)
@@ -3465,7 +3689,7 @@ fn write_sqlite_row_blocking(
 		match std_fs::metadata(&absolute) {
 			Ok(metadata) if metadata.is_file() => {
 				let mut prefix = [0_u8; 16];
-				let sqlite = std_fs::File::open(&absolute)
+				let sqlite = omp_walker::open_file(&absolute)
 					.and_then(|mut file| io::Read::read_exact(&mut file, &mut prefix))
 					.is_ok() && looks_like_sqlite(&prefix);
 				if sqlite {
@@ -3489,21 +3713,32 @@ fn write_sqlite_row_blocking(
 	if !control.begin_effects() {
 		return Err(special_write_cancelled());
 	}
-	let mut connection = rusqlite::Connection::open_with_flags(
-		&absolute,
-		OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_URI,
-	)
-	.map_err(special_fault)?;
-	let progress = control.clone();
-	connection
-		.progress_handler(1_000, Some(move || progress.is_cancelled()))
-		.map_err(special_fault)?;
-	interrupt.install(&connection);
-	if control.is_cancelled() {
-		interrupt.interrupt();
+	refuse_host_protected_write(host, &absolute)?;
+	// SQLite opens these by name and hands out no descriptor to judge.
+	for suffix in ["", "-journal", "-wal", "-shm"] {
+		let mut file = absolute.clone().into_os_string();
+		file.push(suffix);
+		omp_walker::refuse_process_path(Path::new(&file)).map_err(special_fault)?;
 	}
-	let mutation = mutate_sqlite_row(&mut connection, &target, content)?;
-	drop(connection);
+	let mutate = |connection: &mut rusqlite::Connection| {
+		let progress = control.clone();
+		connection
+			.progress_handler(1_000, Some(move || progress.is_cancelled()))
+			.map_err(special_fault)?;
+		interrupt.install(connection);
+		if control.is_cancelled() {
+			interrupt.interrupt();
+		}
+		mutate_sqlite_row(connection, &target, content)
+	};
+	let mutation = if let Some(boundary) = host.write_boundary() {
+		rewrite_database(boundary, &absolute, control, mutate)?
+	} else {
+		let flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_URI;
+		let mut connection =
+			rusqlite::Connection::open_with_flags(&absolute, flags).map_err(special_fault)?;
+		mutate(&mut connection)?
+	};
 	let canonical = std_fs::canonicalize(&absolute).unwrap_or(absolute);
 	let canonical_key = canonical.to_string_lossy().into_owned();
 	host.snapshot_store().invalidate(Path::new(&canonical_key));
@@ -3515,6 +3750,110 @@ fn write_sqlite_row_blocking(
 		operation:     mutation.operation,
 		snapshot_tag:  None,
 	}))
+}
+
+/// Changes the database `path` names within the write boundary.
+///
+/// SQLite opens the database and its journal by name, where a command can put
+/// something else after the check. So the change is made to a copy in memory,
+/// and that replaces the file in one step.
+#[cfg(unix)]
+fn rewrite_database<T>(
+	boundary: &WriteBoundary,
+	path: &Path,
+	control: &SpecialWriteControl,
+	change: impl FnOnce(&mut rusqlite::Connection) -> Result<T, backends::Fault>,
+) -> Result<T, backends::Fault> {
+	use std::io::{Read as _, Write as _};
+
+	use rustix::{
+		fs::{AtFlags, FlockOperation, Mode, OFlags},
+		io::Errno,
+	};
+
+	/// How long another program may keep the database busy, in steps of the
+	/// pause. The time is what SQLite's own default allows here.
+	const BUSY_STEPS: u32 = 100;
+	const BUSY_PAUSE: std::time::Duration = std::time::Duration::from_millis(50);
+	/// The two bytes of the header that say whether SQLite keeps a write-ahead
+	/// log. A database in memory has none and does not open with them set.
+	const LOG_FORMAT: std::ops::Range<usize> = 18..20;
+
+	let mut changed = None;
+	// Its lock is held until the new file stands in its place.
+	let mut locked = None;
+	boundary.replace_in(path, special_fault, |directory, name, mut file| {
+		let flags = OFlags::RDWR | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+		let mut old = rustix::fs::openat(directory, name, flags, Mode::empty())
+			.map(std_fs::File::from)
+			.map_err(special_fault)?;
+		// SQLite locks parts of the file while a program reads or writes it.
+		let mut steps = 0;
+		while let Err(error) = rustix::fs::fcntl_lock(&old, FlockOperation::NonBlockingLockExclusive)
+		{
+			if !matches!(error, Errno::AGAIN | Errno::ACCESS) {
+				return Err(special_fault(error));
+			}
+			if control.is_cancelled() || steps == BUSY_STEPS {
+				return Err(special_fault("database is locked"));
+			}
+			steps += 1;
+			std::thread::sleep(BUSY_PAUSE);
+		}
+		for suffix in ["-wal", "-journal"] {
+			let mut log = name.to_os_string();
+			log.push(suffix);
+			if rustix::fs::statat(directory, &log, AtFlags::SYMLINK_NOFOLLOW)
+				.is_ok_and(|log| log.st_size != 0)
+			{
+				return Err(special_fault(format!(
+					"SQLite database has unfinished changes in its '{suffix}' file; open it with 					 \
+					 `sqlite3` in `bash` to write a row"
+				)));
+			}
+		}
+		let mut image = Vec::new();
+		old.read_to_end(&mut image).map_err(special_fault)?;
+		locked = Some(old);
+		let logged = image.get(LOG_FORMAT) == Some(&[2, 2]);
+		if logged {
+			image[LOG_FORMAT].fill(1);
+		}
+		let mut connection = rusqlite::Connection::open_in_memory().map_err(special_fault)?;
+		connection
+			.deserialize_read_exact(rusqlite::MAIN_DB, image.as_slice(), image.len(), false)
+			.map_err(special_fault)?;
+		changed = Some(change(&mut connection)?);
+		let mut image = connection
+			.serialize(rusqlite::MAIN_DB)
+			.map_err(special_fault)?
+			.to_vec();
+		if logged {
+			image[LOG_FORMAT].fill(2);
+		}
+		file.write_all(&image).map_err(special_fault)
+	})?;
+	drop(locked);
+	changed.ok_or_else(|| special_fault("the row was not written"))
+}
+
+#[cfg(not(unix))]
+fn rewrite_database<T>(
+	boundary: &WriteBoundary,
+	path: &Path,
+	_control: &SpecialWriteControl,
+	_change: impl FnOnce(&mut rusqlite::Connection) -> Result<T, backends::Fault>,
+) -> Result<T, backends::Fault> {
+	boundary.create_parents(path).map_err(special_fault)?;
+	Err(special_fault("the row was not written"))
+}
+
+fn refuse_host_protected_write(
+	host: &DocumentHost,
+	target: &std::path::Path,
+) -> Result<(), backends::Fault> {
+	crate::exec_settings::refuse_protected_write(target, host.protected_writes().as_ref())
+		.map_err(special_fault)
 }
 
 /// Resolves an archive or SQLite write target; the calling invocation's
@@ -3563,10 +3902,26 @@ fn resolve_special_write_path(
 		.strip_prefix(ancestor)
 		.map_err(|_| special_fault("write path could not be resolved from its existing ancestor"))?;
 	let resolved = join_nonempty_suffix(canonical_ancestor, suffix);
+	refuse_process_file(&resolved).map_err(special_fault)?;
 	if let Some(scope) = scope {
 		scope.admit_path(&resolved)?;
 	}
+	host.admit_boundary(&resolved)?;
+	refuse_host_protected_write(host, &resolved)?;
 	Ok(resolved)
+}
+
+/// Replaces the archive at `path`, within the write boundary of a confined
+/// session.
+fn replace_archive(
+	host: &DocumentHost,
+	path: &Path,
+	write: impl FnOnce(std_fs::File) -> Result<(), backends::Fault>,
+) -> Result<(), backends::Fault> {
+	match host.write_boundary() {
+		Some(boundary) => boundary.replace(path, special_fault, write),
+		None => atomic_replace(path, write),
+	}
 }
 
 fn atomic_replace(
@@ -3590,7 +3945,7 @@ fn atomic_replace(
 	Ok(())
 }
 
-fn unique_temp_path(path: &Path) -> PathBuf {
+pub(crate) fn unique_temp_path(path: &Path) -> PathBuf {
 	static NEXT_SPECIAL_WRITE: AtomicU64 = AtomicU64::new(1);
 	let sequence = NEXT_SPECIAL_WRITE.fetch_add(1, Ordering::Relaxed);
 	let name = path

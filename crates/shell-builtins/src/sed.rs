@@ -7484,6 +7484,12 @@ pub mod in_place {
 
 	#[cfg(test)]
 	use crate::host::Host;
+	#[cfg(unix)]
+	use crate::{
+		host::{WriteSite, write_site},
+		sed::named_writer,
+		support::{atomic_write, place::admit_move},
+	};
 	use crate::{
 		sed::{
 			command::ProcessingContext,
@@ -7492,6 +7498,62 @@ pub mod in_place {
 		},
 		support::quote::Quotable,
 	};
+
+	/// An edit with a path policy installed: the edited file in the directory
+	/// that was admitted, reached without following a link, and the name of the
+	/// replacement beside it. The replacement is removed unless it was renamed
+	/// into place.
+	#[cfg(unix)]
+	pub struct HeldEdit {
+		site: WriteSite,
+		temp: std::ffi::OsString,
+	}
+
+	#[cfg(unix)]
+	impl HeldEdit {
+		/// Keeps the original under its name with `suffix`, when there is one,
+		/// and puts the replacement in its place.
+		fn publish(self, suffix: Option<&str>) -> SedResult<()> {
+			let orig = &self.site.path;
+			if let Some(suffix) = suffix {
+				let mut backup_name = self.site.name.clone();
+				backup_name.push(suffix);
+				let backup_path = orig.with_file_name(backup_name);
+				let policy = named_writer::policy();
+				admit_move(policy.as_deref(), orig)
+					.and_then(|()| write_site(policy.as_deref(), backup_path.clone()))
+					.and_then(|backup| {
+						self
+							.site
+							.dir
+							.rename_into(&self.site.name, &backup.dir, &backup.name)
+					})
+					.map_err_context(|| {
+						format!("error backing up {} to {}", orig.quote(), backup_path.quote())
+					})?;
+			}
+			self
+				.site
+				.dir
+				.rename_at(&self.temp, &self.site.name)
+				.map_err_context(|| {
+					format!(
+						"error persisting temporary file {} to {}",
+						orig.with_file_name(&self.temp).quote(),
+						orig.quote()
+					)
+				})?;
+			Ok(())
+		}
+	}
+
+	#[cfg(unix)]
+	impl Drop for HeldEdit {
+		fn drop(&mut self) {
+			// The name is gone after `publish`, and it is never used again.
+			let _ = self.site.dir.unlink_at(&self.temp, false);
+		}
+	}
 
 	/// Context for in-place editing
 	pub struct InPlace {
@@ -7502,6 +7564,10 @@ pub mod in_place {
 		pub follow_symlinks: bool,
 		pub temp_file:       Option<NamedTempFile>,
 		pub original_path:   Option<PathBuf>,
+		/// The edit in progress with a path policy installed, in place of
+		/// `temp_file` and `original_path`.
+		#[cfg(unix)]
+		pub held:            Option<HeldEdit>,
 	}
 
 	impl InPlace {
@@ -7510,13 +7576,15 @@ pub mod in_place {
 		/// editing, backup the original file, or follow symlinks.
 		pub fn new_with_stdout(context: ProcessingContext, stdout: OpenFile) -> Self {
 			Self {
-				stdout:          stdout.clone(),
-				output:          OutputBuffer::new(Box::new(stdout.clone())),
-				in_place:        context.in_place,
-				in_place_suffix: context.in_place_suffix,
-				follow_symlinks: context.follow_symlinks,
-				temp_file:       None,
-				original_path:   None,
+				stdout:            stdout.clone(),
+				output:            OutputBuffer::new(Box::new(stdout.clone())),
+				in_place:          context.in_place,
+				in_place_suffix:   context.in_place_suffix,
+				follow_symlinks:   context.follow_symlinks,
+				temp_file:         None,
+				original_path:     None,
+				#[cfg(unix)]
+				held:              None,
 			}
 		}
 
@@ -7561,6 +7629,26 @@ pub mod in_place {
 				));
 			}
 
+			#[cfg(unix)]
+			if let Some(policy) = named_writer::policy() {
+				let site = write_site(Some(&*policy), file_name.to_path_buf())
+					.map_err_context(|| format!("checking write access to {}", file_name.quote()))?;
+				let dir = site.path.parent().unwrap_or_else(|| Path::new("/"));
+				let (temp, file) = atomic_write::create_resolved_sibling_temp(
+					Some(&*policy),
+					dir,
+					&site.name,
+					"sed",
+					0o600,
+				)
+				.map_err_context(|| format!("error creating temporary file in {}", dir.quote()))?;
+				// Held from here on, so a failure below removes the file.
+				self.held = Some(HeldEdit { site, temp });
+				file.set_permissions(fs::Permissions::from_mode(metadata.mode() & 0o7777))?;
+				self.output = OutputBuffer::new(Box::new(file));
+				return Ok(&mut self.output);
+			}
+
 			let dir = file_name.parent().unwrap_or_else(|| Path::new("."));
 			let temp_file = NamedTempFile::new_in(dir)
 				.map_err_context(|| format!("error creating temporary file in {}", dir.quote()))?;
@@ -7589,6 +7677,11 @@ pub mod in_place {
 
 			if !self.in_place {
 				return Ok(());
+			}
+
+			#[cfg(unix)]
+			if let Some(held) = self.held.take() {
+				return held.publish(self.in_place_suffix.as_deref());
 			}
 
 			let orig = self.original_path.take().expect("original_path unset");
@@ -7803,18 +7896,18 @@ pub mod named_writer {
 	// file that was distributed with this source code.
 
 	use std::{
-		cell::RefCell,
-		fs::{File, OpenOptions},
+		cell::{Cell, RefCell},
+		fs::File,
 		io::{self, BufWriter, Write},
 		path::{Path, PathBuf},
 		rc::Rc,
 		sync::Arc,
 	};
 
-	use omp_shell::PathPolicy;
+	use omp_shell::{PathAccess, PathPolicy};
 
 	use crate::{
-		host::open_resolved_read,
+		host::{open_resolved_output, open_resolved_read},
 		sed::error_handling::{ScriptLocation, SedResult, runtime_error},
 		support::{fault::fault_in, quote::Quotable},
 	};
@@ -7825,17 +7918,27 @@ pub mod named_writer {
 		 /// Path policy scoped to the current sed invocation: it admits the
 		 /// script-named `w` output files and the `r` and `-f` files it reads.
 		 static PATH_POLICY: RefCell<Option<Arc<dyn PathPolicy>>> = const { RefCell::new(None) };
+		 /// The umask of the session, for the `w` output files.
+		 static UMASK: Cell<u32> = const { Cell::new(0) };
 	}
 
-	/// Restores the thread-local path policy when a sed invocation finishes.
-	pub(crate) struct PathPolicyGuard(Option<Arc<dyn PathPolicy>>);
+	/// Restores the thread-local path policy and umask when a sed invocation
+	/// finishes.
+	pub(crate) struct PathPolicyGuard(Option<Arc<dyn PathPolicy>>, u32);
 
 	impl PathPolicyGuard {
-		/// Installs the invocation's path policy for script-named files.
-		pub(crate) fn install(policy: Option<Arc<dyn PathPolicy>>) -> Self {
+		/// Installs the invocation's path policy and umask for script-named
+		/// files.
+		pub(crate) fn install(policy: Option<Arc<dyn PathPolicy>>, umask: u32) -> Self {
 			let previous = PATH_POLICY.with(|slot| slot.replace(policy));
-			Self(previous)
+			Self(previous, UMASK.replace(umask))
 		}
+	}
+
+	/// The invocation's path policy.
+	#[cfg(unix)]
+	pub(crate) fn policy() -> Option<Arc<dyn PathPolicy>> {
+		PATH_POLICY.with(|slot| slot.borrow().clone())
 	}
 
 	/// Opens an absolute, script-named `path` for reading through the
@@ -7849,6 +7952,7 @@ pub mod named_writer {
 			PATH_POLICY.with(|slot| {
 				let _ = slot.replace(self.0.take());
 			});
+			UMASK.set(self.1);
 		}
 	}
 
@@ -7871,11 +7975,11 @@ pub mod named_writer {
 				}
 				Ok::<(), crate::sed::SedError>(())
 			})?;
-			let file = OpenOptions::new()
-				.create(true)
-				.write(true)
-				.truncate(true)
-				.open(&path)
+			let file = PATH_POLICY
+				.with(|slot| {
+					let policy = slot.borrow();
+					open_resolved_output(policy.as_deref(), &path, PathAccess::Truncate, UMASK.get())
+				})
 				.map_err(|e| {
 					runtime_error::<()>(
 						&location,
@@ -9496,7 +9600,8 @@ impl Utility for Sed {
 
 	fn run(self, host: &mut Host) -> i32 {
 		named_writer::reset();
-		let _path_policy = named_writer::PathPolicyGuard::install(host.path_policy().cloned());
+		let _path_policy =
+			named_writer::PathPolicyGuard::install(host.path_policy().cloned(), host.umask());
 		if !self.matches.args_present() {
 			let _ = write!(host.stdout, "{}", uu_app().render_help());
 			return 1;

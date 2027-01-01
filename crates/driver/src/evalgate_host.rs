@@ -23,7 +23,7 @@ use async_trait::async_trait;
 use omp_catalog::{pricing::UsageDimensions, snapshot::Catalog};
 use omp_con::Ctx;
 use omp_contract::eval_bridge::{
-	BridgeHostError, BridgeProgressSink, EvalSessionConfig, ParentSessionHost,
+	BridgeHostError, BridgeProgressSink, EvalSessionConfig, ParentSessionHost, WorkpoolTerms,
 };
 use omp_core::{Hash32, Str};
 use omp_envd::eval::SV_EVALGATE_ENABLED;
@@ -315,6 +315,15 @@ where
 		self.inner.release_eval_owner();
 	}
 
+	async fn authorize_call(
+		&self,
+		identity: omp_tool::ToolIdentity,
+		args: Json,
+		rules: &omp_contract::eval_bridge::NestedRules<'_>,
+	) -> Result<(omp_tool::ToolIdentity, Json), BridgeHostError> {
+		self.inner.authorize_call(identity, args, rules).await
+	}
+
 	fn completion_available(&self) -> bool {
 		self.inner.completion_available()
 	}
@@ -341,6 +350,10 @@ where
 
 	fn workpool_available(&self) -> bool {
 		self.inner.workpool_available()
+	}
+
+	fn workpool_terms(&self, name: &str) -> Option<WorkpoolTerms> {
+		self.inner.workpool_terms(name)
 	}
 
 	async fn workpool(

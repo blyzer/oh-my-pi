@@ -42,6 +42,26 @@ impl CallArgs {
 				tasks:    Vec::new(),
 			};
 		};
+		// The gate rewrites the flat form to a batch of one without a context,
+		// which names its agent; the card shows what the model asked for.
+		let single = match args
+			.get("tasks")
+			.and_then(Value::as_array)
+			.map(Vec::as_slice)
+		{
+			Some([child]) if args.get("context").and_then(Value::as_str) == Some("") => {
+				let mut child = child.clone();
+				if let Some(fields) = child.as_object_mut()
+					&& fields.get("agent").and_then(Value::as_str)
+						== Some(omp_tools::task::DEFAULT_AGENT)
+				{
+					fields.remove("agent");
+				}
+				Some(child)
+			},
+			_ => None,
+		};
+		let args = single.unwrap_or(args);
 		let string = |key: &str| {
 			args
 				.get(key)

@@ -75,6 +75,114 @@ pub enum RemoteCancel {
 	Unsupported,
 }
 
+/// Why a command had no sandbox to run in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum NoSandbox {
+	/// The host has none, and the user's own settings do not say so.
+	#[error("this host has none, and your own settings did not turn it off")]
+	NotConfigured,
+	/// omp supports no sandbox on this operating system.
+	#[error("this operating system has no supported sandbox")]
+	UnsupportedHost,
+	/// The sandbox program is missing or does not work here.
+	#[error("the sandbox program is missing or failed its probe")]
+	BackendUnavailable,
+	/// The sandbox settings do not describe a valid sandbox.
+	#[error("the sandbox settings are not valid")]
+	PolicyRejected,
+}
+
+/// Which rules of the scoped network an endpoint does not satisfy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum NetworkRule {
+	/// The host is not on the list of allowed domains.
+	Host,
+	/// The port is not on the list of allowed ports.
+	Port,
+	/// Neither the host nor the port is allowed.
+	HostAndPort,
+}
+
+/// What a refused command needed and did not have.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error, Serialize, Deserialize)]
+#[serde(tag = "capability", rename_all = "kebab-case")]
+pub enum MissingCapability {
+	/// Reading a path.
+	#[error("read {path}")]
+	Read {
+		/// The refused path.
+		path: Str,
+	},
+	/// Writing a path.
+	#[error("write {path}")]
+	Write {
+		/// The refused path.
+		path: Str,
+	},
+	/// Removing a directory entry.
+	#[error("remove {path}")]
+	Remove {
+		/// The refused entry.
+		path: Str,
+	},
+	/// Connecting to a network endpoint.
+	#[error("network {host}:{port}")]
+	Network {
+		/// The refused host.
+		host: Str,
+		/// The refused TCP port.
+		port: u16,
+		/// What does not allow the endpoint.
+		rule: NetworkRule,
+	},
+	/// A sandbox to run in.
+	#[error("a sandbox to run in ({cause})")]
+	Sandbox {
+		/// Why there is none.
+		cause: NoSandbox,
+	},
+	/// Something the enforcer recorded without a path or host.
+	#[error("an operation that the refusal does not name")]
+	Unidentified,
+}
+
+/// What refused a command.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Display, EnumString, Serialize, Deserialize)]
+#[strum(serialize_all = "kebab-case")]
+#[serde(rename_all = "kebab-case")]
+pub enum Enforcer {
+	/// The sandbox around the command: its path policy or the kernel.
+	Sandbox,
+	/// The broker that a sandboxed command's connections go through.
+	EgressBroker,
+	/// The host, before it started the command.
+	Host,
+}
+
+/// The run status property that carries a [`Refusal`] as JSON. A run whose
+/// enforcer recorded nothing has none, whatever its program printed.
+pub const REFUSAL_PROP: &str = "omp/refusal";
+
+/// The run status property that names the path a failed program reported as
+/// refused.
+///
+/// The program chose the text: it is a hint for a reader and never a
+/// reason to decide or to advise anything. Control characters are escaped.
+pub const REPORTED_REFUSAL_PROP: &str = "omp/reported-refusal";
+
+/// A command that was refused, as data: what it lacked and what enforced it.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error, Serialize, Deserialize)]
+#[error("refused by the {enforced_by}: {missing}")]
+pub struct Refusal {
+	/// What the command lacked.
+	#[serde(flatten)]
+	pub missing:     MissingCapability,
+	/// What refused it.
+	pub enforced_by: Enforcer,
+}
+
 /// Why one backend did not admit a request.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum Rejection {
@@ -221,6 +329,14 @@ pub enum ExecutionError {
 		#[source]
 		source: ForeignError,
 	},
+	/// The command lacked a capability. No other backend is tried: a refusal
+	/// must not turn into a run somewhere else.
+	#[error("command refused")]
+	Refused {
+		/// What was missing and what enforced it.
+		#[source]
+		refusal: Refusal,
+	},
 	/// The backend cannot resume an accepted execution.
 	#[error("execution resume is unsupported")]
 	ResumeUnsupported {
@@ -299,6 +415,7 @@ pub const fn fallback_eligible(error: &ExecutionError, stage: Stage) -> bool {
 		)
 		| (
 			ExecutionError::Unplaceable { .. }
+			| ExecutionError::Refused { .. }
 			| ExecutionError::TimedOut { .. }
 			| ExecutionError::Cancelled { .. }
 			| ExecutionError::InputCapture { .. }
@@ -355,6 +472,16 @@ mod tests {
 			(ExecutionError::Cas { op: CasOp::Upload, digest: digest() }, true, false),
 			(ExecutionError::Cas { op: CasOp::Download, digest: digest() }, false, false),
 			(ExecutionError::Capacity { backend: backend() }, true, false),
+			(
+				ExecutionError::Refused {
+					refusal: Refusal {
+						missing:     MissingCapability::Unidentified,
+						enforced_by: Enforcer::Sandbox,
+					},
+				},
+				false,
+				false,
+			),
 			(ExecutionError::TimedOut { limit: Duration::from_secs(1) }, false, false),
 			(ExecutionError::Cancelled { remote: RemoteCancel::Confirmed }, false, false),
 			(ExecutionError::Cancelled { remote: RemoteCancel::NotStarted }, false, false),

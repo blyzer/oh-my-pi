@@ -2341,6 +2341,8 @@ capability, never changes a tier, never rewrites a lock, and never rotates a key
 | `--key <FINGERPRINT>` | Accept a publisher key change after `E-KEY-CHANGED`. |
 | `--revoke` | Drop the grant. The extension stays installed and becomes `ungranted`. For an installed plugin id, also drops every approved plugin command. |
 | `--approve-command <DIGEST>` | Approve one command a plugin launches (an installed plugin's `name@marketplace`, or an Agent Plugins package's manifest name), by the digest the "not approved" notice names. Repeatable. |
+| `--on-failure <block\|continue>` | With `--approve-command`: what the named hook does when it fails, instead of what the plugin declares. `block` is the default of a `PreToolUse` hook; `continue` makes it advisory and asks for a `y` at a terminal. See "When a hook fails" in `crates/ext/README.md`. |
+| `--revoke-command <DIGEST>` | Withdraw one approved command: it no longer runs, and a mandatory hook is no longer required (asks for a `y` at a terminal). Repeatable. |
 | `--approve-commands` | Approve every command a plugin currently launches. |
 | `--plugin-dir <PATH>` | Also consider the Agent Plugins package at `PATH`, for a package a session loads with `--plugin-dir`/`--extension` rather than from a plugin directory. Repeatable. |
 

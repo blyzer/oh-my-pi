@@ -25,6 +25,10 @@ pub struct HookEventDescriptor {
 	/// The payload's name in the Python `omp.events` catalog; it need not
 	/// name a Rust or protobuf type.
 	pub payload:  &'static str,
+	/// Whether the event is a gate that is refused when its hook cannot answer
+	/// (`_GATE` with `OnFailure.DENY` in the Python catalog). A subscription
+	/// cannot lower that.
+	pub guard:    bool,
 }
 
 impl HookEventDescriptor {
@@ -33,6 +37,23 @@ impl HookEventDescriptor {
 	#[must_use]
 	pub fn of(id: HookEventId) -> Option<&'static Self> {
 		HOOK_EVENTS.iter().find(|row| row.id == id)
+	}
+
+	/// The catalog row of the event with this stable name, such as
+	/// `tool_call`.
+	#[must_use]
+	pub fn named(event: &str) -> Option<&'static Self> {
+		HOOK_EVENTS.iter().find(|row| {
+			row.id
+				.as_str_name()
+				.strip_prefix("HOOK_EVENT_")
+				.is_some_and(|name| {
+					name
+						.bytes()
+						.map(|byte| byte.to_ascii_lowercase())
+						.eq(event.bytes())
+				})
+		})
 	}
 }
 
@@ -48,7 +69,7 @@ pub static HOOK_EVENTS: &[HookEventDescriptor] = &[
 	event(HookEventId::HookEventSessionSwitched, 1, "SessionSwitchedEvent"),
 	event(HookEventId::HookEventSessionBranch, 1, "SessionBranchEvent"),
 	event(HookEventId::HookEventSessionBranched, 1, "SessionBranchedEvent"),
-	event(HookEventId::HookEventSessionRewind, 1, "SessionRewindEvent"),
+	guard(HookEventId::HookEventSessionRewind, 1, "SessionRewindEvent"),
 	event(HookEventId::HookEventSessionRewound, 1, "SessionRewoundEvent"),
 	event(HookEventId::HookEventSessionReset, 1, "SessionResetEvent"),
 	event(HookEventId::HookEventBeforeAgentStart, 1, "BeforeAgentStartEvent"),
@@ -64,19 +85,19 @@ pub static HOOK_EVENTS: &[HookEventDescriptor] = &[
 	event(HookEventId::HookEventMessageEnd, 1, "MessageEndEvent"),
 	event(HookEventId::HookEventItemCommitted, 1, "ItemCommittedEvent"),
 	event(HookEventId::HookEventCallOpen, 1, "CallOpenEvent"),
-	event(HookEventId::HookEventToolCall, 1, "ToolCallEvent"),
+	guard(HookEventId::HookEventToolCall, 1, "ToolCallEvent"),
 	event(HookEventId::HookEventToolExecutionStart, 1, "ToolExecutionStartEvent"),
 	event(HookEventId::HookEventToolUpdate, 1, "ToolUpdateEvent"),
 	event(HookEventId::HookEventToolExecutionEnd, 1, "ToolExecutionEndEvent"),
 	event(HookEventId::HookEventToolResult, 1, "ToolResultEvent"),
 	event(HookEventId::HookEventToolApprovalRequested, 1, "ToolApprovalRequestedEvent"),
 	event(HookEventId::HookEventToolApprovalResolved, 1, "ToolApprovalResolvedEvent"),
-	event(HookEventId::HookEventDeviceList, 1, "DeviceListEvent"),
+	guard(HookEventId::HookEventDeviceList, 1, "DeviceListEvent"),
 	event(HookEventId::HookEventUserInput, 1, "UserInputEvent"),
-	event(HookEventId::HookEventUserBash, 1, "UserBashEvent"),
-	event(HookEventId::HookEventUserEval, 1, "UserEvalEvent"),
+	guard(HookEventId::HookEventUserBash, 1, "UserBashEvent"),
+	guard(HookEventId::HookEventUserEval, 1, "UserEvalEvent"),
 	event(HookEventId::HookEventCommandInvoke, 1, "CommandInvokeEvent"),
-	event(HookEventId::HookEventResourcesDiscover, 1, "ResourcesDiscoverEvent"),
+	guard(HookEventId::HookEventResourcesDiscover, 1, "ResourcesDiscoverEvent"),
 	event(HookEventId::HookEventResourcesChanged, 1, "ResourcesChangedEvent"),
 	event(HookEventId::HookEventProviderLogin, 1, "LoginRequest"),
 	event(HookEventId::HookEventProviderRefresh, 1, "RefreshRequest"),
@@ -91,7 +112,7 @@ pub static HOOK_EVENTS: &[HookEventDescriptor] = &[
 	event(HookEventId::HookEventCompaction, 1, "CompactionEvent"),
 	event(HookEventId::HookEventCompactionDone, 1, "CompactionOutcome"),
 	event(HookEventId::HookEventThreadProjection, 1, "ContextView"),
-	event(HookEventId::HookEventSubagentSpawn, 1, "SubagentSpec"),
+	guard(HookEventId::HookEventSubagentSpawn, 1, "SubagentSpec"),
 	event(HookEventId::HookEventWorkerState, 1, "WorkerInfo"),
 	event(HookEventId::HookEventJobRegistered, 1, "JobRegisteredEvent"),
 	event(HookEventId::HookEventJobSettled, 1, "JobSettledEvent"),
@@ -110,5 +131,9 @@ pub static HOOK_EVENTS: &[HookEventDescriptor] = &[
 ];
 
 const fn event(id: HookEventId, revision: u32, payload: &'static str) -> HookEventDescriptor {
-	HookEventDescriptor { id, revision, payload }
+	HookEventDescriptor { id, revision, payload, guard: false }
+}
+
+const fn guard(id: HookEventId, revision: u32, payload: &'static str) -> HookEventDescriptor {
+	HookEventDescriptor { id, revision, payload, guard: true }
 }

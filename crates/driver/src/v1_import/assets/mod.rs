@@ -38,7 +38,7 @@ use std::{
 	path::{Path, PathBuf},
 };
 
-use omp_core::{FastHashSet, Str, project_file::Containment};
+use omp_core::{FastHashSet, Str, process_files, project_file::Containment};
 use omp_envd::{
 	docserver::{
 		dap_adapter::builtin_adapters,
@@ -287,7 +287,7 @@ impl Check {
 				if !is_markdown(path) {
 					return Ok(());
 				}
-				let bytes = fs::read(path)
+				let bytes = process_files::read(path)
 					.map_err(|source| AssetError::Read { path: path.to_owned(), source })?;
 				let text = std::str::from_utf8(&bytes).map_err(AssetError::NotUtf8)?;
 				check_template(text).map_err(AssetError::PromptFrontmatter)
@@ -337,7 +337,7 @@ pub(super) enum Placed {
 /// Copies `source` to a free `destination`; never replaces anything.
 fn place(source: &Path, destination: &Path, mode: ImportMode) -> Result<Placed, AssetError> {
 	let incoming = || {
-		fs::read(source)
+		process_files::read(source)
 			.map_err(|error| AssetError::Read { path: source.to_owned(), source: error })
 	};
 	if let Some(held) = occupied(destination, incoming)? {
@@ -405,7 +405,7 @@ fn copy_new(source: &Path, destination: &Path) -> Result<(), AssetError> {
 	let mut temporary = destination.as_os_str().to_owned();
 	temporary.push(format!(".v1-import-{}", std::process::id()));
 	let temporary = PathBuf::from(temporary);
-	let result = fs::copy(source, &temporary)
+	let result = process_files::copy(source, &temporary)
 		.map_err(write(&temporary))
 		.and_then(|_| fs::rename(&temporary, destination).map_err(write(destination)));
 	if result.is_err() {

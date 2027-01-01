@@ -54,7 +54,11 @@ mod ls;
 mod md5sum;
 mod mkdir;
 mod mktemp;
+#[cfg(all(test, unix))]
+mod mutation_race_tests;
 mod mv;
+#[cfg(all(test, unix))]
+mod new_name_tests;
 #[cfg(unix)]
 mod nl;
 mod nproc;
@@ -62,8 +66,12 @@ mod nproc;
 mod od;
 mod paste;
 mod printenv;
+#[cfg(all(test, target_os = "linux"))]
+mod process_walk_tests;
 #[cfg(test)]
 mod read_policy_tests;
+#[cfg(all(test, unix))]
+mod swap_table_tests;
 #[cfg(all(test, unix))]
 mod write_seam_tests;
 

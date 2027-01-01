@@ -17,8 +17,8 @@ use tokio::{
 
 use crate::{
 	Backend, BackendStatus, CapabilitySet, Caveat, CleanupFailure, CleanupFailures,
-	DegradationPolicy, Plan, RunFailure, SandboxError, SandboxSpec,
-	backends::{appcontainer, bubblewrap, docker, gvisor, landlock, seatbelt},
+	DegradationPolicy, PipeGuard, Plan, RunFailure, SandboxError, SandboxSpec,
+	backends::{appcontainer, bubblewrap, docker, gvisor, landlock, pipe_guard, seatbelt},
 	environment::split_entry,
 	paths::resolve_program,
 };
@@ -67,7 +67,7 @@ impl Runner {
 	}
 
 	/// Selects the first live backend whose compiled plan enforces every
-	/// request.
+	/// request, apart from what the plan concedes ([`Plan::conceded`]).
 	///
 	/// Landlock is intentionally excluded from automatic selection because it
 	/// cannot enforce the namespace-based default carve-outs; use
@@ -113,7 +113,8 @@ impl Runner {
 				Ok(plan) => {
 					let missing = requested
 						.difference(plan.enforced())
-						.difference(spec.tolerated);
+						.difference(spec.tolerated)
+						.difference(plan.conceded());
 					if missing.is_empty() {
 						if backend == Backend::Gvisor {
 							let requirements = gvisor::check_requirements(spec).map_err(|error| {
@@ -228,10 +229,28 @@ impl Runner {
 	pub fn compile(self, spec: &SandboxSpec) -> Result<Plan, SandboxError> {
 		spec.validate()?;
 		let program = resolve_program(&spec.program)?;
-		self.compile_program(spec, &program)
+		self.compile_program(spec, &program, PipeGuard::detect())
 	}
 
-	fn compile_program(self, spec: &SandboxSpec, program: &Path) -> Result<Plan, SandboxError> {
+	/// Compiles as [`Self::compile`] does on a kernel that has `guard`, whatever
+	/// this one has. For tests of each kind of kernel.
+	#[doc(hidden)]
+	pub fn compile_with_pipe_guard(
+		self,
+		spec: &SandboxSpec,
+		guard: PipeGuard,
+	) -> Result<Plan, SandboxError> {
+		spec.validate()?;
+		let program = resolve_program(&spec.program)?;
+		self.compile_program(spec, &program, guard)
+	}
+
+	fn compile_program(
+		self,
+		spec: &SandboxSpec,
+		program: &Path,
+		guard: PipeGuard,
+	) -> Result<Plan, SandboxError> {
 		spec.validate()?;
 		let requested = spec.requested_capabilities();
 		let missing = requested.difference(self.capabilities());
@@ -245,9 +264,14 @@ impl Runner {
 			Backend::DockerRunscEphemeral => docker::compile_runsc(spec, program, requested, enforced),
 			Backend::AppContainer => appcontainer::compile(spec, program, requested, enforced),
 		}?;
+		if self.backend == Backend::Bubblewrap {
+			pipe_guard::plan(&mut plan, guard);
+		}
 		if spec.degradation == DegradationPolicy::Reject {
 			let missing = requested.difference(plan.enforced());
-			let fatal = missing.difference(spec.tolerated);
+			let fatal = missing
+				.difference(spec.tolerated)
+				.difference(plan.conceded());
 			if !fatal.is_empty() {
 				return Err(SandboxError::BackendCapabilities {
 					backend: self.backend,
@@ -304,8 +328,10 @@ impl Runner {
 		}
 
 		let placeholder = Path::new(COMMAND_WRAPPER_PLACEHOLDER);
-		let plan = self.compile_program(spec, placeholder)?;
+		let plan = self.compile_program(spec, placeholder, PipeGuard::detect())?;
 		let caveats = plan.caveats().to_vec();
+		let namespace_bars = plan.namespace_bars().to_vec();
+		let pipe_guard = plan.pipe_guard();
 		let mut preparation_spec = spec.clone();
 		preparation_spec.environment = crate::EnvironmentPolicy::exact(Vec::new());
 		let mut prepared = self.prepare(plan, &preparation_spec)?;
@@ -319,31 +345,9 @@ impl Runner {
 				prefix_args.truncate(2);
 				prefix_args.push(OsString::from("--"));
 			},
-			Backend::Bubblewrap => {
-				let end = if prefix_args
-					.iter()
-					.any(|arg| arg == OsStr::new(landlock::HIDDEN_CHILD_ARG))
-				{
-					prefix_args
-						.iter()
-						.position(|arg| arg == OsStr::new(COMMAND_WRAPPER_PLACEHOLDER))
-						.ok_or(SandboxError::MissingPlanPlaceholder {
-							backend:     self.backend,
-							placeholder: COMMAND_WRAPPER_PLACEHOLDER,
-						})?
-				} else {
-					prefix_args
-						.iter()
-						.position(|arg| arg == OsStr::new("--"))
-						.map(|separator| separator + 1)
-						.ok_or(SandboxError::MissingPlanPlaceholder {
-							backend:     self.backend,
-							placeholder: "--",
-						})?
-				};
-				prefix_args.truncate(end);
-			},
-			Backend::Landlock => {
+			// Both launch through the hidden helper in every network mode, so the
+			// prefix ends right after the helper's own `--`.
+			Backend::Bubblewrap | Backend::Landlock => {
 				let command = prefix_args
 					.iter()
 					.position(|arg| arg == OsStr::new(COMMAND_WRAPPER_PLACEHOLDER))
@@ -363,6 +367,8 @@ impl Runner {
 			prefix_args,
 			environment: spec.environment.clone(),
 			caveats,
+			namespace_bars,
+			pipe_guard,
 			resources: std::mem::take(&mut prepared.resources),
 		})
 	}
@@ -408,14 +414,11 @@ impl Runner {
 				crate::runtime::macos::prepare(spec, &mut prepared)?;
 			},
 			Backend::Bubblewrap => {
-				if prepared
-					.args
-					.iter()
-					.any(|arg| arg == OsStr::new(landlock::BPF_PLACEHOLDER))
-				{
-					landlock::prepare(spec, &mut prepared)?;
-				}
 				prepared = crate::runtime::bubblewrap::prepare(prepared)?;
+				#[cfg(target_os = "linux")]
+				if let Some(guard) = plan.pipe_guard() {
+					pipe_guard::insert(guard, &mut prepared.args)?;
+				}
 			},
 			Backend::Landlock => {
 				landlock::prepare(spec, &mut prepared)?;
@@ -568,15 +571,17 @@ pub struct RunOutput {
 
 /// Precompiled sandbox launcher reused across many command spawns.
 ///
-/// Temporary profile, BPF, policy, and bind-mask resources remain alive until
-/// this value is dropped. The wrapper is `Send + Sync`; launcher and policy
-/// accessors allocate nothing.
+/// Bind-mask and workspace-clone resources remain alive until this value is
+/// dropped. The wrapper is `Send + Sync`; launcher and policy accessors
+/// allocate nothing.
 pub struct CommandWrapper {
-	launcher:    Option<OsString>,
-	prefix_args: Vec<OsString>,
-	environment: crate::EnvironmentPolicy,
-	caveats:     Vec<Caveat>,
-	resources:   Vec<PreparedResource>,
+	launcher:       Option<OsString>,
+	prefix_args:    Vec<OsString>,
+	environment:    crate::EnvironmentPolicy,
+	caveats:        Vec<Caveat>,
+	namespace_bars: Vec<PathBuf>,
+	pipe_guard:     Option<PipeGuard>,
+	resources:      Vec<PreparedResource>,
 }
 
 impl CommandWrapper {
@@ -584,11 +589,13 @@ impl CommandWrapper {
 	#[must_use]
 	pub fn environment_only(spec: &SandboxSpec) -> Self {
 		Self {
-			launcher:    None,
-			prefix_args: Vec::new(),
-			environment: spec.environment.clone(),
-			caveats:     Vec::new(),
-			resources:   Vec::new(),
+			launcher:       None,
+			prefix_args:    Vec::new(),
+			environment:    spec.environment.clone(),
+			caveats:        Vec::new(),
+			namespace_bars: Vec::new(),
+			pipe_guard:     None,
+			resources:      Vec::new(),
 		}
 	}
 
@@ -619,6 +626,18 @@ impl CommandWrapper {
 		V: Into<OsString>,
 	{
 		self.environment.resolve_env(environment)
+	}
+
+	/// The denied paths because of which a command cannot make user namespaces.
+	#[must_use]
+	pub fn namespace_bars(&self) -> &[PathBuf] {
+		&self.namespace_bars
+	}
+
+	/// How a Bubblewrap launch treats named pipes of the host.
+	#[must_use]
+	pub const fn pipe_guard(&self) -> Option<PipeGuard> {
+		self.pipe_guard
 	}
 
 	/// Returns caveats recorded by the backend for this compiled policy.
@@ -688,6 +707,12 @@ impl PreparedSandbox {
 
 	/// Constructs a standard command while preserving preparation ownership
 	/// here.
+	///
+	/// The command is not sealed: every descriptor of this process without the
+	/// close-on-exec flag reaches the sandboxed program. The caller may still
+	/// map descriptors into the child, so the caller must call
+	/// `omp_core::fd_seal::seal_undeclared` with the child descriptor numbers it
+	/// declares, after its last `pre_exec` closure and before it spawns.
 	pub fn command(&self) -> Result<StdCommand, SandboxError> {
 		let Some(program) = &self.program else {
 			return Err(SandboxError::ExternalCommandUnsupported { backend: self.backend });
@@ -886,6 +911,8 @@ async fn run_command(
 	{
 		use std::os::unix::process::CommandExt as _;
 		command.process_group(0);
+		// Last: this path declares no descriptor beyond standard I/O.
+		omp_core::fd_seal::seal_undeclared(&mut command, Vec::new());
 	}
 	let mut child = ChildGuard::new(
 		Command::from(command)

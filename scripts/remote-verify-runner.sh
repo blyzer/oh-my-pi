@@ -21,7 +21,7 @@ fi
 stamp() { printf '\n=== %s %s\n' "$(date -u +%H:%M:%S)" "$*"; }
 
 stamp "runner: $(uname -sm), $(nproc) cpus, $(free -g | awk '/Mem:/ {print $2 " GB"}')"
-git status --short | head -20 # the local changes bb mirrored, if any
+git status --short | sed -n '1,20p' # the local changes bb mirrored, if any; `head` would end the run through pipefail
 
 # bb clones the runner shallowly (`git fetch --depth=1 origin <HEAD>`) and checks HEAD out as a branch,
 # so origin/<base> and the history joining it to HEAD are absent. `just check-adr-bookkeeping` runs

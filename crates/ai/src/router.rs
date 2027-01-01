@@ -1849,6 +1849,8 @@ mod tests {
 				reasoning:         Setting::Unset,
 				verbosity:         Setting::Unset,
 				cache_retention:   Setting::Unset,
+				cache_limit:       Default::default(),
+				cache_scope:       Default::default(),
 				service_tier:      Setting::Unset,
 				sampling:          Sampling::default(),
 				max_output_tokens: None,
@@ -1876,5 +1878,237 @@ mod tests {
 		assert!(!anthropic_thinking_binds_model(Some(&superseded), &anthropic, &codec));
 		// A history without any assistant turn never binds.
 		assert!(!anthropic_thinking_binds_model(None, &anthropic, &codec));
+	}
+
+	/// A chat request after the settings pass for `ai_cache_retention`.
+	fn chat_after_cache_setting(
+		setting: omp_catalog::settings::CacheRetentionSetting,
+	) -> OperationCall {
+		use crate::call::{CacheLimit, ChatRequest, NegotiationPolicy, Sampling, Setting};
+
+		let mut settings = crate::settings::InferenceSettings::default();
+		settings.model.cache_retention = setting;
+		let mut chat = ChatRequest {
+			messages:          Arc::from([]),
+			tools:             Arc::from([]),
+			hosted_tools:      Arc::from([]),
+			tool_choice:       Setting::Unset,
+			output:            Setting::Unset,
+			reasoning:         Setting::Unset,
+			verbosity:         Setting::Unset,
+			cache_retention:   Setting::Unset,
+			cache_limit:       CacheLimit::Unlimited,
+			cache_scope:       Default::default(),
+			service_tier:      Setting::Unset,
+			sampling:          Sampling::default(),
+			max_output_tokens: None,
+			top_logprobs:      None,
+			safety:            Arc::from([]),
+			negotiation:       NegotiationPolicy::default(),
+			forced_call:       None,
+		};
+		settings.apply_chat_request(&mut chat, omp_catalog::ProviderFamily::Other, None);
+		OperationCall::Chat(Arc::new(chat))
+	}
+
+	/// ADR 0084 R2: `none` is a codec-enforced limit, not a capability the
+	/// route must offer, so it adds no `chat.prompt_cache` requirement.
+	#[test]
+	fn cache_off_adds_no_routing_requirement() {
+		use omp_catalog::settings::CacheRetentionSetting;
+
+		let off = chat_after_cache_setting(CacheRetentionSetting::None);
+		let OperationCall::Chat(request) = &off else {
+			unreachable!("chat request")
+		};
+		assert_eq!(request.cache_limit, crate::call::CacheLimit::Off);
+		assert!(
+			extract_requirements(&off)
+				.iter()
+				.all(|requirement| requirement.feature.0.as_str() != "chat.prompt_cache"),
+			"Off adds no prompt-cache requirement",
+		);
+		let short = chat_after_cache_setting(CacheRetentionSetting::Short);
+		assert!(
+			extract_requirements(&short)
+				.iter()
+				.any(|requirement| requirement.feature.0.as_str() == "chat.prompt_cache"),
+			"a retention setting still states its preference",
+		);
+	}
+
+	/// ADR 0084 R2 (delta row 1): an off request negotiates on a model whose
+	/// catalog marks prompt caching unsupported; the former `Require(Request)`
+	/// lowering did not.
+	#[test]
+	fn cache_off_request_routes_to_model_without_prompt_caching() {
+		use omp_catalog::settings::CacheRetentionSetting;
+
+		let catalog = crate::catalog::snapshot::Catalog::embedded();
+		let mut model = PolicyModel::from(
+			catalog
+				.models()
+				.iter()
+				.find(|model| model.capabilities.chat.is_some())
+				.expect("embedded chat model"),
+		);
+		model
+			.capabilities
+			.chat
+			.as_mut()
+			.expect("chat capabilities")
+			.prompt_caching = Availability::Unsupported;
+		let negotiates = |operation: &OperationCall| {
+			let requirements = extract_requirements(operation);
+			let evidence = requirements
+				.iter()
+				.map(|requirement| catalog_capability_evidence(&model, requirement))
+				.collect::<Vec<_>>();
+			negotiate(&requirements, &evidence, operation_policy(operation)).is_ok()
+		};
+		assert!(negotiates(&chat_after_cache_setting(CacheRetentionSetting::None)));
+
+		let OperationCall::Chat(request) = chat_after_cache_setting(CacheRetentionSetting::Auto)
+		else {
+			unreachable!("chat request")
+		};
+		let mut required = (*request).clone();
+		required.cache_retention =
+			crate::call::Setting::Require(crate::call::CacheRetention::Request);
+		assert!(
+			!negotiates(&OperationCall::Chat(Arc::new(required))),
+			"a required retention still needs a caching model",
+		);
+	}
+
+	/// ADR 0084 R2: cache Off selects a route and adds no prompt-cache
+	/// requirement. The non-caching model is the primary candidate, so a
+	/// requirement would send the call to the caching fallback instead.
+	#[test]
+	fn cache_off_selects_the_same_route_as_the_request_without_off() {
+		use omp_catalog::settings::CacheRetentionSetting;
+
+		use crate::{
+			CallMeta, RequestId,
+			answer::Answer,
+			layer::{LayerCall, stack::RouteProviderService},
+		};
+
+		let catalog = Arc::new(crate::catalog::snapshot::Catalog::embedded().clone());
+		let mut caching = None;
+		let mut plain = None;
+		for spec in catalog.models() {
+			let Some(chat) = spec.capabilities.chat.as_ref() else {
+				continue;
+			};
+			if spec.thinking.is_some()
+				|| spec.routes.len() != 1
+				|| !spec
+					.capabilities
+					.operations
+					.contains_kind(OperationKind::Chat)
+				|| !spec
+					.wire_ids
+					.iter()
+					.any(|(route_id, _)| route_id == &spec.routes[0])
+			{
+				continue;
+			}
+			let route = catalog.route(&spec.routes[0]).expect("model route");
+			let chosen = (spec.key.clone(), route.provider.clone(), route.id.clone());
+			let native = matches!(chat.prompt_caching, Availability::Native(_));
+			if native && caching.is_none() && plain.as_ref().is_none_or(|(_, _, id)| id != &route.id) {
+				caching = Some(chosen);
+			} else if !native
+				&& plain.is_none()
+				&& caching.as_ref().is_none_or(|(_, _, id)| id != &route.id)
+			{
+				plain = Some(chosen);
+			}
+			if caching.is_some() && plain.is_some() {
+				break;
+			}
+		}
+		let (plain_model, plain_provider, plain_route) =
+			plain.expect("chat model without prompt caching");
+		let (caching_model, caching_provider, caching_route) =
+			caching.expect("chat model with prompt caching");
+		assert_ne!(plain_route, caching_route);
+
+		let service = RouteProviderService::new(tower::service_fn(|_call: LayerCall<Call>| async {
+			Err::<Answer, Error>(Error::planning(
+				ErrorKind::RouteUnavailable,
+				ErrorDetail::target(sf!("cache-off-selection-unused")),
+				ExecutionReceipt::default(),
+			))
+		}));
+		// `build()` refuses a registry that omits any catalog route. Selection
+		// only needs the two candidate routes to have services.
+		let registry = Registry::builder(Arc::clone(&catalog))
+			.register_route(plain_route.clone(), service.clone())
+			.expect("plain route registers")
+			.register_route(caching_route.clone(), service)
+			.expect("caching route registers")
+			.build_bound_routes();
+		let router = Router::new(registry, Duration::from_secs(30));
+		let entry = |provider, model| CallEntry {
+			provider,
+			model,
+			upstream: None,
+			thinking: None,
+			credential: omp_catalog::CredentialSelection::Auto,
+		};
+		let call_for = |operation| {
+			Call::new(
+				CallMeta {
+					id:             RequestId::from("cache-off-selection"),
+					target:         Target::Model(plain_model.clone()),
+					deadline:       None,
+					budget:         ExecutionBudget::default(),
+					session:        None,
+					debug_session:  None,
+					response_hooks: Default::default(),
+					chain:          Arc::from([
+						entry(plain_provider.clone(), plain_model.clone()),
+						entry(caching_provider.clone(), caching_model.clone()),
+					]),
+				},
+				operation,
+			)
+		};
+		let select = |operation| {
+			let mut call = call_for(operation);
+			router
+				.plan_call(&mut call, Instant::now())
+				.unwrap_or_else(|error| {
+					panic!("production route selection failed: {error:?}");
+				})
+		};
+		let off = select(chat_after_cache_setting(CacheRetentionSetting::None));
+		let OperationCall::Chat(off_chat) = chat_after_cache_setting(CacheRetentionSetting::None)
+		else {
+			unreachable!("chat request");
+		};
+		let mut open_chat = (*off_chat).clone();
+		open_chat.cache_limit = crate::call::CacheLimit::Unlimited;
+		let open = select(OperationCall::Chat(Arc::new(open_chat)));
+
+		assert_eq!(off.model.as_ref(), Some(&plain_model), "Off must keep the non-caching primary");
+		assert_eq!(off.route, plain_route);
+		assert_eq!((open.model, open.route), (off.model, off.route.clone()));
+		assert_eq!(open.decisions, off.decisions, "Off must add no routing requirement");
+		assert!(
+			off.decisions.iter().all(|decision| {
+				let feature = match decision {
+					NegotiationDecision::Native { feature }
+					| NegotiationDecision::Emulated { feature, .. }
+					| NegotiationDecision::UnknownAccepted { feature, .. }
+					| NegotiationDecision::Dropped { feature, .. } => feature,
+				};
+				feature.0.as_str() != "chat.prompt_cache"
+			}),
+			"Off plan decisions: {:?}",
+			off.decisions,
+		);
 	}
 }

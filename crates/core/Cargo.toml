@@ -36,6 +36,10 @@ zeroize.workspace = true
 # `O_NOFOLLOW`/`O_NONBLOCK` for the contained project-file reader.
 libc.workspace = true
 
+[target.'cfg(target_os = "linux")'.dependencies]
+# `fstatfs` tells which files belong to procfs.
+rustix.workspace = true
+
 [target.'cfg(target_arch = "aarch64")'.dependencies]
 # Runtime-dispatched ARMv8 SHA instructions for `Hash32`.
 sha2.workspace = true

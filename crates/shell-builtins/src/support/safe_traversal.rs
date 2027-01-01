@@ -17,6 +17,9 @@ use std::{
 use rustix::fs::RawDir;
 use rustix::fs::{AtFlags, CWD, Mode, OFlags};
 
+#[cfg(test)]
+use crate::support::pause;
+
 /// Selects whether descriptor-relative operations follow a final symlink.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(crate) enum SymlinkBehavior {
@@ -53,30 +56,34 @@ impl DirFd {
 	/// Intermediate components are opened with `O_NOFOLLOW`. `symlink_behavior`
 	/// applies only to the final component, so a symlink swapped into the walk
 	/// cannot redirect it. This is the walk the no-follow write seam builds on.
+	#[cfg_attr(test, track_caller)]
 	pub(crate) fn open_walk(path: &Path, symlink_behavior: SymlinkBehavior) -> io::Result<Self> {
+		#[cfg(test)]
+		pause::at("open_walk");
 		if path.as_os_str().is_empty() {
 			return Err(io::Error::new(io::ErrorKind::InvalidInput, "empty directory path"));
 		}
 		let path = system_dir_prefix(path);
 		let components: Vec<Component> = path.components().collect();
 		let rooted = components.first() == Some(&Component::RootDir);
-		let mut current = if rooted {
-			open_start(OsStr::new("/"), SymlinkBehavior::Follow)?
+		let only_start = components
+			.iter()
+			.all(|component| matches!(component, Component::RootDir | Component::CurDir));
+		let start = if only_start {
+			dir_flags(SymlinkBehavior::NoFollow)
 		} else {
-			open_start(OsStr::new("."), SymlinkBehavior::NoFollow)?
+			STEP
 		};
+		let mut current = open_start(OsStr::new(if rooted { "/" } else { "." }), start)?;
 		for (offset, component) in components.iter().enumerate().skip(usize::from(rooted)) {
-			let behavior = if offset + 1 == components.len() {
-				symlink_behavior
-			} else {
-				SymlinkBehavior::NoFollow
-			};
+			let last = offset + 1 == components.len();
+			let flags = |behavior| if last { dir_flags(behavior) } else { STEP };
 			current = match *component {
 				Component::CurDir => current,
 				Component::ParentDir => {
-					current.open_child(OsStr::new(".."), SymlinkBehavior::NoFollow)?
+					current.open_child(OsStr::new(".."), flags(SymlinkBehavior::NoFollow))?
 				},
-				Component::Normal(name) => current.open_child(name, behavior)?,
+				Component::Normal(name) => current.open_child(name, flags(symlink_behavior))?,
 				Component::RootDir | Component::Prefix(_) => {
 					return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid directory path"));
 				},
@@ -90,11 +97,14 @@ impl DirFd {
 	/// `symlink_behavior` is not consulted: the child is always opened with
 	/// `O_NOFOLLOW`, so a symlink is refused. `rm` passes
 	/// [`SymlinkBehavior::Follow`] and relies on that refusal.
+	#[cfg_attr(test, track_caller)]
 	pub(crate) fn open_subdir(
 		&self,
 		name: &OsStr,
 		symlink_behavior: SymlinkBehavior,
 	) -> io::Result<Self> {
+		#[cfg(test)]
+		pause::at("open_subdir");
 		validate_name(name)?;
 		let _ = symlink_behavior;
 		let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC | OFlags::NOFOLLOW;
@@ -102,11 +112,10 @@ impl DirFd {
 		Ok(Self { fd })
 	}
 
-	/// Opens a child directory and honors `symlink_behavior` for that component.
-	fn open_child(&self, name: &OsStr, symlink_behavior: SymlinkBehavior) -> io::Result<Self> {
+	/// Opens a child directory with [`dir_flags`] or [`STEP`].
+	fn open_child(&self, name: &OsStr, flags: OFlags) -> io::Result<Self> {
 		validate_name(name)?;
-		let fd = rustix::fs::openat(&self.fd, name, dir_flags(symlink_behavior), Mode::empty())
-			.map_err(io::Error::from)?;
+		let fd = rustix::fs::openat(&self.fd, name, flags, Mode::empty()).map_err(io::Error::from)?;
 		Ok(Self { fd })
 	}
 
@@ -124,11 +133,14 @@ impl DirFd {
 	}
 
 	/// Stats a child relative to this descriptor.
+	#[cfg_attr(test, track_caller)]
 	pub(crate) fn stat_at(
 		&self,
 		name: &OsStr,
 		symlink_behavior: SymlinkBehavior,
 	) -> io::Result<libc::stat> {
+		#[cfg(test)]
+		pause::at("stat_at");
 		let name = os_str_to_cstring(name)?;
 		let mut stat = MaybeUninit::<libc::stat>::uninit();
 		let flags = if symlink_behavior == SymlinkBehavior::NoFollow {
@@ -150,7 +162,10 @@ impl DirFd {
 
 	/// Lists child names, excluding `.` and `..`, without resolving another
 	/// path.
+	#[cfg_attr(test, track_caller)]
 	pub(crate) fn read_dir(&self) -> io::Result<Vec<OsString>> {
+		#[cfg(test)]
+		pause::at("read_dir");
 		#[cfg(any(target_os = "linux", target_os = "android"))]
 		{
 			self.read_dir_raw()
@@ -217,7 +232,10 @@ impl DirFd {
 
 	/// Removes a child file or empty child directory relative to this
 	/// descriptor.
+	#[cfg_attr(test, track_caller)]
 	pub(crate) fn unlink_at(&self, name: &OsStr, is_dir: bool) -> io::Result<()> {
+		#[cfg(test)]
+		pause::at("unlink_at");
 		validate_name(name)?;
 		let flags = if is_dir {
 			AtFlags::REMOVEDIR
@@ -234,7 +252,10 @@ impl DirFd {
 	/// This is `fchmodat(2)` with `AT_SYMLINK_NOFOLLOW` through libc, which
 	/// emulates the flag where the kernel lacks it; `rustix` returns
 	/// `EOPNOTSUPP` for the flag on Linux for every file.
+	#[cfg_attr(test, track_caller)]
 	pub(crate) fn chmod_at(&self, name: &OsStr, mode: u32) -> io::Result<()> {
+		#[cfg(test)]
+		pause::at("chmod_at");
 		validate_name(name)?;
 		let name = os_str_to_cstring(name)?;
 		// SAFETY: the descriptor is valid and `name` is a NUL-terminated string
@@ -254,10 +275,19 @@ impl DirFd {
 		}
 	}
 
+	/// Changes the permission bits of this directory itself, whatever its name
+	/// leads to by now.
+	pub(crate) fn set_mode(&self, mode: u32) -> io::Result<()> {
+		rustix::fs::fchmod(&self.fd, Mode::from_bits_truncate(mode as _)).map_err(io::Error::from)
+	}
+
 	/// Creates the child directory `name` with `mode` (before the umask). An
 	/// existing entry of that name, a link included, fails with `EEXIST` and
 	/// is never followed.
+	#[cfg_attr(test, track_caller)]
 	pub(crate) fn mkdir_at(&self, name: &OsStr, mode: u32) -> io::Result<()> {
+		#[cfg(test)]
+		pause::at("mkdir_at");
 		validate_name(name)?;
 		rustix::fs::mkdirat(&self.fd, name, Mode::from_bits_truncate(mode as _))
 			.map_err(io::Error::from)
@@ -265,7 +295,10 @@ impl DirFd {
 
 	/// Creates the symbolic link `name` holding `target`. An existing entry of
 	/// that name fails with `EEXIST` and is never followed.
+	#[cfg_attr(test, track_caller)]
 	pub(crate) fn symlink_at(&self, target: &Path, name: &OsStr) -> io::Result<()> {
+		#[cfg(test)]
+		pause::at("symlink_at");
 		validate_name(name)?;
 		rustix::fs::symlinkat(target, &self.fd, name).map_err(io::Error::from)
 	}
@@ -273,7 +306,10 @@ impl DirFd {
 	/// Hard-links the child `name` as `to_name` in `to_dir`. A final link of
 	/// `name` is linked itself, never followed; an existing `to_name` fails
 	/// with `EEXIST`.
+	#[cfg_attr(test, track_caller)]
 	pub(crate) fn link_at(&self, name: &OsStr, to_dir: &Self, to_name: &OsStr) -> io::Result<()> {
+		#[cfg(test)]
+		pause::at("link_at");
 		validate_name(name)?;
 		validate_name(to_name)?;
 		rustix::fs::linkat(&self.fd, name, &to_dir.fd, to_name, AtFlags::empty())
@@ -283,21 +319,143 @@ impl DirFd {
 	/// Opens the child `name` for reading with `O_NONBLOCK`, never following a
 	/// final link: a FIFO opens at once instead of waiting for a writer. The
 	/// returned descriptor keeps the flag.
+	#[cfg_attr(test, track_caller)]
 	pub(crate) fn open_read_nonblocking_at(&self, name: &OsStr) -> io::Result<std::fs::File> {
+		#[cfg(test)]
+		pause::at("open_read_nonblocking_at");
 		validate_name(name)?;
-		let flags = OFlags::RDONLY | OFlags::NONBLOCK | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+		let flags =
+			OFlags::RDONLY | OFlags::NONBLOCK | OFlags::NOFOLLOW | OFlags::NOCTTY | OFlags::CLOEXEC;
 		let fd = rustix::fs::openat(&self.fd, name, flags, Mode::empty()).map_err(io::Error::from)?;
+		Ok(std::fs::File::from(fd))
+	}
+
+	/// Reads what the symbolic link `name` holds.
+	#[cfg_attr(test, track_caller)]
+	pub(crate) fn read_link_at(&self, name: &OsStr) -> io::Result<PathBuf> {
+		#[cfg(test)]
+		pause::at("read_link_at");
+		validate_name(name)?;
+		let target = rustix::fs::readlinkat(&self.fd, name, Vec::new()).map_err(io::Error::from)?;
+		Ok(PathBuf::from(OsString::from_vec(target.into_bytes())))
+	}
+
+	/// Opens the child `name` for writing with `O_NONBLOCK`, creating it when
+	/// it is missing and never following a final link: a FIFO that nobody reads
+	/// fails with `ENXIO` instead of waiting for a reader. `extra` can truncate
+	/// or append. The returned descriptor keeps the flag.
+	#[cfg_attr(test, track_caller)]
+	pub(crate) fn open_write_nonblocking_at(
+		&self,
+		name: &OsStr,
+		extra: OFlags,
+		mode: u32,
+	) -> io::Result<std::fs::File> {
+		#[cfg(test)]
+		pause::at("open_write_nonblocking_at");
+		validate_name(name)?;
+		let flags = OFlags::WRONLY
+			| OFlags::CREATE
+			| OFlags::NONBLOCK
+			| OFlags::NOFOLLOW
+			| OFlags::NOCTTY
+			| OFlags::CLOEXEC
+			| extra;
+		let bits = Mode::from_bits_truncate(mode as _);
+		if omp_shell::process_umask_narrows(mode) {
+			// Only an exclusive open tells that the file is new and ours.
+			match rustix::fs::openat(&self.fd, name, flags | OFlags::EXCL, bits) {
+				Ok(fd) => {
+					let file = std::fs::File::from(fd);
+					omp_shell::widen_new_file_at(&file, self.fd.as_raw_fd(), mode);
+					return Ok(file);
+				},
+				Err(rustix::io::Errno::EXIST) => {},
+				Err(error) => return Err(error.into()),
+			}
+		}
+		let fd = rustix::fs::openat(&self.fd, name, flags, bits).map_err(io::Error::from)?;
 		Ok(std::fs::File::from(fd))
 	}
 
 	/// Renames a child of this directory to another name in it, replacing any
 	/// existing file there.
+	#[cfg_attr(test, track_caller)]
 	pub(crate) fn rename_at(&self, from: &OsStr, to: &OsStr) -> io::Result<()> {
+		self.rename_into(from, self, to)
+	}
+
+	/// Renames the child `from` to `to` in `to_dir`, replacing any existing file
+	/// there. Neither name is followed when it is a link.
+	#[cfg_attr(test, track_caller)]
+	pub(crate) fn rename_into(&self, from: &OsStr, to_dir: &Self, to: &OsStr) -> io::Result<()> {
+		#[cfg(test)]
+		pause::at("rename_into");
 		validate_name(from)?;
 		validate_name(to)?;
-		rustix::fs::renameat(&self.fd, from, &self.fd, to).map_err(io::Error::from)
+		rustix::fs::renameat(&self.fd, from, &to_dir.fd, to).map_err(io::Error::from)
+	}
+
+	/// Creates the FIFO `name` with `mode` (before the umask). An existing entry
+	/// of that name fails with `EEXIST`.
+	#[cfg_attr(test, track_caller)]
+	pub(crate) fn mkfifo_at(&self, name: &OsStr, mode: u32) -> io::Result<()> {
+		#[cfg(test)]
+		pause::at("mkfifo_at");
+		validate_name(name)?;
+		let name = os_str_to_cstring(name)?;
+		// SAFETY: the descriptor is valid and `name` is a NUL-terminated string
+		// that outlives the call.
+		let result =
+			unsafe { libc::mkfifoat(self.fd.as_raw_fd(), name.as_ptr(), mode as libc::mode_t) };
+		if result == 0 {
+			Ok(())
+		} else {
+			Err(io::Error::last_os_error())
+		}
+	}
+
+	/// Sets the access and modification times of the child `name`, of a link
+	/// itself and not of its target. A regular file is opened for writing where
+	/// that is allowed, so that Linux reports `IN_CLOSE_WRITE` to watchers.
+	#[cfg_attr(test, track_caller)]
+	pub(crate) fn set_times_at(
+		&self,
+		name: &OsStr,
+		times: &rustix::fs::Timestamps,
+	) -> io::Result<()> {
+		let stat = self.stat_at(name, SymlinkBehavior::NoFollow)?;
+		if u32::from(stat.st_mode) & u32::from(libc::S_IFMT) == u32::from(libc::S_IFREG) {
+			#[cfg(test)]
+			pause::at("open for times");
+			let flags =
+				OFlags::WRONLY | OFlags::NONBLOCK | OFlags::NOFOLLOW | OFlags::NOCTTY | OFlags::CLOEXEC;
+			if let Ok(file) = rustix::fs::openat(&self.fd, name, flags, Mode::empty())
+				&& rustix::fs::futimens(&file, times).is_ok()
+			{
+				return Ok(());
+			}
+		}
+		#[cfg(test)]
+		pause::at("utimensat");
+		rustix::fs::utimensat(&self.fd, name, times, AtFlags::SYMLINK_NOFOLLOW)
+			.map_err(io::Error::from)
 	}
 }
+
+/// How a walk opens a directory it only passes through. Search permission is
+/// enough for that, as in `/home` with mode 0711: `O_PATH` asks for no more.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+const STEP: OFlags = OFlags::PATH
+	.union(OFlags::DIRECTORY)
+	.union(OFlags::CLOEXEC)
+	.union(OFlags::NOFOLLOW);
+/// How a walk opens a directory it only passes through.
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+const STEP: OFlags = OFlags::RDONLY
+	.union(OFlags::DIRECTORY)
+	.union(OFlags::CLOEXEC)
+	.union(OFlags::NOFOLLOW);
 
 fn dir_flags(symlink_behavior: SymlinkBehavior) -> OFlags {
 	let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC;
@@ -308,9 +466,8 @@ fn dir_flags(symlink_behavior: SymlinkBehavior) -> OFlags {
 	}
 }
 
-fn open_start(name: &OsStr, symlink_behavior: SymlinkBehavior) -> io::Result<DirFd> {
-	let fd = rustix::fs::openat(CWD, name, dir_flags(symlink_behavior), Mode::empty())
-		.map_err(io::Error::from)?;
+fn open_start(name: &OsStr, flags: OFlags) -> io::Result<DirFd> {
+	let fd = rustix::fs::openat(CWD, name, flags, Mode::empty()).map_err(io::Error::from)?;
 	Ok(DirFd { fd })
 }
 
@@ -368,6 +525,27 @@ mod tests {
 	use std::fs;
 
 	use super::*;
+
+	/// `/home` can have mode 0711: to be passed, not listed. A link is refused
+	/// there as everywhere.
+	#[cfg(target_os = "linux")]
+	#[test]
+	fn a_walk_passes_a_directory_it_may_not_list() {
+		use std::os::unix::fs::{PermissionsExt as _, symlink};
+
+		let root = tempfile::tempdir().unwrap();
+		let base = root.path().canonicalize().unwrap();
+		let closed = base.join("closed");
+		fs::create_dir_all(closed.join("open/inner")).unwrap();
+		symlink(closed.join("open"), closed.join("link")).unwrap();
+		fs::set_permissions(&closed, fs::Permissions::from_mode(0o100)).unwrap();
+		let walk = |path: &str| DirFd::open_walk(&closed.join(path), SymlinkBehavior::NoFollow);
+		let names = walk("open").and_then(|directory| directory.read_dir());
+		let through_link = walk("link/inner").is_err() && walk("link").is_err();
+		fs::set_permissions(&closed, fs::Permissions::from_mode(0o700)).unwrap();
+		assert_eq!(names.unwrap(), [OsString::from("inner")]);
+		assert!(through_link, "the walk followed a link");
+	}
 
 	#[test]
 	fn traverses_and_unlinks_temp_tree_by_descriptor() {

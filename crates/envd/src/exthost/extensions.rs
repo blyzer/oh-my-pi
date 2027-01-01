@@ -360,6 +360,14 @@ pub enum SealedRegistryEvidenceError {
 	/// One declaration was duplicated.
 	#[error("registry publication contains a duplicate declaration")]
 	Duplicate,
+	/// A gate that is refused when its hook fails was declared to pass then.
+	#[error("hook {hook} of the fail-closed event {event} cannot let a failure pass")]
+	LoweredGuard {
+		/// Declared hook.
+		hook:  Str,
+		/// Its event.
+		event: Str,
+	},
 	/// A declaration came from a module outside the admitted module set.
 	#[error("registry declaration source module is not admitted")]
 	SourceModule,
@@ -1249,6 +1257,17 @@ fn seal_hook(hook: FrozenHook) -> Result<SealedHookRegistration, SealedRegistryE
 		.transpose()?;
 	let timeout = hook.timeout.as_deref().map(seal_duration).transpose()?;
 	let event_on_failure = seal_hook_failure(&hook.event_on_failure)?;
+	// The Python library refuses this too, but it runs inside the extension. An
+	// observer decides nothing. The class of the event holds for every hook.
+	if omp_contract::HookEventDescriptor::named(&hook.event).is_some_and(|event| event.guard)
+		&& (event_on_failure == HookFailurePolicy::Defer
+			|| hook.phase != "observe" && on_failure == Some(HookFailurePolicy::Defer))
+	{
+		return Err(SealedRegistryEvidenceError::LoweredGuard {
+			hook:  hook.name,
+			event: hook.event,
+		});
+	}
 	let event_timeout = seal_duration(&hook.event_timeout)?;
 	let event_default = match hook.event_default.as_deref() {
 		None => JsonValue::Null,
@@ -2241,6 +2260,34 @@ mod tests {
 		validate_declaration_keys,
 	};
 	use crate::exthost::{DeclarationSet, ServiceManifest, ToolDeclarationKey};
+
+	/// An extension without the Python library's own check cannot make a guard
+	/// pass when it fails. The controls: an observer, and an event that is not
+	/// fail-closed.
+	#[test]
+	fn a_registry_cannot_lower_a_fail_closed_event() {
+		let refused = |event: &str, phase: &str, hook: Option<&str>, class: &str| {
+			let hook = serde_json::from_value(serde_json::json!({
+				"event": event, "phase": phase, "name": "ext/0", "order": 0, "on_failure": hook,
+				"timeout": null, "concurrency": 1, "threadsafe": false,
+				"callback": {"$omp.callable": "ext:guard"}, "event_rev": 1,
+				"event_on_failure": class, "event_default": null, "event_timeout": "30s",
+			}))
+			.expect("a hook row");
+			match super::seal_hook(hook) {
+				Ok(_) => false,
+				Err(super::SealedRegistryEvidenceError::LoweredGuard { .. }) => true,
+				Err(error) => panic!("{event} {phase}: {error}"),
+			}
+		};
+		assert!(refused("tool_call", "review", Some("defer"), "deny"));
+		assert!(refused("subagent_spawn", "review", Some("defer"), "deny"));
+		assert!(refused("tool_call", "review", None, "defer"));
+		assert!(!refused("tool_call", "review", None, "deny"));
+		assert!(!refused("tool_call", "review", Some("deny"), "deny"));
+		assert!(!refused("tool_call", "observe", Some("defer"), "deny"));
+		assert!(!refused("agent_settled", "domain", Some("defer"), "defer"));
+	}
 
 	#[test]
 	fn manifest_settings_register_owner_qualified_dynamic_convars() {

@@ -30,6 +30,7 @@ use std::{
 	path::{Path, PathBuf},
 };
 
+use omp_core::process_files;
 use omp_envd::{
 	host_settings::HostSettings,
 	vcs::{RepositoryAvailability, RepositorySnapshot},
@@ -345,7 +346,7 @@ pub(in crate::v1_import) fn import_learned(
 	let mut total = 0;
 	let mut inactive = false;
 	for (encoded, file) in &files {
-		let text = fs::read_to_string(file).map_err(DataImportError::read(file))?;
+		let text = process_files::read_to_string(file).map_err(DataImportError::read(file))?;
 		let lessons = parse_lessons(&text);
 		let Some(project) = decode_project(encoded) else {
 			entries.push(entry(

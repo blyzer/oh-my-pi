@@ -634,6 +634,8 @@ struct ProxyPolicy {
 	ports:     Arc<[u16]>,
 	localhost: bool,
 	amendment: Option<(Str, u16)>,
+	/// Endpoints that the user granted the session before it started.
+	declared:  Arc<[(Str, u16)]>,
 	attempts:  Attempts,
 }
 
@@ -649,6 +651,7 @@ impl ProxyPolicy {
 			ports: settings.allow_ports.clone().into(),
 			localhost: settings.allow_localhost,
 			amendment: amendment.map(|(host, port)| (host.clone(), port)),
+			declared: settings.grant.network.clone().into(),
 			attempts,
 		}
 	}
@@ -681,9 +684,10 @@ impl ProxyPolicy {
 	/// longer active is refused as [`BrokerRefusal::Policy`] without a record.
 	///
 	/// An explicit deny rule is judged before any approval: neither the
-	/// one-shot amendment nor a session grant admits a deny-listed host. Either
-	/// approval admits its exact endpoint past the port list and the allowlist,
-	/// and the routability checks still apply to it.
+	/// one-shot amendment, a session grant nor an endpoint granted before the
+	/// session admits a deny-listed host. Each of them admits its exact endpoint
+	/// past the port list and the allowlist, and the routability checks still
+	/// apply to it.
 	fn authorize(
 		&self,
 		token: &Str,
@@ -726,8 +730,13 @@ impl ProxyPolicy {
 			.is_some_and(|(allowed, allowed_port)| {
 				*allowed_port == port && allowed.trim_end_matches('.').eq_ignore_ascii_case(&host)
 			});
+		let declared = self
+			.declared
+			.iter()
+			.any(|(allowed, allowed_port)| *allowed_port == port && allowed.as_str() == host);
 		if !amended
 			&& !granted
+			&& !declared
 			&& (!self.ports.contains(&port)
 				|| !self
 					.allow
@@ -813,7 +822,7 @@ fn refused_after_resolution(host: &str, allow_localhost: bool) -> bool {
 	}
 }
 
-fn domain_matches(rule: &str, host: &str) -> bool {
+pub(crate) fn domain_matches(rule: &str, host: &str) -> bool {
 	let rule = rule.trim().trim_end_matches('.');
 	if let Some(suffix) = rule.strip_prefix("*.") {
 		let suffix = suffix.to_ascii_lowercase();
@@ -1575,6 +1584,7 @@ mod tests {
 			ports:     Arc::from([port]),
 			localhost: true,
 			amendment: None,
+			declared:  Arc::from([]),
 			attempts:  test_attempts(),
 		}
 	}
@@ -1585,6 +1595,7 @@ mod tests {
 			ports:     Arc::from([port]),
 			localhost: true,
 			amendment: None,
+			declared:  Arc::from([]),
 			attempts:  test_attempts(),
 		}
 	}
@@ -1679,6 +1690,7 @@ mod tests {
 			ports:     Arc::from([443]),
 			localhost: false,
 			amendment: None,
+			declared:  Arc::from([]),
 			attempts:  test_attempts(),
 		};
 		assert_eq!(
@@ -1811,8 +1823,36 @@ mod tests {
 			ports: Arc::from([80, 443, 3000]),
 			localhost,
 			amendment: None,
+			declared: Arc::from([]),
 			attempts: test_attempts(),
 		}
+	}
+
+	/// An endpoint granted before the session opens exactly itself: not the host
+	/// on another port, not a name below or above it, and never past a deny rule
+	/// or into this machine.
+	#[test]
+	fn a_declared_endpoint_opens_itself_and_no_more() {
+		let declared = |localhost, deny: &[&str]| ProxyPolicy {
+			declared: Arc::from([(Str::new_static("127.0.0.1"), 3000)]),
+			deny: deny.iter().map(Str::new).collect(),
+			..closed_broker(localhost)
+		};
+		let asked = |policy: &ProxyPolicy, host: &str, port| {
+			policy
+				.authorize(&test_token(), host, port)
+				.map(|addresses| addresses.len())
+		};
+		assert_eq!(asked(&closed_broker(true), "127.0.0.1", 3000), Err(BrokerRefusal::Policy));
+		let open = declared(true, &[]);
+		assert_eq!(asked(&open, "127.0.0.1", 3000), Ok(1));
+		assert_eq!(asked(&open, "127.0.0.1", 443), Err(BrokerRefusal::Policy));
+		assert_eq!(asked(&open, "localhost", 3000), Err(BrokerRefusal::Policy));
+		assert_eq!(asked(&open, "a.127.0.0.1", 3000), Err(BrokerRefusal::Policy));
+		let denied = declared(true, &["127.0.0.1"]);
+		assert_eq!(asked(&denied, "127.0.0.1", 3000), Err(BrokerRefusal::DenyListed));
+		let local = declared(false, &[]);
+		assert_eq!(asked(&local, "127.0.0.1", 3000), Err(BrokerRefusal::NonRoutable));
 	}
 
 	/// Without the localhost grant, a loopback name or a non-routable literal

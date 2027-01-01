@@ -9,13 +9,12 @@
 
 use std::{
 	ffi::OsString,
-	fs::{File, OpenOptions},
+	fs::File,
 	io::{self, Error, ErrorKind, Read, Write},
-	path::Path,
 };
 
 use clap::{Arg, ArgAction, ArgMatches, Command, builder::PossibleValue};
-use omp_shell::{ShellExtensions, builtins::Registration, openfiles::OpenFile};
+use omp_shell::{PathAccess, ShellExtensions, builtins::Registration, openfiles::OpenFile};
 
 use crate::{
 	host::{Host, Utility, matches_parser, util},
@@ -103,10 +102,7 @@ fn tee(options: &Options, host: &mut Host) -> io::Result<()> {
 			});
 			continue;
 		}
-		match host
-			.ensure_writable(name)
-			.and_then(|path| open(name, &path, options.append))
-		{
+		match open(host, name, options.append) {
 			Ok(writer) => writers.push(writer),
 			Err(err) => {
 				let _ = writeln!(host.stderr, "tee: {}: {err}", name.maybe_quote());
@@ -161,14 +157,13 @@ fn copy(
 	}
 }
 
-fn open(name: &OsString, path: &Path, append: bool) -> io::Result<NamedWriter> {
-	let mut options = OpenOptions::new();
-	if append {
-		options.append(true);
+fn open(host: &Host, name: &OsString, append: bool) -> io::Result<NamedWriter> {
+	let access = if append {
+		PathAccess::Append
 	} else {
-		options.truncate(true);
-	}
-	let file = options.write(true).create(true).open(path)?;
+		PathAccess::Truncate
+	};
+	let file = host.open_output(name, access)?;
 	Ok(NamedWriter { inner: Writer::File(file), name: name.clone() })
 }
 

@@ -2553,6 +2553,10 @@ pub(in crate::server) async fn send_exec_error(
 		ExecError::StaleProcessGeneration { .. }
 		| ExecError::StaleFinalCwdRevision
 		| ExecError::StaleSessionBuiltins => pb::ProtocolErrorCode::PreconditionFailed,
+		// Nobody reads that input any more, which is up to the program.
+		ExecError::Io(error) if error.kind() == io::ErrorKind::BrokenPipe => {
+			pb::ProtocolErrorCode::PreconditionFailed
+		},
 		ExecError::UnsupportedSignal { signal: _ } | ExecError::UnsupportedShellProfile { .. } => {
 			pb::ProtocolErrorCode::Unsupported
 		},
@@ -2680,7 +2684,9 @@ pub(in crate::server) async fn send_document_error(
 		DocumentError::Disconnected => pb::ProtocolErrorCode::Internal,
 		DocumentError::MalformedResponse(_) => pb::ProtocolErrorCode::InvalidArgument,
 		DocumentError::Wire(_) => pb::ProtocolErrorCode::Internal,
-		DocumentError::WriteScope(_) => pb::ProtocolErrorCode::PermissionDenied,
+		DocumentError::WriteScope(_) | DocumentError::ProtectedMove(_) => {
+			pb::ProtocolErrorCode::PermissionDenied
+		},
 	};
 	send_error(responses, request_id, code, &error.to_string()).await;
 }
@@ -2701,7 +2707,9 @@ pub(in crate::server) async fn send_http_error(
 		HttpEgressError::ResponseTooLarge => pb::ProtocolErrorCode::ResourceExhausted,
 		HttpEgressError::UnsupportedSocksProxy { .. } => pb::ProtocolErrorCode::Internal,
 		HttpEgressError::Transport(_) => pb::ProtocolErrorCode::Internal,
-		HttpEgressError::OutOfScope(_) => pb::ProtocolErrorCode::PermissionDenied,
+		HttpEgressError::Offline | HttpEgressError::OutOfScope(_) => {
+			pb::ProtocolErrorCode::PermissionDenied
+		},
 		HttpEgressError::Placement(_) => PLACEMENT_REFUSED,
 	};
 	send_error(responses, request_id, code, &error.to_string()).await;

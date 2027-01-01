@@ -9,6 +9,7 @@ use std::{
 	time::SystemTime,
 };
 
+use omp_core::process_files;
 use serde::Serialize;
 use thiserror::Error;
 
@@ -229,7 +230,7 @@ impl Collector {
 			self.omitted += 1;
 			return Ok(());
 		}
-		let bytes = fs::read(source_path)
+		let bytes = process_files::read(source_path)
 			.map_err(|source| Error::Read { path: source_path.to_path_buf(), source })?;
 		self.add_bytes(member, bytes, textual)
 	}

@@ -128,7 +128,10 @@ struct RegistryState {
 /// session fact remains owned by the journal-backed controller.
 #[derive(Default)]
 pub struct SessionRegistry {
-	state: RwLock<RegistryState>,
+	state:    RwLock<RegistryState>,
+	/// Whether the sessions of this registry keep what happens in them off the
+	/// disk. A parent and its subagents share the registry, so they share this.
+	withheld: std::sync::atomic::AtomicBool,
 }
 
 impl SessionRegistry {
@@ -136,6 +139,20 @@ impl SessionRegistry {
 	#[must_use]
 	pub fn new() -> Self {
 		Self::default()
+	}
+
+	/// Makes every session composed from now on keep what happens in it off the
+	/// disk.
+	pub fn withhold(&self) {
+		self
+			.withheld
+			.store(true, std::sync::atomic::Ordering::Release);
+	}
+
+	/// Whether [`Self::withhold`] was called.
+	#[must_use]
+	pub fn is_withheld(&self) -> bool {
+		self.withheld.load(std::sync::atomic::Ordering::Acquire)
 	}
 
 	/// Registers or replaces one live kernel endpoint.

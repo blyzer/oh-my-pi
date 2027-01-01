@@ -37,6 +37,8 @@ fn chat_request() -> ChatRequest {
 		reasoning:         Default::default(),
 		verbosity:         Default::default(),
 		cache_retention:   Default::default(),
+		cache_limit:       Default::default(),
+		cache_scope:       Default::default(),
 		service_tier:      Default::default(),
 		sampling:          Default::default(),
 		max_output_tokens: None,

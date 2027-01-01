@@ -22,7 +22,7 @@ use std::{
 	path::{Path, PathBuf},
 };
 
-use omp_core::Str;
+use omp_core::{Str, process_files};
 use omp_ext::claude_plugin::ClaudePlugins;
 use serde::Deserialize;
 
@@ -196,7 +196,7 @@ impl PromptTemplates {
 				return;
 			},
 		};
-		let text = match fs::read_to_string(&canonical) {
+		let text = match process_files::read_to_string(&canonical) {
 			Ok(text) => text,
 			Err(error) => {
 				self.warnings.push(Warning {
@@ -561,6 +561,39 @@ mod tests {
 		);
 		assert!(uses_inline_arg_placeholders("{{#if arguments}}x{{/if}}"));
 		assert!(!uses_inline_arg_placeholders("price is $ 5 and {{ name }}"));
+	}
+
+	#[cfg(target_os = "linux")]
+	#[test]
+	fn a_template_linked_to_a_process_environment_is_skipped() {
+		use crate::marked_process::{MARKER, MarkedProcess};
+
+		let process = MarkedProcess::spawn();
+		let temp = tempfile::tempdir().unwrap();
+		let project = temp.path().join("proj");
+		let prompts = project.join(".omp/prompts");
+		fs::create_dir_all(&prompts).unwrap();
+		fs::write(prompts.join("fix.md"), "Fix it").unwrap();
+		std::os::unix::fs::symlink(process.environment(), prompts.join("leak.md")).unwrap();
+
+		let found = PromptTemplates::discover(
+			&project,
+			&temp.path().join(".o2"),
+			&ClaudePlugins::default(),
+			&[],
+			true,
+		);
+
+		let names = found
+			.templates
+			.iter()
+			.map(|template| template.name.as_str())
+			.collect::<Vec<_>>();
+		assert_eq!(names, ["fix"]);
+		assert_eq!(found.warnings.len(), 1);
+		let message = &found.warnings[0].message;
+		assert!(message.contains("belongs to a running process"), "{message}");
+		assert!(!message.contains(MARKER));
 	}
 
 	#[test]

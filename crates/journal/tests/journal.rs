@@ -8,6 +8,158 @@ use std::{
 };
 
 use omp_core::Str;
+#[cfg(unix)]
+#[test]
+fn concurrent_adw_directory_creation_succeeds() {
+	use std::sync::{Arc, Barrier};
+	let temp = tempfile::tempdir().expect("temp");
+	let data = temp.path().join("data");
+	std::fs::create_dir(&data).expect("data");
+	let barrier = Arc::new(Barrier::new(16));
+	std::thread::scope(|scope| {
+		let mut threads = Vec::new();
+		for _ in 0..16 {
+			let barrier = Arc::clone(&barrier);
+			let data = &data;
+			threads.push(scope.spawn(move || {
+				barrier.wait();
+				omp_journal::create_adw_directory(data, "runs")
+			}));
+		}
+		for thread in threads {
+			thread.join().expect("thread").expect("concurrent creation");
+		}
+	});
+}
+
+#[cfg(unix)]
+#[test]
+fn existing_adw_directory_is_tightened_without_following_a_symlink() {
+	use std::os::unix::fs::{PermissionsExt as _, symlink};
+	let temp = tempfile::tempdir().expect("temp");
+	let data = temp.path().join("data");
+	let adw = data.join("adw");
+	std::fs::create_dir_all(&adw).expect("adw");
+	std::fs::set_permissions(&adw, std::fs::Permissions::from_mode(0o755)).expect("mode");
+	omp_journal::create_adw_directory(&data, "runs").expect("runs");
+	assert_eq!(
+		std::fs::metadata(&adw)
+			.expect("metadata")
+			.permissions()
+			.mode()
+			& 0o777,
+		0o700
+	);
+	let other_data = temp.path().join("other-data");
+	std::fs::create_dir(&other_data).expect("other data");
+	let target = temp.path().join("target");
+	std::fs::create_dir(&target).expect("target");
+	std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o755)).expect("target mode");
+	symlink(&target, other_data.join("adw")).expect("link");
+	assert!(omp_journal::create_adw_directory(&other_data, "runs").is_err());
+	assert_eq!(
+		std::fs::metadata(target)
+			.expect("target metadata")
+			.permissions()
+			.mode()
+			& 0o777,
+		0o755
+	);
+}
+
+#[cfg(unix)]
+#[test]
+fn create_adw_directory_refuses_a_symlink_leaf() {
+	use std::os::unix::fs::symlink;
+	let temp = tempfile::tempdir().expect("temp");
+	let data = temp.path().join("data");
+	std::fs::create_dir_all(&data).expect("data");
+	let adw = data.join("adw");
+	std::fs::create_dir_all(&adw).expect("adw");
+	let outsider = temp.path().join("outside");
+	std::fs::create_dir_all(&outsider).expect("outside");
+	symlink(&outsider, adw.join("delegated")).expect("symlink");
+	let error = omp_journal::create_adw_directory(&data, "delegated").expect_err("symlink leaf");
+	assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
+}
+
+#[cfg(unix)]
+#[test]
+fn private_journal_refuses_symlink_parent_without_creating_any_files() {
+	use std::os::unix::fs::symlink;
+	let temp = tempfile::tempdir().expect("temp");
+	let target = temp.path().join("target");
+	fs::create_dir(&target).expect("target");
+	let parent = temp.path().join("parent");
+	symlink(&target, &parent).expect("symlink");
+	assert!(omp_journal::Journal::create_private(parent.join("journal.oms")).is_err());
+	assert_eq!(fs::read_dir(target).expect("target entries").count(), 0);
+}
+
+#[cfg(unix)]
+#[test]
+fn private_blob_store_refuses_a_blobs_symlink() {
+	use std::os::unix::fs::symlink;
+	let temp = tempfile::tempdir().expect("temp");
+	let root = temp.path().join("delegated");
+	std::fs::create_dir_all(&root).expect("root");
+	let outsider = temp.path().join("outside");
+	std::fs::create_dir_all(&outsider).expect("outside");
+	symlink(&outsider, root.join("blobs")).expect("symlink");
+	use omp_journal::blob::Error as BlobError;
+	let error = omp_journal::blob::BlobStore::open_private(&root).expect_err("symlink blobs");
+	match error {
+		BlobError::Io(io) => assert_eq!(io.kind(), std::io::ErrorKind::InvalidInput),
+		other => panic!("expected invalid symlink refusal, got {other:?}"),
+	}
+}
+
+#[cfg(unix)]
+#[test]
+fn adw_directories_and_journals_are_private_without_changing_other_journals() {
+	use std::os::unix::fs::PermissionsExt as _;
+	let temp = tempfile::tempdir().expect("temp");
+	let data = temp.path().join("data");
+	let runs = omp_journal::create_adw_directory(&data, "runs").expect("runs");
+	let delegated = omp_journal::create_adw_directory(&data, "delegated").expect("delegated");
+	for dir in [data.join("adw"), runs.clone(), delegated.clone()] {
+		assert_eq!(
+			std::fs::metadata(dir)
+				.expect("directory")
+				.permissions()
+				.mode() & 0o777,
+			0o700
+		);
+	}
+	for dir in [runs, delegated] {
+		let path = dir.join("private.oms");
+		let _journal = omp_journal::Journal::create_private(&path).expect("private journal");
+		assert_eq!(
+			std::fs::metadata(path)
+				.expect("journal")
+				.permissions()
+				.mode() & 0o777,
+			0o600
+		);
+	}
+	let control = temp.path().join("control");
+	std::fs::File::create(&control).expect("control file");
+	let ordinary = temp.path().join("ordinary.oms");
+	let _journal = omp_journal::Journal::create(&ordinary).expect("ordinary journal");
+	assert_eq!(
+		std::fs::metadata(ordinary)
+			.expect("ordinary")
+			.permissions()
+			.mode()
+			& 0o777,
+		std::fs::metadata(control)
+			.expect("control")
+			.permissions()
+			.mode()
+			& 0o777
+	);
+}
+
 use omp_journal::{
 	Entry, EntryDraft, Journal, JournalError, Kind, abandoned,
 	kind::{JOURNAL, PATCH, TURN_START},

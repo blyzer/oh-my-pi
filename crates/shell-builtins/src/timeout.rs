@@ -1,6 +1,6 @@
 //! `timeout` builtin.
 
-use std::{future, io::Write, result, sync::Arc, time::Duration};
+use std::{future, io::Write, iter, result, sync::Arc, time::Duration};
 
 use clap::Parser;
 use omp_shell::{
@@ -55,6 +55,13 @@ struct TimeoutArgs {
 	command:         Vec<String>,
 }
 
+/// Which of the arguments `args` is the command, if they are valid.
+pub(crate) fn command_position(args: &[&str]) -> Option<usize> {
+	let argv = iter::once("timeout").chain(args.iter().copied());
+	let parsed = TimeoutArgs::try_parse_from(argv).ok()?;
+	args.len().checked_sub(parsed.command.len())
+}
+
 /// Holds the raw argument vector so parse failures surface as GNU timeout's
 /// exit status 125, not brush's generic usage-error status 2 (which the
 /// default `builtins::Command::new` path would produce).
@@ -103,6 +110,15 @@ impl SpawnObserver for SpawnRecorder {
 		if let Some(parent) = &self.parent {
 			parent.on_spawn(pid, pgid);
 		}
+	}
+
+	/// The run's own grace, so that a program under `timeout` may end cleanly
+	/// too.
+	fn cancel_grace(&self) -> Duration {
+		self
+			.parent
+			.as_ref()
+			.map_or(Duration::ZERO, |parent| parent.cancel_grace())
 	}
 }
 
@@ -389,7 +405,22 @@ mod tests {
 	use parking_lot::Mutex;
 	use tokio::time;
 
-	use super::{TimeoutArgs, TimeoutCommand, parse_signal, signal_display};
+	use super::{TimeoutArgs, TimeoutCommand, command_position, parse_signal, signal_display};
+
+	#[test]
+	fn the_command_is_found_behind_the_options() {
+		for (args, position) in [
+			(&["600", "./t"][..], Some(1)),
+			(&["600", "./t", "-k", "5"], Some(1)),
+			(&["-k", "5", "600", "./t", "x"], Some(3)),
+			(&["--signal=INT", "--foreground", "600", "./t"], Some(3)),
+			(&["600"], None),
+			(&["-k", "5", "600"], None),
+			(&[], None),
+		] {
+			assert_eq!(command_position(args), position, "{args:?}");
+		}
+	}
 
 	#[derive(Parser)]
 	struct StatusCommand;

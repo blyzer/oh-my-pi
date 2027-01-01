@@ -40,6 +40,50 @@ fn raw_archive(path: &Path, members: &[(&[u8], ::tar::EntryType, u32, &[u8], &[u
 	fs::write(path, builder.into_inner().expect("archive")).expect("write archive");
 }
 
+/// Admits everything but another name for one entry.
+struct KeepsName(PathBuf);
+
+impl PathPolicy for KeepsName {
+	fn check_read(&self, _: &Path) -> Result<(), PathDenied> {
+		Ok(())
+	}
+
+	fn check_write(&self, _: &Path) -> Result<(), PathDenied> {
+		Ok(())
+	}
+
+	fn check_move(&self, path: &Path) -> Result<(), PathDenied> {
+		if self.0.starts_with(path) {
+			return Err(PathDenied { path: path.to_path_buf(), access: PathAccess::Write });
+		}
+		Ok(())
+	}
+
+	fn open(&self, path: &Path, request: OpenRequest) -> Result<File, OpenError> {
+		WriteDeny(self.0.join("nothing")).open(path, request)
+	}
+}
+
+/// A link member can name a file that was there before the archive.
+#[test]
+fn a_hard_link_member_gives_a_denied_file_no_other_name() {
+	for denies in [true, false] {
+		let dir = tempfile::tempdir().expect("tree");
+		let root = dir.path().canonicalize().expect("canonical tree");
+		fs::write(root.join("key"), "secret\n").expect("denied");
+		raw_archive(&root.join("links.tar"), &[(b"new", ::tar::EntryType::Link, 0o644, b"", b"key")]);
+		let denied = root.join(if denies { "key" } else { "another" });
+		let (code, output) = run_util_with_policy::<Tar>(
+			&["-xf", "links.tar"],
+			"",
+			root.clone(),
+			Arc::new(KeepsName(denied)),
+		);
+		assert_eq!(code != 0, denies, "{}", output.err());
+		assert_eq!(root.join("new").exists(), !denies);
+	}
+}
+
 /// Denies every write beneath one directory; reads are admitted.
 struct WriteDeny(PathBuf);
 

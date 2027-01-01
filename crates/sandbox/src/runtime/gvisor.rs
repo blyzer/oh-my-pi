@@ -25,7 +25,7 @@ use crate::{
 		gvisor_oci::{GvisorOciPlan, GvisorPlaceholder, config, needs_oci, validate_resources},
 	},
 	environment::split_entry,
-	paths::resolve_program,
+	paths::{create_artifact, resolve_program},
 	runtime::linux_view,
 };
 
@@ -147,14 +147,10 @@ pub(crate) fn prepare(
 		ensure_oci_seccomp(&runtime)?;
 	}
 
-	let bundle = Builder::new()
-		.prefix("omp-sandbox-runsc-")
-		.tempdir()
-		.map_err(|source| SandboxError::BackendIo {
-			backend: Backend::Gvisor,
-			operation: SandboxOperation::Prepare,
-			source,
-		})?;
+	// The bundle holds the policy `runsc` reads at launch.
+	let bundle = create_artifact(Backend::Gvisor, &spec.writable, |root| {
+		Builder::new().prefix("omp-sandbox-runsc-").tempdir_in(root)
+	})?;
 	let bundle_path = bundle.path().to_path_buf();
 	state.push(GvisorResource::Directory(Some(bundle)));
 
@@ -578,6 +574,8 @@ async fn run_process(
 	command.stdout(output_stdio(options.stdout));
 	command.stderr(output_stdio(options.stderr));
 	command.process_group(0);
+	// Last: `runsc` is passed no descriptor beyond standard I/O.
+	omp_core::fd_seal::seal_undeclared(command.as_std_mut(), Vec::new());
 	let child = command
 		.spawn()
 		.map_err(|source| SandboxError::Launch { backend: Backend::Gvisor, source })?;

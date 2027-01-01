@@ -82,6 +82,7 @@ async fn run_inner(args: ChatArgs, ui_enabled: bool) -> miette::Result<()> {
 	let mut output = stdout();
 	let (startup, pending) = receive_startup(&mut input, &mut output).await?;
 	let mut launch = Launch::prepare(args, ctx, env).await?;
+	launch.announce_hook_migration();
 	if startup.trust_workspace == Some(true) {
 		launch.options.workspace_trust =
 			WorkspaceTrustSource::Fixed(TrustDecision::Trusted { duration: GrantDuration::Session });

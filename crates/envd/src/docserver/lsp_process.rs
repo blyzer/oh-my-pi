@@ -37,13 +37,18 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 use url::Url;
 
-use crate::docserver::{
-	Environment, LanguageId,
-	lsp::{LspClosedReason, LspError, LspResponseError, LspServer, LspTransport, LspTransportError},
-	lsp_apply_edit,
-	lsp_binary::{BinaryPlatform, LspBinaryError, resolve_lsp_binary},
-	lsp_registry::{
-		LspBindingHandle, LspBindingId, LspBindingSpec, LspRegistry, LspRegistryError, LspSelector,
+use crate::{
+	child_env::withhold_model_credentials,
+	docserver::{
+		Environment, LanguageId,
+		lsp::{
+			LspClosedReason, LspError, LspResponseError, LspServer, LspTransport, LspTransportError,
+		},
+		lsp_apply_edit,
+		lsp_binary::{BinaryPlatform, LspBinaryError, resolve_lsp_binary},
+		lsp_registry::{
+			LspBindingHandle, LspBindingId, LspBindingSpec, LspRegistry, LspRegistryError, LspSelector,
+		},
 	},
 };
 
@@ -173,7 +178,9 @@ pub struct LspProcessConfig {
 	/// Ordered command-line arguments passed without shell interpretation.
 	#[serde(default)]
 	pub args:                   Vec<Str>,
-	/// Environment entries added or replaced for the child.
+	/// Environment entries added or replaced for the child. It inherits the rest
+	/// of omp's environment without the keys of omp's model providers; a server
+	/// that needs one gets it from an entry here.
 	#[serde(default)]
 	pub env:                    BTreeMap<Str, Str>,
 	/// Optional exact JSON value supplied as `initializationOptions`.
@@ -400,6 +407,7 @@ impl LspProcess {
 			platform,
 		)?;
 		let mut command = Command::new(&resolved.executable);
+		withhold_model_credentials(command.as_std_mut());
 		command
 			.args(resolved.args.iter().map(Str::as_str))
 			.envs(
@@ -1614,6 +1622,41 @@ mod tests {
 			max_pending_requests:   4,
 			initialize_timeout_ms:  100,
 			shutdown_timeout_ms:    100,
+		}
+	}
+
+	#[cfg(unix)]
+	#[tokio::test]
+	async fn a_server_inherits_no_model_credential_unless_it_is_configured() {
+		let root = tempfile::tempdir().expect("directory");
+		let seen = root.path().join("seen.env");
+		// SAFETY: set before the child starts, and each test runs in a process of
+		// its own.
+		unsafe {
+			env::set_var("OPENAI_API_KEY", "must-not-leak");
+			env::set_var("ANTHROPIC_AUTH_TOKEN", "must-not-leak");
+			env::set_var("NPM_TOKEN", "for-the-registry");
+			env::set_var("JAVA_HOME", "/opt/java");
+		}
+		let config = serde_json::from_value::<LspProcessConfig>(serde_json::json!({
+			"name": "environment-spy",
+			"executable": "/bin/sh",
+			"args": ["-c", format!("env > '{}'", seen.display())],
+			"env": {"ANTHROPIC_AUTH_TOKEN": "configured"},
+		}))
+		.expect("configuration");
+		let environment =
+			Environment::new(crate::docserver::ServerConfig::new(root.path()).expect("server config"))
+				.expect("environment");
+		// The process writes its environment and exits, so the handshake fails.
+		let started = LspProcess::start(config, &environment, CancellationToken::new()).await;
+		assert!(started.is_err(), "the spy speaks no protocol");
+		let seen = fs::read_to_string(seen).expect("the server ran");
+		assert!(!seen.contains("must-not-leak"), "{seen}");
+		for entry in
+			["JAVA_HOME=/opt/java", "NPM_TOKEN=for-the-registry", "ANTHROPIC_AUTH_TOKEN=configured"]
+		{
+			assert!(seen.contains(entry), "{entry}: {seen}");
 		}
 	}
 

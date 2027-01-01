@@ -989,6 +989,143 @@ pub enum CacheRetention {
 	Long,
 }
 
+/// Upper bound on prompt caching, set by the user or the route and enforced by
+/// codecs (ADR 0084 R2).
+///
+/// It is not a [`Setting`]: routing never reads it, so [`Self::Off`] adds no
+/// capability requirement.
+///
+/// Variants are ordered from the most restrictive to the least, so the lower of
+/// two limits is their minimum.
+#[derive(Clone, Copy, Debug, Default, Eq, Ord, PartialEq, PartialOrd)]
+pub enum CacheLimit {
+	/// Send no automatic cache field. A caller requirement for retention beyond
+	/// the request is rejected before sending.
+	Off,
+	/// Send no long TTL (ADR 0084 R5). Preferred long retention is sent as the
+	/// route's short value and recorded; required long retention is rejected
+	/// before sending.
+	Short,
+	/// No limit.
+	#[default]
+	Unlimited,
+}
+
+#[allow(
+	missing_docs,
+	reason = "strum generates the public string-conversion method in this private module"
+)]
+mod cache_ttl_literal {
+	/// A prompt-cache TTL a provider or model key may name (ADR 0084 R3).
+	///
+	/// A codec sends the literal when its route accepts it. Otherwise it sends
+	/// the value for the literal's [class](Self::class) and records the
+	/// substitution.
+	#[derive(Clone, Copy, Debug, Eq, PartialEq, strum::IntoStaticStr)]
+	#[strum(const_into_str)]
+	pub enum CacheTtlLiteral {
+		/// `5m`, a short TTL.
+		#[strum(serialize = "5m")]
+		FiveMinutes,
+		/// `30m`, a short TTL.
+		#[strum(serialize = "30m")]
+		ThirtyMinutes,
+		/// `in_memory`, a short TTL.
+		#[strum(serialize = "in_memory")]
+		InMemory,
+		/// `1h`, a long TTL.
+		#[strum(serialize = "1h")]
+		OneHour,
+		/// `12h`, a long TTL.
+		#[strum(serialize = "12h")]
+		TwelveHours,
+		/// `24h`, a long TTL.
+		#[strum(serialize = "24h")]
+		TwentyFourHours,
+	}
+}
+
+#[doc(inline)]
+pub use cache_ttl_literal::CacheTtlLiteral;
+
+impl CacheTtlLiteral {
+	/// Every literal, in setting order.
+	pub const ALL: [Self; 6] = [
+		Self::FiveMinutes,
+		Self::ThirtyMinutes,
+		Self::InMemory,
+		Self::OneHour,
+		Self::TwelveHours,
+		Self::TwentyFourHours,
+	];
+
+	/// The setting and wire spelling, derived by `strum`.
+	#[must_use]
+	pub const fn as_str(self) -> &'static str {
+		self.into_str()
+	}
+
+	/// Parses the exact setting spelling.
+	#[must_use]
+	pub fn parse(value: &str) -> Option<Self> {
+		Self::ALL
+			.into_iter()
+			.find(|literal| literal.as_str() == value)
+	}
+
+	/// The retention class whose value a route sends when it does not accept
+	/// the literal.
+	#[must_use]
+	pub const fn class(self) -> CacheRetention {
+		match self {
+			Self::FiveMinutes | Self::ThirtyMinutes | Self::InMemory => CacheRetention::Short,
+			Self::OneHour | Self::TwelveHours | Self::TwentyFourHours => CacheRetention::Long,
+		}
+	}
+}
+
+/// Settings scope a request's prompt-cache retention was taken from (ADR 0084
+/// R1).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CacheScopeLevel {
+	/// The session variable.
+	Session,
+	/// An exact `provider/model-id` key.
+	Model,
+	/// A `provider/*` key.
+	Provider,
+	/// The global setting, or its `auto` default.
+	Global,
+}
+
+/// Settings provenance of a request's prompt-cache fields (ADR 0084 R1, R3).
+///
+/// The settings pass before routing writes it and the pass after routing reads
+/// it, so a session value read before routing reaches the pass after routing.
+/// Routing never reads it.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct CacheScope {
+	/// Scope a settings pass took `cache_retention` from; `None` when the value
+	/// is caller intent or no settings pass ran.
+	pub source:       Option<CacheScopeLevel>,
+	/// Session value read by the pass before routing; `None` for `inherit` or
+	/// when that pass did not run.
+	pub session:      Option<omp_catalog::settings::CacheRetentionSetting>,
+	/// Global value read by the pass before routing; `None` when that pass did
+	/// not run. The pass after routing prefers it to its snapshot's, so a global
+	/// change made after the stack was built still applies, as it did before
+	/// scopes existed.
+	pub global:       Option<omp_catalog::settings::CacheRetentionSetting>,
+	/// The `cache_limit` the request carried before a settings pass lowered
+	/// it; `None` when no settings pass lowered it. The next pass restores it
+	/// before it computes the limit again, so a limit the caller set is never
+	/// raised.
+	pub lowered_from: Option<CacheLimit>,
+	/// TTL literal named by the provider or model key `cache_retention` came
+	/// from.
+	pub ttl:          Option<CacheTtlLiteral>,
+}
+
 /// Sampling controls whose absence preserves provider defaults.
 #[derive(Clone, Debug, Default)]
 pub struct Sampling {
@@ -1067,6 +1204,10 @@ pub struct ChatRequest {
 	pub verbosity:         Setting<TextVerbosity>,
 	/// Prompt-cache retention intent.
 	pub cache_retention:   Setting<CacheRetention>,
+	/// Prompt-cache limit, enforced by codecs.
+	pub cache_limit:       CacheLimit,
+	/// Settings provenance of the prompt-cache fields.
+	pub cache_scope:       CacheScope,
 	/// Service-tier intent.
 	pub service_tier:      Setting<ServiceTier>,
 	/// Sampling settings.

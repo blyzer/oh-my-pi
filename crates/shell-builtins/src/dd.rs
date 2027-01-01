@@ -37,7 +37,7 @@ use clap::{Arg, ArgMatches, Command};
 use omp_shell::{PathAccess, ShellExtensions, builtins::Registration};
 
 use crate::{
-	host::{Host, Utility, matches_parser, util},
+	host::{Host, Utility, follow_links, matches_parser, util},
 	support::{openfile, quote::Quotable},
 };
 
@@ -721,7 +721,17 @@ impl<'h> Copier<'h> {
 		} else {
 			PathAccess::Truncate
 		};
-		let file = match self.host.open_write(&name, access) {
+		// The name can be a FIFO by now. What the policy refuses, a write through
+		// a link, still goes to it; nothing waits on a new file.
+		let direct = self.host.path_policy().is_some()
+			&& access != PathAccess::CreateNew
+			&& follow_links(&resolved).is_ok_and(|physical| physical == resolved);
+		let opened = if direct {
+			self.host.open_output_nonblocking(&name, access)
+		} else {
+			self.host.open_write(&name, access)
+		};
+		let file = match opened {
 			Ok(file) => file,
 			Err(source) => {
 				let shown = quoted(&name);

@@ -277,7 +277,14 @@ async fn wait_finished(jobs: &JobBoard, id: &str) {
 async fn eval_parent_host_routes_workpool_mutations_through_the_kernel_actor() {
 	let harness = harness(1, false, false);
 	let host = WorkpoolParentHost::new(
-		WorkpoolSessionHost::new(std::path::PathBuf::from("/project")),
+		WorkpoolSessionHost::new(
+			std::path::PathBuf::from("/project"),
+			omp_driver::subagent::workpool_scheduler::NestedCallAuthority::new(
+				omp_agent::LifecycleHooks::new(Arc::new(omp_agent::HookGate::channel().0)),
+				Arc::new(omp_tool::Registry::new()),
+				Str::new_static("project"),
+			),
+		),
 		Arc::clone(&harness.registry),
 	);
 	let progress = omp_contract::eval_bridge::NoopBridgeProgress;

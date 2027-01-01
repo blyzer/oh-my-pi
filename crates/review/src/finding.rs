@@ -133,17 +133,24 @@ impl From<RejectionReason> for Str {
 }
 
 fn check_reason(text: &str) -> Result<(), RejectionReasonError> {
-	if text.trim().is_empty() {
+	if is_blank(text) {
 		return Err(RejectionReasonError::Blank);
 	}
 	Ok(())
 }
 
+/// Whether text is empty or only whitespace: the one definition of blank that
+/// a rejection reason and a fingerprint anchor share.
+fn is_blank(text: &str) -> bool {
+	text.trim().is_empty()
+}
+
 /// The lifecycle state of a finding.
 ///
-/// ADR 0082 G6 fixes who sets each state; [`FindingState::set_by`] states it.
-/// The table of legal moves from one state to another is not part of this
-/// type: B8 assigns it to the lifecycle-operations slice.
+/// ADR 0082 G6 fixes who sets each state. Who sets it, and which moves from one
+/// state to another are legal, is the table of
+/// [`can_become`](crate::can_become) (S4 R7): the transition into `Open` has
+/// two setters, so the setter is not a function of the state alone.
 #[derive(Clone, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum FindingState {
@@ -166,6 +173,8 @@ pub enum FindingState {
 }
 
 /// Who or what sets a lifecycle state (ADR 0082 G6).
+///
+/// [`can_become`](crate::can_become) is the only source of a setter.
 #[derive(
 	Clone,
 	Copy,
@@ -186,24 +195,12 @@ pub enum StateSetter {
 	Reviewer,
 	/// A human or the approval step.
 	HumanOrApproval,
-	/// Set automatically when the head revision changes.
-	HeadChange,
+	/// Revalidation of a carried record at a new head: a carried copy entering
+	/// `Open`, or a carried `Open` copy becoming `Obsolete` (ADR 0082 S4 R6,
+	/// R7). Not recorded data.
+	Revalidation,
 	/// A re-review that finds the finding gone.
 	ReReview,
-}
-
-impl FindingState {
-	/// Who may set this state.
-	pub const fn set_by(&self) -> StateSetter {
-		match self {
-			Self::Open => StateSetter::Reviewer,
-			Self::Fixed | Self::RejectedWithReason { .. } | Self::Waived => {
-				StateSetter::HumanOrApproval
-			},
-			Self::Obsolete => StateSetter::HeadChange,
-			Self::VerifiedResolved => StateSetter::ReReview,
-		}
-	}
 }
 
 /// What a re-review matches a finding on (ADR 0082 O9).
@@ -250,16 +247,25 @@ pub struct Finding {
 }
 
 impl Finding {
-	/// The matching key of this finding, or none when its category is unknown.
+	/// The matching key of this finding, or none when its category is unknown
+	/// or it has no usable anchor.
 	///
 	/// A finding whose category was not recorded cannot be matched, because
-	/// matching on a guessed category would be a default.
+	/// matching on a guessed category would be a default. A finding with no
+	/// anchor, or a blank one (empty or only whitespace, the test a
+	/// [`RejectionReason`] applies), cannot be matched either: file and category
+	/// alone would make every such finding in a file the same finding (ADR 0082
+	/// S4 R5). Such a finding governs only itself.
 	pub fn fingerprint(&self) -> Option<FindingFingerprint> {
 		let category = *self.category.known()?;
+		let anchor = self
+			.anchor
+			.as_ref()
+			.filter(|anchor| !is_blank(anchor.as_str()))?;
 		Some(FindingFingerprint {
 			file_path: self.details.file_path.clone(),
 			category,
-			anchor: self.anchor.clone(),
+			anchor: Some(anchor.clone()),
 		})
 	}
 }
@@ -378,43 +384,6 @@ mod tests {
 	}
 
 	#[test]
-	fn g6_names_who_sets_each_state() {
-		let expected = [
-			StateSetter::Reviewer,
-			StateSetter::HumanOrApproval,
-			StateSetter::HumanOrApproval,
-			StateSetter::HumanOrApproval,
-			StateSetter::HeadChange,
-			StateSetter::ReReview,
-		];
-		for (state, setter) in every_state().iter().zip(expected) {
-			assert_eq!(state.set_by(), setter, "{state:?}");
-		}
-	}
-
-	#[test]
-	fn obsolete_is_set_by_a_head_change_and_never_by_a_re_review() {
-		assert_eq!(FindingState::Obsolete.set_by(), StateSetter::HeadChange);
-		assert_eq!(FindingState::VerifiedResolved.set_by(), StateSetter::ReReview);
-		assert_ne!(FindingState::Obsolete.set_by(), FindingState::VerifiedResolved.set_by());
-	}
-
-	#[test]
-	fn setter_names_are_stable() {
-		let all = [
-			(StateSetter::Reviewer, "reviewer"),
-			(StateSetter::HumanOrApproval, "human_or_approval"),
-			(StateSetter::HeadChange, "head_change"),
-			(StateSetter::ReReview, "re_review"),
-		];
-		for (setter, name) in all {
-			assert_eq!(serde_json::to_value(setter).expect("serialize setter"), json!(name));
-			assert_eq!(setter.to_string(), name);
-			assert_eq!(round_trip(&setter), setter);
-		}
-	}
-
-	#[test]
 	fn a_finding_round_trips_and_omits_an_absent_anchor() {
 		let value = finding("F-1");
 		assert_eq!(round_trip(&value), value);
@@ -503,5 +472,21 @@ mod tests {
 		let mut value = finding("F-5");
 		value.category = Recorded::Unknown;
 		assert_eq!(value.fingerprint(), None);
+	}
+
+	#[test]
+	fn a_finding_without_an_anchor_has_no_fingerprint() {
+		let mut value = finding("F-7");
+		value.anchor = None;
+		assert_eq!(value.fingerprint(), None);
+	}
+
+	#[test]
+	fn a_blank_anchor_has_no_fingerprint() {
+		for blank in ["", " ", " \t\n"] {
+			let mut value = finding("F-8");
+			value.anchor = Some(Str::new(blank));
+			assert_eq!(value.fingerprint(), None, "{blank:?}");
+		}
 	}
 }

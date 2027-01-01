@@ -115,6 +115,8 @@ all recipes.
   a revocable key; `scripts/remote-verify.sh`, `docs/audits/remote-verification-trial.md`). Linux
   only: macOS-only proofs (P12, Seatbelt) stay local. Local development never depends on it; CI
   runs `just remote-heavy` there as the required check `Remote Linux verification (BuildBuddy)`.
+- Linux on an Apple silicon Mac: `just linux-vm <crate> [nextest filter]` runs a crate's tests on a
+  real ARM64 kernel in a VM (Apple's `container`), Landlock and Bubblewrap included.
 
 CI (`.github/workflows/ci.yml`): authoritative Cargo-only gate. Format,
 licences, runtime-symbol contracts and a second workspace lint on Linux;
@@ -128,14 +130,21 @@ macOS jobs; Darwin attestation runs the same objectives locally
 Attestation records (`docs/attestations/omp2.jsonl`) name a runner: `local`, `buildbuddy` or
 `reused`. A `reused` record means `scripts/attest-local.py` did not run the recipe again: an
 earlier passing `local` record of it, from a fully passing attestation on the same host
-(machine, macOS version, `rustc -V`), is on an ancestor commit and every path changed
-since is under `docs/`, is not a `*.md` file and is not under `docs/py/` (`crates/tools/build.rs`
-embeds the docs markdown into `omp-tools`; `macos-rust` checks `docs/py`). Only `remote-heavy`,
+(machine, macOS version, `rustc -V`), is on an ancestor commit, and only documentation changed
+since (the 2026-12-28 decision below says what that is). Only `remote-heavy`,
 `macos-rust`, `macos-lint`, `clippy`, `fmt-check-rust` and `ci-runtime-spec` can be reused; a
 reused record is never a source for another, and `--no-reuse` runs everything.
 Owner decisions (2026-12-25): a subset run never proves a commit. Every attested recipe gets
 `AFFECTED_SCOPE=full`, `AFFECTED_ARGS=''` and `AFFECTED_DOC_ARGS=''`, regardless of inherited values.
 Reuse rejects a source attestation if any record has a `scope` key other than `full`.
+Owner decision (2026-12-28), which narrows that rule: a commit that differs from a fully passing local
+attestation on the same host only in documentation reuses its results. Documentation is any non-Markdown
+file under `docs/`, and Markdown in the root, `docs/`, `examples/`, `scripts/`, `tools/` and the dot
+directories (`DOC_DIRS` in the script). When Markdown changed, the attestation also needs a fresh pass of
+`just attest-docs`, which `attest-local` adds by itself: `omp-tools` (its `build.rs` embeds `docs/`),
+`omp-envd`, and the ADR and python-example checks. Everything else still needs a full run: code, `docs/py/`,
+Markdown under `crates/`, `extensions/` or `scripts/qa/fixtures/`, and any symlink, submodule or mode change.
+Batch related changes under one attestation instead of attesting each commit.
 `python3 scripts/attest-local.py --check-push COMMIT` is read-only and reads the ledger from COMMIT's
 own tree. It needs no clean checkout or matching HEAD. One attestation id must prove all required
 recipes, including both macOS recipes on every host. All its records must name one ancestor commit
@@ -656,6 +665,55 @@ a script that rewrites them.
 - This binds every role and subagent that writes files, and every agent prompt
   or skill body authored here: none of them may demonstrate or imply a
   script-patch recipe.
+
+### Lessons learned
+Mistakes made in this repo that no rule above covers. Read this first. When you
+find a new one, report it to whoever started you; the owner's session saves it
+and adds it here if it applies to every agent.
+- Give a subagent its whole brief in its own task step, or in a file that the
+  step names: the shared `context` of a `task` call may not reach it. Tell it
+  to read this section and to report new lessons.
+- Tool calls sent together run at the same time. Verify a commit, push or edit
+  in a later call, never beside it.
+- Use absolute paths in a worktree: a relative path edits the main checkout.
+  After an agent reports, run `git status --short` in both.
+- Add a new test beside the old ones. Before you accept a diff, list the test
+  functions and assertions it removes.
+- After you replace a ledger row, look in the removed text for open items that
+  the new text lost.
+- Read every council or review report in full before you record a vote or a
+  verdict, and record splits, abstentions and what only the owner can decide.
+- Before you restart a remote run, stop the old one and confirm that no
+  `bb remote` process is left. Give each run its own log file.
+- A pass on macOS says nothing about code behind `cfg(target_os = "linux")`,
+  clippy included: run `just remote remote-heavy` on the final tree.
+- A live test that skips also passes. Run it where a skip fails
+  (`OMP_REQUIRE_LIVE_BUBBLEWRAP=1`), or find its name and duration in the log.
+- Before you call a failure old, test the commit from before your own recent
+  work, not only `origin/omp2`.
+- Do not call a platform unaffected without a probe on it.
+- Run a new property test with several seeds and thousands of cases before you
+  trust it: the default run can pass over a real bug. Try mutations in a private
+  clone, never in a shared tree.
+- A test that proves something is absent also needs a control that finds it when
+  it is present.
+- Before you add an existing check to a gate, run it on the base commit: it may
+  already fail there.
+- Run the quick checks on the final tree before you start an attestation:
+  `just ci-lintx-ratchet`, `just ci-format-steps` and `just fmt-check-rust`. One
+  style finding costs the whole run.
+- An error message can name the wrong cause. Run the failing step by hand with
+  the exact program that the test starts before you blame the host.
+- A test that asks omp whether the host supports something accepts a broken omp
+  as a limited host. At least one gate must turn that skip into a failure.
+- Run macOS before you call Linux work done, and the reverse. Tests that open
+  many files are 5 to 10 times slower on a Mac.
+- Commit a local checkpoint after every finished stage: an untracked file that
+  someone overwrites is gone.
+- Do not call a failing test flaky. Repeat it about 200 times under load and look
+  for the cause: three "flaky" tests of December 2026 were real defects.
+- A limit that refuses or drops work after a time must be seen by the user, and
+  the script must fail. Test it with a realistic script.
 
 ### Docs Ledgers (CRITICAL)
 A change that moves how far something is built moves the ledgers that say so,

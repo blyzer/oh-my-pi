@@ -11,32 +11,8 @@
 //! Unknown keywords are ignored, matching the specification's open vocabulary.
 
 use omp_core::{Str, sf};
+pub use omp_tool::task::SchemaMode;
 use serde_json::{Map, Value};
-
-/// Requested enforcement for an effective output schema.
-#[derive(
-	Clone,
-	Copy,
-	Debug,
-	Default,
-	serde::Deserialize,
-	Eq,
-	PartialEq,
-	schemars::JsonSchema,
-	serde::Serialize,
-	strum::Display,
-	strum::EnumString,
-	strum::IntoStaticStr,
-)]
-#[serde(rename_all = "lowercase")]
-#[strum(serialize_all = "lowercase", ascii_case_insensitive)]
-pub enum SchemaMode {
-	/// Keep bounded invalid output and surface the violation as a warning.
-	#[default]
-	Permissive,
-	/// Turn every invalid final payload into a failed child.
-	Strict,
-}
 
 /// Validation status of one child's structured output.
 #[derive(

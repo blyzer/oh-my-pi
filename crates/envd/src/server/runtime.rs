@@ -278,6 +278,8 @@ pub(in crate::server) struct DocumentConfigInputs {
 	/// Extra paths the file tools refuse to write, from the session's sandbox
 	/// list (ADR 0072 D5).
 	pub(in crate::server) protected_writes: Vec<PathBuf>,
+	/// Paths the session's sandbox denies to read by their names.
+	pub(in crate::server) named_reads:      Vec<PathBuf>,
 }
 
 /// The user configuration root the document authority probes for `lsp.json`
@@ -386,6 +388,7 @@ pub(in crate::server) async fn connect_or_start_docserver_with_handoff(
 						server_build.as_str(),
 						documents.hello().server_build.as_str(),
 					) {
+						note_unchecked_moves(root, &documents, &config);
 						return Ok((documents, None));
 					}
 					tracing::warn!(
@@ -429,6 +432,7 @@ pub(in crate::server) async fn connect_or_start_docserver_with_handoff(
 					workspace_trust:  task_config.workspace_trust,
 					shutdown:         Some(task_shutdown),
 					protected_writes: task_config.protected_writes,
+					named_reads:      task_config.named_reads,
 					server_build:     task_server_build,
 					connections:      task_connections,
 				},
@@ -467,6 +471,11 @@ pub(in crate::server) async fn connect_or_start_docserver_with_handoff(
 							time::sleep(RETRY_STEP).await;
 							continue 'connect_or_serve;
 						}
+						let mut started = STARTED.lock();
+						if started.len() == MOST_STARTED {
+							started.remove(0);
+						}
+						started.push((documents.hello().server_epoch.clone(), config.named_reads));
 						return Ok((documents, Some(authority)));
 					},
 					Err(_) => {},
@@ -480,6 +489,63 @@ pub(in crate::server) async fn connect_or_start_docserver_with_handoff(
 			time::sleep(RETRY_STEP).await;
 		}
 	}
+}
+
+/// How many document servers of this process [`STARTED`] remembers. One that
+/// was forgotten is treated like that of another process.
+const MOST_STARTED: usize = 64;
+
+/// The document servers this process started, by the identity they tell, with
+/// the denied paths each got.
+static STARTED: parking_lot::Mutex<Vec<(bytes::Bytes, Vec<PathBuf>)>> =
+	parking_lot::Mutex::new(Vec::new());
+
+/// Records which denied paths of this session a running document server may not
+/// know. It learns them only when it starts, and does not tell which it has.
+fn note_unchecked_moves(root: &Path, documents: &DocumentHost, config: &DocumentConfigInputs) {
+	const NAMED: usize = 3;
+
+	let started = STARTED.lock();
+	let known = started
+		.iter()
+		.find(|(epoch, _)| *epoch == documents.hello().server_epoch)
+		.map_or(&[][..], |(_, paths)| paths);
+	// Every document server protects these by itself, and none works outside the
+	// workspace.
+	let protected = crate::exec_settings::host_protected_write_paths();
+	let workspace = fs::canonicalize(root);
+	let inside = |path: &Path| {
+		path.starts_with(root)
+			|| workspace.as_ref().is_ok_and(|workspace| {
+				path.starts_with(workspace)
+					|| fs::canonicalize(path).is_ok_and(|path| path.starts_with(workspace))
+			})
+	};
+	let unknown = config
+		.named_reads
+		.iter()
+		.filter(|path| !known.contains(path) && !protected.contains(path) && inside(path))
+		.collect::<Vec<_>>();
+	if unknown.is_empty() {
+		return;
+	}
+	let mut names = unknown
+		.iter()
+		.take(NAMED)
+		.map(|path| path.display().to_string())
+		.collect::<Vec<_>>()
+		.join(", ");
+	if unknown.len() > NAMED {
+		names.push_str(&format!(" and {} more", unknown.len() - NAMED));
+	}
+	let note = sf!(
+		"sandbox: renames by a language server may not be checked against {names}, because another \
+		 session started the document server of this workspace and it does not tell which denied \
+		 paths it knows. Commands and omp's own file tools are checked. Closing every omp session \
+		 of this workspace and starting again closes the gap."
+	);
+	tracing::warn!("{note}");
+	documents.set_unchecked_moves(note);
 }
 
 #[cfg(unix)]

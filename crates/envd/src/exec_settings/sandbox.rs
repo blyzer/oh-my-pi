@@ -8,11 +8,15 @@ use std::{
 	path::{Path, PathBuf},
 };
 
-use omp_con::{Ctx, Kv, Value};
+use omp_con::{ConType as _, Ctx, Kv, Value};
 use omp_core::Str;
 use serde::{Deserialize, Serialize};
 
-use crate::admission::{Provenance, SandboxState};
+use crate::{
+	admission::{Provenance, SandboxState},
+	path_deny::{lies_within, on_disk},
+	tool_url::runs_dir,
+};
 
 /// Exec sandbox posture selected by the user.
 #[derive(
@@ -300,7 +304,10 @@ omp_con::var! {
 		default: false,
 		flags: archive,
 	};
-	/// Additional absolute paths made unreadable by the kernel sandbox.
+	/// Additional absolute paths made unreadable by the kernel sandbox. Other
+	/// names (hard links) of a file in them are not fully covered: an external
+	/// program can still use one that lies outside the writable places, or that
+	/// is made while the program runs.
 	pub static SV_SANDBOX_READ_DENY = sv_sandbox_read_deny: Vec<Str> {
 		default: Vec::new(),
 		validate: |_ctx, values| validate_absolute_paths(values),
@@ -393,12 +400,13 @@ pub struct SandboxSettings {
 	/// Absolute paths the session owner protects from sandboxed writes,
 	/// wherever a sandbox spec is built and enforced, whether they exist yet or
 	/// not: the operator grants store, the user extension root and the
-	/// credential store files. The credential store files are also denied to
-	/// sandboxed reads (`is_credential_store_path`). Not a user
-	/// convar. Skipped when empty so the policy digest of settings without
-	/// protected paths is unchanged. Serialized lossily, so a path that is not
-	/// valid UTF-8 still digests: only the daemon policy digest serializes
-	/// settings, and enforcement reads the exact paths.
+	/// credential store files. The credential store files and the directory of
+	/// the ADW runs are also denied to sandboxed reads
+	/// (`is_read_protected_path`). Not a user convar. Skipped when empty so the
+	/// policy digest of settings without protected paths is unchanged.
+	/// Serialized lossily, so a path that is not valid UTF-8 still digests:
+	/// only the daemon policy digest serializes settings, and enforcement reads
+	/// the exact paths.
 	#[serde(skip_serializing_if = "Vec::is_empty", serialize_with = "serialize_paths_lossy")]
 	pub protected_write_paths: Vec<PathBuf>,
 	/// Whether the user set any `sv_sandbox_*` convar, rather than leaving the
@@ -406,6 +414,48 @@ pub struct SandboxSettings {
 	/// hard error; the shipped default degrades to unsandboxed commands under
 	/// approval.
 	pub explicit:              bool,
+	/// Whether the user's own settings say `sv_sandbox_mode off`. A project or a
+	/// director that says so does not count: only the user may let commands run
+	/// without a sandbox.
+	#[serde(skip_serializing_if = "std::ops::Not::not")]
+	pub off_by_user:           bool,
+	/// What the user granted this session beyond these settings. Set by
+	/// [`Self::widen`] only, never by a convar. Skipped when empty, so the
+	/// policy digest of settings without a grant is unchanged, and never read
+	/// from serialized settings.
+	#[serde(skip_serializing_if = "SandboxGrant::is_empty", skip_deserializing)]
+	pub grant:                 SandboxGrant,
+	/// Whether the granted directories are the only ones that may be written:
+	/// the settings themselves allow no write.
+	#[serde(skip_serializing_if = "std::ops::Not::not", skip_deserializing)]
+	pub grant_writes_only:     bool,
+}
+
+/// What a user granted one session beyond the sandbox settings.
+///
+/// The composition passes it in process memory to one private environment. No
+/// convar, project file or wire message carries one.
+#[derive(Clone, Debug, Default, Eq, PartialEq, serde::Serialize)]
+pub struct SandboxGrant {
+	/// Canonical directories that the session may write in. Each must still be
+	/// the directory that its path names when the sandbox is built.
+	#[serde(serialize_with = "serialize_paths_lossy")]
+	pub write:     Vec<PathBuf>,
+	/// Exact hosts, in lower case, each with one TCP port.
+	pub network:   Vec<(Str, u16)>,
+	/// Variables that lead a tool to its granted directory. They replace what
+	/// the user's environment or settings say.
+	pub env:       Vec<(Str, Str)>,
+	/// Host-only snapshot/check areas of a phase.
+	pub read_deny: Vec<PathBuf>,
+}
+
+impl SandboxGrant {
+	/// Whether the grant opens nothing.
+	#[must_use]
+	pub const fn is_empty(&self) -> bool {
+		self.write.is_empty() && self.network.is_empty()
+	}
 }
 
 impl Default for SandboxSettings {
@@ -438,6 +488,9 @@ impl Default for SandboxSettings {
 			write_deny:            Vec::new(),
 			protected_write_paths: Vec::new(),
 			explicit:              false,
+			off_by_user:           false,
+			grant:                 SandboxGrant::default(),
+			grant_writes_only:     false,
 		}
 	}
 }
@@ -494,6 +547,39 @@ pub fn network_confinement(ctx: &Ctx, sandbox: SandboxState) -> NetworkConfineme
 }
 
 impl SandboxSettings {
+	/// Opens what the user granted, and nothing else.
+	///
+	/// Settings that forbid every write keep doing so outside the granted
+	/// directories, and a disabled network opens for the granted endpoints
+	/// alone. A deny rule of the user and omp's own protected paths still win.
+	/// The sandbox becomes one that must be built: a host without one refuses
+	/// the session instead of running it unconfined.
+	pub(crate) fn widen(&mut self, grant: SandboxGrant) {
+		if grant.is_empty() {
+			return;
+		}
+		if !grant.write.is_empty() && self.mode == ExecSandboxMode::ReadOnly {
+			self.mode = ExecSandboxMode::WorkspaceWrite;
+			self.unscoped_writes = UnscopedWrites::Deny;
+			self.grant_writes_only = true;
+		}
+		if !grant.network.is_empty() && self.network_confinement() == NetworkConfinement::Disabled {
+			self.network_mode = SandboxNetworkMode::Scoped;
+			self.network_provenance = Provenance::Explicit;
+			self.allow_domains.clear();
+			self.allow_localhost = false;
+		}
+		self.explicit = true;
+		self.env_set.extend(grant.env.iter().cloned());
+		self.read_deny.extend(
+			grant
+				.read_deny
+				.iter()
+				.map(|p| Str::from(p.to_string_lossy())),
+		);
+		self.grant = grant;
+	}
+
 	/// Resolves sandbox policy from the process control context.
 	#[must_use]
 	pub fn from_con(ctx: &Ctx) -> Self {
@@ -532,6 +618,12 @@ impl SandboxSettings {
 			explicit:              ctx
 				.vars()
 				.any(|var| var.name.starts_with("sv_sandbox_") && ctx.is_user_set(var.name)),
+			grant:                 SandboxGrant::default(),
+			grant_writes_only:     false,
+			off_by_user:           ctx
+				.user_value(SV_SANDBOX_MODE.name())
+				.and_then(|value| ExecSandboxMode::from_value(&value))
+				== Some(ExecSandboxMode::Off),
 		}
 	}
 }
@@ -571,6 +663,22 @@ pub fn is_credential_store_path(path: &Path) -> bool {
 		.is_some_and(|name| CREDENTIAL_STORE_FILES.contains(&name))
 }
 
+/// Whether the sandbox refuses to let a command read `path` as well as write
+/// it: the credential store files, and the directory of the ADW runs.
+///
+/// That directory holds the evidence stores (ADR 0053 D6-G13 item 11). Their
+/// texts are unchecked, so they can hold a secret, and only the host opens
+/// them. It is `<data>/adw/runs`, the spelling of [`runs_dir`], and as for the
+/// credential files only locations that the owner chose are asked about.
+pub fn is_read_protected_path(path: &Path) -> bool {
+	is_credential_store_path(path) || is_runs_dir(path)
+}
+
+/// Whether `path` is spelled as the directory of the ADW runs.
+pub fn is_runs_dir(path: &Path) -> bool {
+	path.ends_with("adw/runs")
+}
+
 /// Directory under the data directory that holds the ratchet's host store
 /// (ADR 0061). A sandboxed write there could forge an approval, so it is
 /// protected.
@@ -584,10 +692,16 @@ pub const OWNER_RUN_DIR: &str = "run";
 /// envd.
 ///
 /// Every location here is denied to sandboxed writes. The credential store
-/// files are also denied to sandboxed reads (see [`is_credential_store_path`]).
+/// files and the directory of the ADW runs are also denied to sandboxed reads
+/// (see [`is_read_protected_path`]).
 pub fn protected_write_paths(data_dir: &Path, home: &Path) -> Vec<PathBuf> {
 	let mut candidates = vec![data_dir.join("ext")];
-	candidates.extend([data_dir.join(EVALGATE_STORE_DIR), data_dir.join(OWNER_RUN_DIR)]);
+	candidates.extend([
+		data_dir.join(EVALGATE_STORE_DIR),
+		data_dir.join(OWNER_RUN_DIR),
+		data_dir.join("adw"),
+		runs_dir(data_dir),
+	]);
 	candidates.extend(credential_store_paths(data_dir));
 	// The config root holds `config.cfg`, the agent assets and the cfg scripts
 	// (`~/.o2`, or `OMP_CONFIG_DIR`). The active profile directory sits under
@@ -656,7 +770,12 @@ fn protected_paths_for_host(data_dir: Option<&Path>, home: Option<&Path>) -> Vec
 		(Some(data_dir), Some(home)) => protected_write_paths(data_dir, home),
 		(Some(data_dir), None) => {
 			let mut paths = std::iter::once(data_dir.join("ext"))
-				.chain([data_dir.join(EVALGATE_STORE_DIR), data_dir.join(OWNER_RUN_DIR)])
+				.chain([
+					data_dir.join(EVALGATE_STORE_DIR),
+					data_dir.join(OWNER_RUN_DIR),
+					data_dir.join("adw"),
+					runs_dir(data_dir),
+				])
 				.chain(credential_store_paths(data_dir))
 				.map(protected_spelling)
 				.collect::<Vec<_>>();
@@ -705,6 +824,15 @@ pub enum ProtectedWriteError {
 		/// The protected location that contains it.
 		protected: PathBuf,
 	},
+	/// The target is a protected location, holds one or lies in one, and would
+	/// get another name, which the protection does not know.
+	#[error("{} has to keep its name, because {} is protected by its name", target.display(), protected.display())]
+	KeepsName {
+		/// The entry to move, link or remove.
+		target:    PathBuf,
+		/// The protected location.
+		protected: PathBuf,
+	},
 	/// The target has no canonical spelling, so it cannot be shown to lie
 	/// outside every protected location.
 	#[error("cannot resolve the write target {}", target.display())]
@@ -723,8 +851,9 @@ pub enum ProtectedWriteError {
 /// so a symbolic link, a `..` spelling or a protected location created after
 /// the list was built cannot hide the target. Paths are compared by
 /// component, never as string prefixes: `config-sibling` is not under
-/// `config`. The check and the write are separate steps, so a link swapped
-/// in between them is not caught.
+/// `config`. On macOS and Windows, names that differ only in case or
+/// normalization count as the same name. The check and the write are separate
+/// steps, so a link swapped in between them is not caught.
 ///
 /// # Errors
 ///
@@ -740,13 +869,73 @@ pub fn refuse_protected_write(
 	}
 	let canonical = canonical_protected_location(target)
 		.map_err(|source| ProtectedWriteError::Unresolved { target: target.to_path_buf(), source })?;
+	let stored = on_disk(&canonical).into_owned();
 	for location in protected {
 		let location = protected_spelling(location.clone());
-		if canonical.starts_with(&location) {
+		if lies_within(&stored, &on_disk(&location)) {
 			return Err(ProtectedWriteError::Protected { target: canonical, protected: location });
 		}
 	}
 	Ok(())
+}
+
+/// Refuses to give the entry at `source` another name when that takes something
+/// out of a rule that goes by name.
+///
+/// That is so when `source` is an existing location of `above` or a directory
+/// above one, or lies in a location of `within`. A link at `source` itself is
+/// the entry, not what it leads to.
+///
+/// # Errors
+///
+/// As [`refuse_protected_write`].
+pub fn refuse_protected_move(
+	source: &Path,
+	above: &[PathBuf],
+	within: &[PathBuf],
+) -> Result<(), ProtectedWriteError> {
+	if above.is_empty() && within.is_empty() {
+		return Ok(());
+	}
+	let entry = match (source.parent(), source.file_name()) {
+		(Some(parent), Some(name)) => canonical_protected_location(parent).map(|at| at.join(name)),
+		_ => canonical_protected_location(source),
+	}
+	.map_err(|error| ProtectedWriteError::Unresolved {
+		target: source.to_path_buf(),
+		source: error,
+	})?;
+	let entry = on_disk(&entry).into_owned();
+	// A location that is itself a link keeps its name too: without the link the
+	// rule finds nothing.
+	let standing = |location: &PathBuf| {
+		let link = fs::symlink_metadata(location)
+			.is_ok_and(|status| status.is_symlink())
+			.then(|| {
+				Some(
+					fs::canonicalize(location.parent()?)
+						.ok()?
+						.join(location.file_name()?),
+				)
+			})
+			.flatten();
+		fs::canonicalize(location).ok().into_iter().chain(link)
+	};
+	let refused = above
+		.iter()
+		.chain(within)
+		.flat_map(standing)
+		.find(|location| lies_within(location, &entry))
+		.or_else(|| {
+			within
+				.iter()
+				.flat_map(standing)
+				.find(|location| lies_within(&entry, location))
+		});
+	match refused {
+		Some(protected) => Err(ProtectedWriteError::KeepsName { target: entry, protected }),
+		None => Ok(()),
+	}
 }
 
 fn validation_error(message: &'static str) -> Str {
@@ -1106,6 +1295,27 @@ mod tests {
 		assert!(SandboxSettings::from_con(&ctx).explicit);
 	}
 
+	/// Only the value in the user's own layers counts, not the one in force.
+	#[test]
+	fn a_sandbox_that_another_layer_turned_off_is_not_off_by_the_user() {
+		let ctx = Ctx::new();
+		assert!(!SandboxSettings::from_con(&ctx).off_by_user, "the shipped default");
+		let off = [(Str::new_static("sv_sandbox_mode"), ExecSandboxMode::Off.into_value())];
+		ctx.push_layer(Str::new_static("director"), &off);
+		SV_SANDBOX_MODE
+			.set(&ctx, ExecSandboxMode::WorkspaceWrite)
+			.expect("the user asks for a sandbox");
+		let settings = SandboxSettings::from_con(&ctx);
+		assert_eq!(settings.mode, ExecSandboxMode::Off, "the director covers the user's value");
+		assert!(ctx.is_user_set("sv_sandbox_mode"));
+		assert!(!settings.off_by_user);
+
+		SV_SANDBOX_MODE
+			.set(&ctx, ExecSandboxMode::Off)
+			.expect("the user turns it off");
+		assert!(SandboxSettings::from_con(&ctx).off_by_user);
+	}
+
 	#[test]
 	fn configured_sandbox_convars_project() {
 		let ctx = Ctx::new();
@@ -1199,6 +1409,8 @@ mod tests {
 			real.join("data-real/ext"),
 			real.join("data-real").join(EVALGATE_STORE_DIR),
 			real.join("data-real").join(OWNER_RUN_DIR),
+			real.join("data-real/adw"),
+			real.join("data-real/adw/runs"),
 			canonical_extension_root,
 			config_root,
 			profile_dir,
@@ -1214,6 +1426,33 @@ mod tests {
 	/// link too, but not in a sibling whose name shares the prefix; a target
 	/// that cannot be resolved is refused (ADR 0072 D5).
 	#[cfg(unix)]
+	/// Another name is refused for a location, for what is above one, and for
+	/// what lies in one that must not be read; anything else may move.
+	#[cfg(unix)]
+	#[test]
+	fn only_what_a_rule_knows_by_name_has_to_keep_it() {
+		let tree = tempfile::tempdir().expect("tree");
+		let real = fs::canonicalize(tree.path()).expect("canonical tree");
+		for directory in ["a/git/hooks", "b/secret/deep", "c/deep"] {
+			fs::create_dir_all(real.join(directory)).expect("directories");
+		}
+		std::os::unix::fs::symlink(real.join("b/secret"), real.join("link")).expect("link");
+		let above = [real.join("a/git"), real.join("c/missing")];
+		let within = [real.join("b/secret")];
+		let refused = |path: &str| {
+			matches!(
+				refuse_protected_move(&real.join(path), &above, &within),
+				Err(ProtectedWriteError::KeepsName { .. })
+			)
+		};
+		for path in ["a", "a/git", "b", "b/secret", "b/secret/deep", "link/deep"] {
+			assert!(refused(path), "{path} may move");
+		}
+		for path in ["a/git/hooks", "c", "c/deep", "link", "nothing"] {
+			assert!(!refused(path), "{path} may not move");
+		}
+	}
+
 	#[test]
 	fn protected_writes_are_refused_by_component_and_through_links() {
 		let tree = tempfile::tempdir().expect("tree");
@@ -1244,6 +1483,34 @@ mod tests {
 		refuse_protected_write(&real.join("config-sibling/config.cfg"), &list)
 			.expect("a sibling stays writable");
 		refuse_protected_write(&protected.join("config.cfg"), &[]).expect("nothing is protected");
+	}
+
+	/// The file system opens a protected location under more names than its own,
+	/// also one that does not exist yet.
+	#[cfg(target_os = "macos")]
+	#[test]
+	fn protected_writes_are_refused_under_every_name_the_volume_accepts() {
+		let tree = tempfile::tempdir().expect("tree");
+		let real = fs::canonicalize(tree.path()).expect("canonical tree");
+		fs::create_dir(real.join("ext")).expect("existing location");
+		let list = [real.join("ext"), real.join("adw"), real.join("credentials.key")];
+		let data_volume =
+			Path::new("/System/Volumes/Data").join(real.strip_prefix("/").expect("an absolute path"));
+		for root in [&real, &data_volume] {
+			for name in
+				["ext/a", "EXT/a", "adw/a", "ADW/a", "Credentials.KEY", "credential\u{17f}.key"]
+			{
+				let target = root.join(name);
+				assert!(
+					matches!(
+						refuse_protected_write(&target, &list),
+						Err(ProtectedWriteError::Protected { .. })
+					),
+					"{target:?} was not refused"
+				);
+			}
+			refuse_protected_write(&root.join("EXTRA/a"), &list).expect("another name stays writable");
+		}
 	}
 
 	/// The config root (`config.cfg`, agent assets, cfg scripts) is a protected
@@ -1293,7 +1560,12 @@ mod tests {
 		// The config root contains the extension root, so it is one more entry.
 		let mut expected = vec![extension_root, omp_core::dirs::config_dir(&home)];
 		expected.extend(credential_store_paths(&data_dir));
-		expected.extend([data_dir.join(EVALGATE_STORE_DIR), data_dir.join(OWNER_RUN_DIR)]);
+		expected.extend([
+			data_dir.join(EVALGATE_STORE_DIR),
+			data_dir.join(OWNER_RUN_DIR),
+			data_dir.join("adw"),
+			data_dir.join("adw/runs"),
+		]);
 		expected.sort_unstable();
 		assert_eq!(protected_write_paths(&data_dir, &home), expected);
 	}
@@ -1316,6 +1588,8 @@ mod tests {
 			real.join("data-real/ext"),
 			real.join("data-real").join(EVALGATE_STORE_DIR),
 			real.join("data-real").join(OWNER_RUN_DIR),
+			real.join("data-real/adw"),
+			real.join("data-real/adw/runs"),
 		];
 		expected.extend(credential_store_paths(&real.join("data-real")));
 		expected.sort_unstable();
@@ -1346,6 +1620,18 @@ mod tests {
 			"/",
 		] {
 			assert!(!is_credential_store_path(Path::new(other)), "{other} is not a credential file");
+		}
+	}
+
+	/// The directory of the ADW runs is read-protected as well, by its whole
+	/// spelling: neither its parent nor another `runs` is.
+	#[test]
+	fn the_adw_runs_are_read_protected_and_their_neighbours_are_not() {
+		assert!(is_read_protected_path(&runs_dir(Path::new("/srv/omp"))));
+		assert!(is_read_protected_path(Path::new("/srv/omp/credentials.key")));
+		for other in ["/srv/omp/adw", "/srv/omp/adw/delegated", "/srv/omp/runs", "/srv/omp/xadw/runs"]
+		{
+			assert!(!is_read_protected_path(Path::new(other)), "{other} is not read-protected");
 		}
 	}
 

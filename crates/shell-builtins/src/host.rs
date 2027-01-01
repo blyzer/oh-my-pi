@@ -44,6 +44,8 @@ use std::{ffi::OsStr, os::fd};
 use bytes::Bytes;
 use im::HashMap;
 use omp_core::Str;
+#[cfg(unix)]
+use omp_shell::sys::commands::AdmittedDevices;
 use omp_shell::{
 	Error, ExecutionContext, ExecutionResult, OpenRequest, PathAccess, PathPolicy, ProcessScope,
 	ShellExtensions, SpawnObserver, SpawnWrapper,
@@ -51,7 +53,7 @@ use omp_shell::{
 	openfiles::{self, OpenFile, OpenFiles},
 	sys::fs,
 };
-#[cfg(test)]
+#[cfg(any(test, unix))]
 use omp_shell::{OpenError, PathDenied};
 use omp_tool::Diag;
 use parking_lot::Mutex;
@@ -59,8 +61,10 @@ use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 
 use crate::support::fault::fault;
+#[cfg(test)]
+use crate::support::pause;
 #[cfg(unix)]
-use crate::support::safe_traversal::DirFd;
+use crate::support::safe_traversal::{DirFd, SymlinkBehavior};
 
 /// A boxed dynamic-device host operation.
 ///
@@ -220,10 +224,14 @@ pub(crate) struct Host {
 	cwd:                   PathBuf,
 	env:                   HashMap<String, String>,
 	path_policy:           Option<Arc<dyn PathPolicy>>,
+	umask:                 u32,
 	/// Process-substitution pipes this invocation's `/dev/fd/<n>` arguments
 	/// name; kept open for the utility's lifetime.
 	substituted:           SubstitutedFds,
 	spawn_wrapper:         Option<Arc<dyn SpawnWrapper>>,
+	/// The devices a sandboxed child may get as a standard stream.
+	#[cfg(unix)]
+	stream_devices:        AdmittedDevices,
 	process_scope:         Option<Arc<dyn ProcessScope>>,
 	spawn_observer:        Option<Arc<dyn SpawnObserver>>,
 	cancel:                Arc<AtomicBool>,
@@ -261,6 +269,11 @@ impl Host {
 	/// one implementation backs several builtins (`grep` and `rg`).
 	pub fn name(&self) -> &str {
 		&self.name
+	}
+
+	/// The umask of the shell that runs the utility.
+	pub const fn umask(&self) -> u32 {
+		self.umask
 	}
 
 	/// The shell working directory that relative paths resolve against.
@@ -304,44 +317,31 @@ impl Host {
 	/// open. Only the directory is resolved, so a file renamed over the name
 	/// meanwhile is opened as whatever the name holds then; a trailing `/` or
 	/// a final `..` names a directory and is resolved whole.
+	///
+	/// As [`PathPolicy::open`] does for a sandboxed command, it refuses a
+	/// terminal, any other device but the harmless ones, and the files of a
+	/// process: by name before the open, since opening a device can have an
+	/// effect, and again by the descriptor.
 	#[cfg(unix)]
+	#[cfg_attr(test, track_caller)]
 	pub fn open_read_nonblocking(&self, path: impl AsRef<Path>) -> io::Result<File> {
-		use std::os::unix::fs::OpenOptionsExt as _;
+		open_resolved_read_nonblocking(self.path_policy.as_deref(), &self.resolve(path))
+	}
 
-		use crate::support::safe_traversal::SymlinkBehavior;
-
-		let path = self.resolve(path);
-		let plain = |path: &Path| {
-			File::options()
-				.read(true)
-				.custom_flags(libc::O_NONBLOCK)
-				.open(path)
-		};
-		let Some(policy) = self.path_policy.as_deref() else {
-			return plain(&path);
-		};
-		let admit = |path: &Path| {
-			policy
-				.check_read(path)
-				.map_err(|denied| io::Error::from(omp_shell::OpenError::Denied(denied)))
-		};
-		admit(&path)?;
-		let physical = match (path.parent(), path.file_name()) {
-			(Some(parent), Some(name)) if !path.as_os_str().as_encoded_bytes().ends_with(b"/") => {
-				std::fs::canonicalize(parent)?.join(name)
-			},
-			_ => std::fs::canonicalize(&path)?,
-		};
-		if physical != path {
-			admit(&physical)?;
+	/// [`Host::open_read`] of a file that was a regular one when the caller
+	/// looked. With a policy installed whatever else took the name since is
+	/// refused, and a FIFO is not waited on.
+	#[cfg(unix)]
+	#[cfg_attr(test, track_caller)]
+	pub fn open_regular(&self, path: impl AsRef<Path>) -> io::Result<File> {
+		if self.path_policy.is_none() {
+			return self.open_read(path);
 		}
-		match (physical.parent(), physical.file_name()) {
-			(Some(parent), Some(name)) => {
-				DirFd::open_walk(parent, SymlinkBehavior::NoFollow)?.open_read_nonblocking_at(name)
-			},
-			// The root has no parent and is no link.
-			_ => plain(&physical),
+		let file = self.open_read_nonblocking(path)?;
+		if !file.metadata()?.is_file() {
+			return Err(io::Error::new(io::ErrorKind::InvalidInput, "not a regular file any more"));
 		}
+		Ok(file)
 	}
 
 	/// Opens a file for writing through the installed path policy.
@@ -351,9 +351,86 @@ impl Host {
 	/// open are one call: a symlink swapped in between cannot redirect the
 	/// write. A refusal is an [`io::ErrorKind::PermissionDenied`] error
 	/// carrying the typed [`omp_shell::PathDenied`].
+	#[cfg_attr(test, track_caller)]
 	pub fn open_write(&self, path: impl AsRef<Path>, access: PathAccess) -> io::Result<File> {
 		let path = resolve_against(&self.cwd, path.as_ref());
-		open_resolved_write(self.path_policy.as_deref(), &path, access)
+		open_resolved_write(self.path_policy.as_deref(), &path, access, self.umask)
+	}
+
+	/// Opens the file a user names to be written, through links: the write-side
+	/// open for a builtin that writes to a link's target, as `tee` does. See
+	/// [`open_resolved_output`].
+	#[cfg_attr(test, track_caller)]
+	pub fn open_output(&self, path: impl AsRef<Path>, access: PathAccess) -> io::Result<File> {
+		open_resolved_output(self.path_policy.as_deref(), &self.resolve(path), access, self.umask)
+	}
+
+	/// [`Host::open_output`]; there is no FIFO in the file system to wait for.
+	#[cfg(not(unix))]
+	pub fn open_output_nonblocking(
+		&self,
+		path: impl AsRef<Path>,
+		access: PathAccess,
+	) -> io::Result<File> {
+		self.open_output(path, access)
+	}
+
+	/// [`Host::open_output`] that does not wait for a reader: a FIFO without one
+	/// fails with `ENXIO`, whenever it took the name. `access` writes, truncates
+	/// or appends.
+	///
+	/// [`OpenRequest`] cannot carry `O_NONBLOCK`, so with a policy installed the
+	/// path is judged as spelled and at its physical location, and opened from a
+	/// no-follow walk of its directory, as [`Host::open_read_nonblocking`] does
+	/// for reads. It refuses the same devices.
+	#[cfg(unix)]
+	#[cfg_attr(test, track_caller)]
+	pub fn open_output_nonblocking(
+		&self,
+		path: impl AsRef<Path>,
+		access: PathAccess,
+	) -> io::Result<File> {
+		use std::os::unix::fs::OpenOptionsExt as _;
+
+		use omp_shell::sys::commands::is_refused_device;
+		use rustix::fs::OFlags;
+
+		let path = self.resolve(path);
+		if self.path_policy.is_none() {
+			let mut options = File::options();
+			access_options(&mut options, access);
+			options.custom_flags(libc::O_NONBLOCK);
+			return omp_shell::open_creating(&options, &path, 0o666 & !self.umask);
+		}
+		self.admit_write(&path)?;
+		let physical = follow_links(&path)?;
+		if physical.is_dir() {
+			return Err(io::ErrorKind::IsADirectory.into());
+		}
+		let site = write_site(self.path_policy.as_deref(), physical)?;
+		let refused = || {
+			let denied = PathDenied { path: site.path.clone(), access };
+			io::Error::from(OpenError::Denied(denied))
+		};
+		if std::fs::symlink_metadata(&site.path).is_ok_and(|status| is_refused_device(&status)) {
+			return Err(refused());
+		}
+		let extra = match access {
+			PathAccess::Truncate => OFlags::TRUNC,
+			PathAccess::Append => OFlags::APPEND,
+			PathAccess::Write => OFlags::empty(),
+			PathAccess::Read | PathAccess::CreateNew | PathAccess::ReadWrite => {
+				return Err(io::ErrorKind::InvalidInput.into());
+			},
+		};
+		let mode = 0o666 & !self.umask;
+		let file = site
+			.dir
+			.open_write_nonblocking_at(&site.name, extra, mode)?;
+		if is_refused_device(&file.metadata()?) || omp_core::process_files::is_process_file(&file) {
+			return Err(refused());
+		}
+		Ok(file)
 	}
 
 	/// [`Host::open_write`] creating a new file with `create_mode` (before
@@ -363,25 +440,16 @@ impl Host {
 	/// a mode no wider than that one, so the file is narrow from the moment it
 	/// exists rather than narrowed after the fact.
 	#[cfg(unix)]
+	#[cfg_attr(test, track_caller)]
 	pub fn open_write_with_mode(
 		&self,
 		path: impl AsRef<Path>,
 		access: PathAccess,
 		create_mode: u32,
 	) -> io::Result<File> {
-		use std::os::unix::fs::OpenOptionsExt;
-
 		let path = resolve_against(&self.cwd, path.as_ref());
-		match self.path_policy.as_deref() {
-			Some(policy) => policy
-				.open(&path, OpenRequest { access, create_mode })
-				.map_err(io::Error::from),
-			None => {
-				let mut options = File::options();
-				access_options(&mut options, access);
-				options.mode(create_mode).open(&path)
-			},
-		}
+		let create_mode = create_mode & !self.umask;
+		open_resolved_write_with_mode(self.path_policy.as_deref(), &path, access, create_mode)
 	}
 
 	/// Reads a whole file through [`Host::open_read`].
@@ -407,8 +475,11 @@ impl Host {
 
 	/// Resolves a user-named write path and admits it through the installed
 	/// policy.
+	#[cfg_attr(test, track_caller)]
 	pub fn ensure_writable(&self, path: impl AsRef<Path>) -> io::Result<PathBuf> {
 		let path = self.resolve(path);
+		#[cfg(test)]
+		pause::at("the policy");
 		if let Some(policy) = &self.path_policy {
 			policy.check_write(&path).map_err(io::Error::other)?;
 		}
@@ -419,13 +490,9 @@ impl Host {
 	/// installed policy; a refusal is an [`io::ErrorKind::PermissionDenied`]
 	/// error carrying the typed [`omp_shell::PathDenied`], as in
 	/// [`Host::open_write`].
+	#[cfg_attr(test, track_caller)]
 	pub fn admit_write(&self, path: &Path) -> io::Result<()> {
-		match &self.path_policy {
-			Some(policy) => policy
-				.check_write(path)
-				.map_err(|denied| io::Error::new(io::ErrorKind::PermissionDenied, denied)),
-			None => Ok(()),
-		}
+		admit_resolved_write(self.path_policy.as_deref(), path)
 	}
 
 	/// Reaches `path` for a mutation that is not a file open (`rmdir`, a mode
@@ -443,44 +510,77 @@ impl Host {
 	/// final `.` or `..` is resolved with the parent, so it names the directory
 	/// it stands for.
 	#[cfg(unix)]
+	#[cfg_attr(test, track_caller)]
 	pub fn open_write_site(&self, path: impl AsRef<Path>) -> io::Result<WriteSite> {
-		use std::os::unix::ffi::{OsStrExt, OsStringExt};
+		write_site(self.path_policy.as_deref(), self.resolve(path))
+	}
 
-		use crate::support::safe_traversal::SymlinkBehavior;
-
-		let mut path = self.resolve(path);
-		loop {
-			let bytes = path.as_os_str().as_bytes();
-			let end = bytes
-				.iter()
-				.rposition(|byte| *byte != b'/')
-				.map_or(0, |at| at + 1);
-			if end == 0 {
-				// The root has no parent: it is its own `.`.
-				let root = Path::new("/");
-				self.admit_write(root)?;
-				let dir = DirFd::open_walk(root, SymlinkBehavior::NoFollow)?;
-				return Ok(WriteSite { dir, name: OsString::from("."), path: root.to_path_buf() });
-			}
-			let trimmed = &bytes[..end];
-			let split = trimmed.iter().rposition(|byte| *byte == b'/');
-			let name = &trimmed[split.map_or(0, |at| at + 1)..];
-			if name == b"." || name == b".." {
-				path = std::fs::canonicalize(&path)?;
-				continue;
-			}
-			let parent = match split {
-				Some(0) => PathBuf::from("/"),
-				Some(at) => PathBuf::from(OsString::from_vec(trimmed[..at].to_vec())),
-				None => PathBuf::from("."),
-			};
-			let name = OsString::from_vec(name.to_vec());
-			let parent = std::fs::canonicalize(parent)?;
-			let physical = parent.join(&name);
-			self.admit_write(&physical)?;
-			let dir = DirFd::open_walk(&parent, SymlinkBehavior::NoFollow)?;
-			return Ok(WriteSite { dir, name, path: physical });
+	/// The names in the directory `path`, in no order.
+	///
+	/// With a policy installed the links in `path` are resolved once, reading
+	/// the physical directory is admitted, and it is walked without following a
+	/// link: a directory swapped for one cannot show the names behind it.
+	#[cfg_attr(test, track_caller)]
+	pub fn list_dir(&self, path: impl AsRef<Path>) -> io::Result<Vec<OsString>> {
+		let path = self.resolve(path);
+		#[cfg(unix)]
+		if let Some(policy) = &self.path_policy {
+			#[cfg(test)]
+			pause::at("canonicalize a directory to list");
+			let physical = std::fs::canonicalize(path)?;
+			policy
+				.check_read(&physical)
+				.map_err(|denied| io::Error::from(OpenError::Denied(denied)))?;
+			return DirFd::open_walk(&physical, SymlinkBehavior::NoFollow)?.read_dir();
 		}
+		std::fs::read_dir(path)?
+			.map(|entry| entry.map(|entry| entry.file_name()))
+			.collect()
+	}
+
+	/// What the symbolic link `path` holds. With a policy installed the link is
+	/// read in its directory, which is reached as [`Host::list_dir`] reaches
+	/// one; where the link leads is not judged.
+	#[cfg(unix)]
+	#[cfg_attr(test, track_caller)]
+	pub fn read_link(&self, path: impl AsRef<Path>) -> io::Result<PathBuf> {
+		let path = self.resolve(path);
+		let (Some(policy), Some(parent), Some(name)) =
+			(&self.path_policy, path.parent(), path.file_name())
+		else {
+			return std::fs::read_link(path);
+		};
+		#[cfg(test)]
+		pause::at("canonicalize the directory of a link");
+		let physical = std::fs::canonicalize(parent)?;
+		policy
+			.check_read(&physical)
+			.map_err(|denied| io::Error::from(OpenError::Denied(denied)))?;
+		DirFd::open_walk(&physical, SymlinkBehavior::NoFollow)?.read_link_at(name)
+	}
+
+	/// Opens the directory `path` for a walk that removes what it holds, and
+	/// returns the physical path to judge its entries by. With a policy
+	/// installed the links in `path` are resolved once, reading the names there
+	/// is admitted, and the result is walked without following a link, so the
+	/// descriptor is of the directory whose path is returned. Without a policy
+	/// there is nothing to judge, and no path.
+	#[cfg(unix)]
+	#[cfg_attr(test, track_caller)]
+	pub fn open_dir_for_removal(
+		&self,
+		path: impl AsRef<Path>,
+	) -> io::Result<(DirFd, Option<PathBuf>)> {
+		let path = self.resolve(path);
+		let Some(policy) = &self.path_policy else {
+			return Ok((DirFd::open(&path, SymlinkBehavior::Follow)?, None));
+		};
+		#[cfg(test)]
+		pause::at("canonicalize");
+		let physical = std::fs::canonicalize(path)?;
+		policy.check_read(&physical).map_err(io::Error::other)?;
+		let dir = DirFd::open_walk(&physical, SymlinkBehavior::NoFollow)?;
+		Ok((dir, Some(physical)))
 	}
 
 	/// Returns the installed write-path policy.
@@ -493,7 +593,14 @@ impl Host {
 		self
 			.spawn_wrapper
 			.as_ref()
-			.is_some_and(|wrapper| wrapper.launcher().is_some())
+			.is_some_and(|wrapper| wrapper.confines())
+	}
+
+	/// Whether a walk may enter the directories procfs keeps for each process:
+	/// only with neither a sandbox launcher nor a path policy, when every
+	/// other builtin reads them too.
+	pub fn walks_enter_processes(&self) -> bool {
+		self.path_policy.is_none() && !self.kernel_sandbox_active()
 	}
 
 	/// Returns whether the active process scope permits observing `pid`.
@@ -520,6 +627,11 @@ impl Host {
 	}
 
 	/// Builds a child command with the sandbox launcher prefix when installed.
+	///
+	/// On Unix, a command behind a launcher inherits no descriptor above 2. A
+	/// caller may wire its standard streams but must not map further descriptors
+	/// into it. Its spawn fails if one of those streams is a directory or other
+	/// descriptor that reaches past the sandbox.
 	pub fn command(&self, program: impl AsRef<ffi::OsStr>) -> process::Command {
 		let program = program.as_ref();
 		let mut command = if let Some((launcher, prefix)) = self
@@ -529,10 +641,14 @@ impl Host {
 		{
 			let mut command = process::Command::new(launcher);
 			command.args(prefix).arg(program);
+			#[cfg(unix)]
+			confine_descriptors(&mut command, self.stream_devices);
 			command
 		} else {
 			process::Command::new(program)
 		};
+		#[cfg(unix)]
+		set_child_umask(&mut command, self.umask);
 		command.current_dir(&self.cwd).env_clear();
 		if let Some(wrapper) = &self.spawn_wrapper {
 			let mut environment: Vec<_> = self
@@ -546,6 +662,12 @@ impl Host {
 			command.envs(self.env());
 		}
 		command
+	}
+
+	/// What a child built by [`Host::command`] gets as a standard stream for
+	/// `file`. Every open file handed to such a child goes through here.
+	pub fn child_input(&self, file: File) -> io::Result<File> {
+		confine_child_input(self.spawn_wrapper.as_deref(), self.path_policy.as_deref(), file)
 	}
 
 	/// Iterates the exported shell variables captured for this utility
@@ -637,18 +759,23 @@ impl Host {
 	/// its compressor from inside the temp-file abstraction, for instance.
 	pub fn child_env(&self) -> ChildEnv {
 		ChildEnv {
-			cwd:            self.cwd.clone(),
-			env:            Arc::new(
+			cwd: self.cwd.clone(),
+			env: Arc::new(
 				self
 					.env
 					.iter()
 					.map(|(k, v)| (k.clone(), v.clone()))
 					.collect(),
 			),
-			stderr:         self.stderr.dup_file(),
-			wrapper:        self.spawn_wrapper.clone(),
+			#[cfg(unix)]
+			umask: self.umask,
+			stderr: self.stderr.dup_file(),
+			wrapper: self.spawn_wrapper.clone(),
+			#[cfg(unix)]
+			stream_devices: self.stream_devices,
+			path_policy: self.path_policy.clone(),
 			spawn_observer: self.spawn_observer.clone(),
-			process_scope:  self.process_scope.clone(),
+			process_scope: self.process_scope.clone(),
 		}
 	}
 
@@ -694,6 +821,32 @@ impl Host {
 	}
 }
 
+/// Leaves a command behind a sandbox launcher only its standard streams, and
+/// fails its spawn when one of them reaches past the sandbox. Both checks run
+/// in the child, after the caller has wired the streams.
+#[cfg(unix)]
+fn confine_descriptors(command: &mut process::Command, devices: AdmittedDevices) {
+	omp_shell::sys::commands::refuse_host_access_stdio(command, devices);
+	omp_core::fd_seal::seal_undeclared(command, Vec::new());
+}
+
+/// Keeps a child behind a sandbox launcher from changing `file` through a
+/// read-only descriptor, by the shell's own rule for its commands.
+#[cfg_attr(not(unix), allow(unused_variables, reason = "only unix hands descriptors to a sandbox"))]
+fn confine_child_input(
+	wrapper: Option<&dyn SpawnWrapper>,
+	policy: Option<&dyn PathPolicy>,
+	file: File,
+) -> io::Result<File> {
+	#[cfg(unix)]
+	if wrapper.is_some_and(|wrapper| wrapper.confines()) {
+		return omp_shell::sys::commands::confine_input(file, |path| {
+			policy.is_some_and(|policy| policy.admits_write(path))
+		});
+	}
+	Ok(file)
+}
+
 /// Owned, `Clone` form of [`Host::open_read`]: the shell working directory
 /// and the installed path policy, for helpers and worker threads.
 #[derive(Clone)]
@@ -736,25 +889,16 @@ impl ReadOpener {
 
 	/// Opens a FIFO for reading with `O_NONBLOCK` (then clears it), so the
 	/// open does not wait for a writer; `tail --pid` needs that to keep
-	/// watching its process. [`OpenRequest`] cannot carry the flag, so with a
-	/// policy installed the path is judged by [`PathPolicy::check_read`] and
-	/// opened with `O_NOFOLLOW`, which refuses a link swapped in after the
-	/// check.
+	/// watching its process. The path is judged and walked, and the opened file
+	/// checked, as in [`Host::open_read_nonblocking`].
 	#[cfg(unix)]
+	#[cfg_attr(test, track_caller)]
 	pub fn open_fifo_nonblocking(&self, path: impl AsRef<Path>) -> io::Result<File> {
-		use std::os::{fd::AsFd as _, unix::fs::OpenOptionsExt as _};
+		use std::os::fd::AsFd as _;
 
 		use rustix::fs::{OFlags, fcntl_getfl, fcntl_setfl};
 
-		let path = self.resolve(path);
-		let mut flags = libc::O_NONBLOCK;
-		if let Some(policy) = &self.policy {
-			policy
-				.check_read(&path)
-				.map_err(|denied| io::Error::from(omp_shell::OpenError::Denied(denied)))?;
-			flags |= libc::O_NOFOLLOW;
-		}
-		let file = File::options().read(true).custom_flags(flags).open(&path)?;
+		let file = open_resolved_read_nonblocking(self.policy.as_deref(), &self.resolve(path))?;
 		let flags = fcntl_getfl(file.as_fd())?;
 		fcntl_setfl(file.as_fd(), flags & !OFlags::NONBLOCK)?;
 		Ok(file)
@@ -863,7 +1007,10 @@ impl SubstitutedFds {
 /// when one is installed. Every builtin read ends here; helpers that hold
 /// the invocation's policy but no [`Host`] (sed's script-named `r` files)
 /// call it directly.
+#[cfg_attr(test, track_caller)]
 pub(crate) fn open_resolved_read(policy: Option<&dyn PathPolicy>, path: &Path) -> io::Result<File> {
+	#[cfg(test)]
+	pause::at("the policy");
 	match policy {
 		Some(policy) => policy
 			.open(path, OpenRequest { access: PathAccess::Read, create_mode: 0 })
@@ -872,27 +1019,245 @@ pub(crate) fn open_resolved_read(policy: Option<&dyn PathPolicy>, path: &Path) -
 	}
 }
 
+/// [`Host::open_read_nonblocking`] for an already resolved, absolute `path`.
+#[cfg(unix)]
+#[cfg_attr(test, track_caller)]
+fn open_resolved_read_nonblocking(
+	policy: Option<&dyn PathPolicy>,
+	path: &Path,
+) -> io::Result<File> {
+	#[cfg(test)]
+	pause::at("the policy");
+	use std::os::unix::fs::OpenOptionsExt as _;
+
+	use omp_shell::sys::commands::is_refused_device;
+
+	let plain = |path: &Path| {
+		File::options()
+			.read(true)
+			.custom_flags(libc::O_NONBLOCK)
+			.open(path)
+	};
+	let Some(policy) = policy else {
+		return plain(path);
+	};
+	let admit = |path: &Path| {
+		policy
+			.check_read(path)
+			.map_err(|denied| io::Error::from(OpenError::Denied(denied)))
+	};
+	admit(path)?;
+	let physical = match (path.parent(), path.file_name()) {
+		(Some(parent), Some(name)) if !path.as_os_str().as_encoded_bytes().ends_with(b"/") => {
+			std::fs::canonicalize(parent)?.join(name)
+		},
+		_ => std::fs::canonicalize(path)?,
+	};
+	if physical != path {
+		admit(&physical)?;
+	}
+	let refused = || {
+		let denied = PathDenied { path: physical.clone(), access: PathAccess::Read };
+		io::Error::from(OpenError::Denied(denied))
+	};
+	if std::fs::symlink_metadata(&physical).is_ok_and(|status| is_refused_device(&status)) {
+		return Err(refused());
+	}
+	let file = match (physical.parent(), physical.file_name()) {
+		(Some(parent), Some(name)) => {
+			DirFd::open_walk(parent, SymlinkBehavior::NoFollow)?.open_read_nonblocking_at(name)?
+		},
+		// The root has no parent and is no link.
+		_ => plain(&physical)?,
+	};
+	if is_refused_device(&file.metadata()?) || omp_core::process_files::is_process_file(&file) {
+		return Err(refused());
+	}
+	Ok(file)
+}
+
+/// [`Host::admit_write`] without a [`Host`].
+#[cfg_attr(test, track_caller)]
+fn admit_resolved_write(policy: Option<&dyn PathPolicy>, path: &Path) -> io::Result<()> {
+	admit_resolved(policy, path, |policy, path| policy.check_write(path))
+}
+
+/// The question to the policy that a change asks.
+pub(crate) type Check = fn(&dyn PathPolicy, &Path) -> Result<(), omp_shell::PathDenied>;
+
+#[cfg_attr(test, track_caller)]
+fn admit_resolved(policy: Option<&dyn PathPolicy>, path: &Path, check: Check) -> io::Result<()> {
+	#[cfg(test)]
+	pause::at("the policy");
+	match policy {
+		Some(policy) => check(policy, path)
+			.map_err(|denied| io::Error::new(io::ErrorKind::PermissionDenied, denied)),
+		None => Ok(()),
+	}
+}
+
+/// [`Host::open_write_site`] for an already resolved, absolute `path`.
+#[cfg(unix)]
+#[cfg_attr(test, track_caller)]
+pub(crate) fn write_site(policy: Option<&dyn PathPolicy>, path: PathBuf) -> io::Result<WriteSite> {
+	checked_site(policy, path, |policy, path| policy.check_write(path))
+}
+
+/// [`write_site`] for a change that asks the policy `check`.
+#[cfg(unix)]
+#[cfg_attr(test, track_caller)]
+pub(crate) fn checked_site(
+	policy: Option<&dyn PathPolicy>,
+	mut path: PathBuf,
+	check: Check,
+) -> io::Result<WriteSite> {
+	use std::os::unix::ffi::{OsStrExt, OsStringExt};
+
+	loop {
+		let bytes = path.as_os_str().as_bytes();
+		let end = bytes
+			.iter()
+			.rposition(|byte| *byte != b'/')
+			.map_or(0, |at| at + 1);
+		if end == 0 {
+			// The root has no parent: it is its own `.`.
+			let root = Path::new("/");
+			admit_resolved(policy, root, check)?;
+			let dir = DirFd::open_walk(root, SymlinkBehavior::NoFollow)?;
+			return Ok(WriteSite { dir, name: OsString::from("."), path: root.to_path_buf() });
+		}
+		let trimmed = &bytes[..end];
+		let split = trimmed.iter().rposition(|byte| *byte == b'/');
+		let name = &trimmed[split.map_or(0, |at| at + 1)..];
+		if name == b"." || name == b".." {
+			path = std::fs::canonicalize(&path)?;
+			continue;
+		}
+		let parent = match split {
+			Some(0) => PathBuf::from("/"),
+			Some(at) => PathBuf::from(OsString::from_vec(trimmed[..at].to_vec())),
+			None => PathBuf::from("."),
+		};
+		let name = OsString::from_vec(name.to_vec());
+		let parent = std::fs::canonicalize(parent)?;
+		let physical = parent.join(&name);
+		admit_resolved(policy, &physical, check)?;
+		let dir = DirFd::open_walk(&parent, SymlinkBehavior::NoFollow)?;
+		return Ok(WriteSite { dir, name, path: physical });
+	}
+}
+
+/// The physical path a write to the absolute `path` reaches: the links of its
+/// directory and a final link are resolved once, here, the latter also when its
+/// target does not exist yet.
+pub(crate) fn follow_links(path: &Path) -> io::Result<PathBuf> {
+	/// As many as Linux follows in one path.
+	const MAX_LINKS: usize = 40;
+
+	let mut path = path.to_path_buf();
+	for _ in 0..=MAX_LINKS {
+		let names_directory = path.as_os_str().as_encoded_bytes().ends_with(b"/");
+		let (Some(parent), Some(name), false) = (path.parent(), path.file_name(), names_directory)
+		else {
+			return std::fs::canonicalize(path);
+		};
+		let parent = std::fs::canonicalize(parent)?;
+		let physical = parent.join(name);
+		match std::fs::read_link(&physical) {
+			Ok(target) => path = parent.join(target),
+			Err(_) => return Ok(physical),
+		}
+	}
+	Err(io::Error::other("too many levels of symbolic links"))
+}
+
+/// Opens an already resolved, absolute `path` that a user names to be written,
+/// through links. Every builtin that writes to a link's target ends here.
+///
+/// With a policy installed `path` is judged as spelled, its links are resolved
+/// once ([`follow_links`]), and the physical path is opened by
+/// [`PathPolicy::open`], which judges it again and follows no link on the way.
+/// So a link swapped in at any moment is judged by where it leads, or fails the
+/// open.
+#[cfg_attr(test, track_caller)]
+pub(crate) fn open_resolved_output(
+	policy: Option<&dyn PathPolicy>,
+	path: &Path,
+	access: PathAccess,
+	umask: u32,
+) -> io::Result<File> {
+	if policy.is_none() {
+		return open_resolved_write(None, path, access, umask);
+	}
+	admit_resolved_write(policy, path)?;
+	let physical = follow_links(path)?;
+	// The policy reports what the file system refuses as its own denial, which a
+	// directory is not.
+	if physical.is_dir() {
+		return Err(io::ErrorKind::IsADirectory.into());
+	}
+	open_resolved_write(policy, &physical, access, umask)
+}
+
+/// [`open_resolved_write`] creating a new file with `create_mode`.
+#[cfg(unix)]
+#[cfg_attr(test, track_caller)]
+pub(crate) fn open_resolved_write_with_mode(
+	policy: Option<&dyn PathPolicy>,
+	path: &Path,
+	access: PathAccess,
+	create_mode: u32,
+) -> io::Result<File> {
+	#[cfg(test)]
+	pause::at("the policy");
+
+	match policy {
+		Some(policy) => policy
+			.open(path, OpenRequest { access, create_mode })
+			.map_err(io::Error::from),
+		None => {
+			let mut options = File::options();
+			access_options(&mut options, access);
+			omp_shell::open_creating(&options, path, create_mode)
+		},
+	}
+}
+
 /// Opens an already resolved, absolute `path` for `access` through `policy`.
 ///
-/// This is the write twin of [`open_resolved_read`]. `create_mode` is
-/// `0o666`; the kernel applies the process umask.
+/// This is the write twin of [`open_resolved_read`]. A new file gets `0o666`
+/// less `umask`, that of the session: the kernel knows only the one of the
+/// process, which no builtin changes.
+#[cfg(unix)]
+#[cfg_attr(test, track_caller)]
 pub(crate) fn open_resolved_write(
 	policy: Option<&dyn PathPolicy>,
 	path: &Path,
 	access: PathAccess,
+	umask: u32,
+) -> io::Result<File> {
+	open_resolved_write_with_mode(policy, path, access, 0o666 & !umask)
+}
+
+/// Opens an already resolved, absolute `path` for `access` through `policy`.
+/// There is no umask here.
+#[cfg(not(unix))]
+pub(crate) fn open_resolved_write(
+	policy: Option<&dyn PathPolicy>,
+	path: &Path,
+	access: PathAccess,
+	_umask: u32,
 ) -> io::Result<File> {
 	match policy {
 		Some(policy) => policy
 			.open(path, OpenRequest { access, create_mode: 0o666 })
 			.map_err(io::Error::from),
-		None => open_access(path, access),
+		None => {
+			let mut options = File::options();
+			access_options(&mut options, access);
+			options.open(path)
+		},
 	}
-}
-
-fn open_access(path: &Path, access: PathAccess) -> io::Result<File> {
-	let mut options = File::options();
-	access_options(&mut options, access);
-	options.open(path)
 }
 
 /// The open flags `access` stands for.
@@ -1046,13 +1411,28 @@ fn same_destination(_a: &OpenFile, _b: &OpenFile) -> bool {
 	false
 }
 
+/// Gives a program the umask of the session, not the one of this process.
+#[cfg(unix)]
+fn set_child_umask(command: &mut process::Command, umask: u32) {
+	use std::os::unix::process::CommandExt as _;
+
+	let umask = umask as libc::mode_t;
+	// SAFETY: `umask` is async-signal-safe, and the closure does nothing else.
+	unsafe {
+		command.pre_exec(move || {
+			libc::umask(umask);
+			Ok(())
+		});
+	}
+}
+
 /// A shell-faithful launcher for child processes started by a utility builtin.
 ///
-/// Carries the three things a child must inherit from the *shell* rather than
-/// from the host process: the working directory, the exported environment
-/// (which is also what `PATH` lookup resolves against, so a program installed
-/// only on the shell's `PATH` is found), and a duplicate of the command's
-/// standard error.
+/// Carries the four things a child must inherit from the *shell* rather than
+/// from the host process: the working directory, the umask, the exported
+/// environment (which is also what `PATH` lookup resolves against, so a program
+/// installed only on the shell's `PATH` is found), and a duplicate of the
+/// command's standard error.
 ///
 /// That last one matters more than it looks: the host process's fd 2 belongs to
 /// the TUI, so a child left with inherited stderr writes straight into the
@@ -1062,8 +1442,13 @@ fn same_destination(_a: &OpenFile, _b: &OpenFile) -> bool {
 pub(crate) struct ChildEnv {
 	cwd:            PathBuf,
 	env:            Arc<Vec<(String, String)>>,
+	#[cfg(unix)]
+	umask:          u32,
 	stderr:         OpenFile,
 	wrapper:        Option<Arc<dyn SpawnWrapper>>,
+	#[cfg(unix)]
+	stream_devices: AdmittedDevices,
+	path_policy:    Option<Arc<dyn PathPolicy>>,
 	spawn_observer: Option<Arc<dyn SpawnObserver>>,
 	process_scope:  Option<Arc<dyn ProcessScope>>,
 }
@@ -1073,7 +1458,9 @@ impl ChildEnv {
 	/// environment, and with stderr piped.
 	///
 	/// Stdin and stdout are left untouched for the caller to wire; they default
-	/// to inherited, so a caller that leaves them alone MUST redirect them.
+	/// to inherited, so a caller that leaves them alone MUST redirect them. As
+	/// with [`Host::command`], a command behind a launcher inherits no
+	/// descriptor above 2, and a caller must not map one into it.
 	pub fn command(&self, program: impl AsRef<ffi::OsStr>) -> process::Command {
 		let program = program.as_ref();
 		let mut command = if let Some((launcher, prefix)) =
@@ -1081,10 +1468,14 @@ impl ChildEnv {
 		{
 			let mut command = process::Command::new(launcher);
 			command.args(prefix).arg(program);
+			#[cfg(unix)]
+			confine_descriptors(&mut command, self.stream_devices);
 			command
 		} else {
 			process::Command::new(program)
 		};
+		#[cfg(unix)]
+		set_child_umask(&mut command, self.umask);
 		command
 			.current_dir(&self.cwd)
 			.env_clear()
@@ -1101,6 +1492,12 @@ impl ChildEnv {
 			command.envs(self.env.iter().map(|(key, value)| (key, value)));
 		}
 		command
+	}
+
+	/// What a child built by [`ChildEnv::command`] gets as a standard stream for
+	/// `file`; see [`Host::child_input`].
+	pub fn child_input(&self, file: File) -> io::Result<File> {
+		confine_child_input(self.wrapper.as_deref(), self.path_policy.as_deref(), file)
 	}
 
 	/// Drains a child's piped stderr into the command's standard error on a
@@ -1550,8 +1947,11 @@ fn build_host<SE: ShellExtensions>(
 		cwd: context.shell.working_dir().to_path_buf(),
 		env,
 		path_policy: context.params.path_policy().cloned(),
+		umask: context.shell.virtual_umask(),
 		substituted: SubstitutedFds::default(),
 		spawn_wrapper,
+		#[cfg(unix)]
+		stream_devices: context.params.stream_devices(),
 		process_scope: context.params.process_scope().cloned(),
 		spawn_observer: context.params.spawn_observer().cloned(),
 		cancel,
@@ -1668,19 +2068,28 @@ mod testing {
 
 	/// Test policy admitting writes only beneath one root.
 	pub(crate) struct ScopedPathPolicy {
-		root: PathBuf,
+		root:     PathBuf,
+		/// The root with its links resolved, which is how a builtin names what
+		/// it opens: macOS keeps temporary files behind a link.
+		physical: PathBuf,
 	}
 
 	impl ScopedPathPolicy {
 		/// Creates a policy admitting `root` and its descendants.
 		pub(crate) fn new(root: impl AsRef<Path>) -> Self {
-			Self { root: root.as_ref().to_path_buf() }
+			let root = root.as_ref().to_path_buf();
+			let physical = root.canonicalize().unwrap_or_else(|_| root.clone());
+			Self { root, physical }
+		}
+
+		fn admits(&self, path: &Path) -> bool {
+			path.starts_with(&self.root) || path.starts_with(&self.physical)
 		}
 	}
 
 	impl PathPolicy for ScopedPathPolicy {
 		fn check_read(&self, path: &Path) -> Result<(), PathDenied> {
-			if path.starts_with(&self.root) {
+			if self.admits(path) {
 				Ok(())
 			} else {
 				Err(PathDenied { path: path.to_path_buf(), access: PathAccess::Read })
@@ -1688,7 +2097,7 @@ mod testing {
 		}
 
 		fn check_write(&self, path: &Path) -> Result<(), PathDenied> {
-			if path.starts_with(&self.root) {
+			if self.admits(path) {
 				Ok(())
 			} else {
 				Err(PathDenied { path: path.to_path_buf(), access: PathAccess::Write })
@@ -1696,7 +2105,7 @@ mod testing {
 		}
 
 		fn open(&self, path: &Path, request: OpenRequest) -> Result<File, OpenError> {
-			if !path.starts_with(&self.root) {
+			if !self.admits(path) {
 				return Err(PathDenied { path: path.to_path_buf(), access: request.access }.into());
 			}
 			Ok(open_for(path, request.access)?)
@@ -1828,8 +2237,11 @@ mod testing {
 				cwd: cwd.into(),
 				env: HashMap::new(),
 				path_policy: None,
+				umask: omp_shell::process_umask(),
 				substituted: SubstitutedFds::default(),
 				spawn_wrapper: None,
+				#[cfg(unix)]
+				stream_devices: super::AdmittedDevices::harmless(),
 				process_scope: None,
 				spawn_observer: None,
 				cancel,
@@ -1882,6 +2294,194 @@ mod testing {
 			!command
 				.get_envs()
 				.any(|(key, _)| key == std::ffi::OsStr::new("SECRET"))
+		);
+	}
+
+	/// A wrapper that starts children through a launcher (the sandbox is on) or,
+	/// with none, only takes part in their environment.
+	#[cfg(unix)]
+	struct OptionalLauncher(Option<&'static str>);
+
+	#[cfg(unix)]
+	impl SpawnWrapper for OptionalLauncher {
+		fn launcher(&self) -> Option<(&std::ffi::OsStr, &[OsString])> {
+			self
+				.0
+				.map(|launcher| (std::ffi::OsStr::new(launcher), &[] as &[OsString]))
+		}
+
+		fn env_allowed(&self, _key: &str) -> bool {
+			true
+		}
+	}
+
+	/// Gives `check` a host and a shell script that tells whether the script's
+	/// process sees a descriptor this process left open without close-on-exec.
+	/// `check` runs behind a launcher, where the answer must be `absent`, and in
+	/// two unsandboxed controls (a wrapper without a launcher, no wrapper),
+	/// where it must be `visible`.
+	#[cfg(unix)]
+	fn assert_only_launched_children_are_sealed(check: impl Fn(Host, &str) -> i32, name: &str) {
+		use std::os::fd::{AsRawFd as _, FromRawFd as _};
+
+		let null = File::open("/dev/null").expect("open the null device");
+		// SAFETY: `F_DUPFD` only reads `null` and returns a new descriptor.
+		let number = unsafe { libc::fcntl(null.as_raw_fd(), libc::F_DUPFD, 100) };
+		assert!(number >= 100, "{}", io::Error::last_os_error());
+		// SAFETY: `fcntl` just returned `number`, and nothing else owns it.
+		let _leaked = unsafe { fd::OwnedFd::from_raw_fd(number) };
+		let probe = format!("if [ -e /dev/fd/{number} ]; then echo visible; else echo absent; fi");
+
+		for (wrapper, expected) in [
+			(Some(OptionalLauncher(Some("/usr/bin/env"))), "absent\n"),
+			(Some(OptionalLauncher(None)), "visible\n"),
+			(None, "visible\n"),
+		] {
+			let launcher = wrapper.as_ref().map(|wrapper| wrapper.0);
+			let (mut host, capture) = Host::for_test(name, "operand\n", "/");
+			if let Some(wrapper) = wrapper {
+				host.set_test_spawn_wrapper(Arc::new(wrapper));
+			}
+			let code = check(host, &probe);
+			assert_eq!(code, 0, "{name}, wrapper {launcher:?}: {}", capture.err());
+			assert_eq!(capture.out(), expected, "{name}, wrapper {launcher:?}");
+		}
+	}
+
+	/// Runs the utility `U` on `host` with `args`.
+	#[cfg(unix)]
+	fn run_on<U: Utility>(mut host: Host, args: &[&str]) -> i32 {
+		let argv = iter::once(U::NAME)
+			.chain(args.iter().copied())
+			.map(OsString::from)
+			.collect();
+		let argv = U::rewrite_argv(argv).expect("rewrite the arguments");
+		let Ok(parsed) = U::try_parse_from(argv) else {
+			panic!("{} rejects {args:?}", U::NAME);
+		};
+		run_caught::<U>(parsed, &mut host)
+	}
+
+	#[cfg(unix)]
+	#[test]
+	fn sandboxed_xargs_children_do_not_inherit_host_descriptors() {
+		use crate::xargs::Xargs;
+
+		assert_only_launched_children_are_sealed(
+			|host, probe| run_on::<Xargs>(host, &["/bin/sh", "-c", probe]),
+			Xargs::NAME,
+		);
+	}
+
+	/// Both forms: one launch per file (`;`) and one for a batch (`+`).
+	#[cfg(unix)]
+	#[test]
+	fn sandboxed_find_exec_children_do_not_inherit_host_descriptors() {
+		use crate::find::Find;
+
+		for end in [&[";"][..], &["{}", "+"]] {
+			assert_only_launched_children_are_sealed(
+				|host, probe| {
+					let mut args = vec![".", "-maxdepth", "0", "-exec", "/bin/sh", "-c", probe];
+					args.extend(end);
+					run_on::<Find>(host, &args)
+				},
+				Find::NAME,
+			);
+		}
+	}
+
+	/// A builtin's child behind a launcher does not start with a directory as a
+	/// standard stream. It does with an ordinary file, and an unsandboxed child
+	/// starts with either.
+	#[cfg(unix)]
+	#[test]
+	fn sandboxed_builtin_children_never_get_a_directory_stream() {
+		use std::process::{Command, Stdio};
+
+		let dir = tempfile::tempdir().expect("temporary directory");
+		let file = dir.path().join("input");
+		std::fs::write(&file, "").expect("write the input file");
+		let start = |mut command: Command, stream: &Path| {
+			command
+				.args(["-c", ":"])
+				.stdin(File::open(stream).expect("open the stream"))
+				.stdout(Stdio::null())
+				.stderr(Stdio::null())
+				.status()
+		};
+		for launcher in [Some("/usr/bin/env"), None] {
+			let (mut host, _) = Host::for_test("test", "", "/");
+			host.set_test_spawn_wrapper(Arc::new(OptionalLauncher(launcher)));
+			let builders: [&dyn Fn() -> Command; 2] =
+				[&|| host.command("/bin/sh"), &|| host.child_env().command("/bin/sh")];
+			for command in builders {
+				let status = start(command(), &file).expect("start with a file");
+				assert!(status.success(), "launcher {launcher:?}");
+				let started = start(command(), dir.path());
+				if launcher.is_some() {
+					let error = started.expect_err("a directory is refused");
+					assert_eq!(error.raw_os_error(), Some(libc::EISDIR));
+				} else {
+					assert!(started.expect("start with a directory").success());
+				}
+			}
+		}
+	}
+
+	/// A builtin's child behind a launcher reads the file it is given but cannot
+	/// write it through that descriptor. An unsandboxed child can.
+	#[cfg(target_os = "linux")]
+	#[test]
+	fn sandboxed_builtin_children_cannot_write_their_input() {
+		let dir = tempfile::tempdir().expect("temporary directory");
+		let path = dir.path().join("input");
+		for (launcher, after) in [(Some("/usr/bin/env"), "original"), (None, "changed\n")] {
+			let (mut host, _) = Host::for_test("test", "", "/");
+			host.set_test_spawn_wrapper(Arc::new(OptionalLauncher(launcher)));
+			let env = host.child_env();
+			let open = || File::open(&path).expect("open the input");
+			for through_env in [false, true] {
+				std::fs::write(&path, "original").expect("write the input");
+				let (mut command, input) = if through_env {
+					(env.command("/bin/sh"), env.child_input(open()))
+				} else {
+					(host.command("/bin/sh"), host.child_input(open()))
+				};
+				let output = command
+					.args(["-c", "/bin/cat; echo changed >/proc/self/fd/0"])
+					.stdin(input.expect("confine the input"))
+					.output()
+					.expect("run the child");
+				assert_eq!(output.stdout, b"original", "launcher {launcher:?}");
+				let left = std::fs::read_to_string(&path).expect("read the input");
+				assert_eq!(left, after, "launcher {launcher:?}");
+			}
+		}
+	}
+
+	/// `sort --compress-program` starts its children through [`ChildEnv`].
+	///
+	/// [`ChildEnv`]: super::ChildEnv
+	#[cfg(unix)]
+	#[test]
+	fn sandboxed_child_env_children_do_not_inherit_host_descriptors() {
+		assert_only_launched_children_are_sealed(
+			|mut host, probe| {
+				let output = host
+					.child_env()
+					.command("/bin/sh")
+					.args(["-c", probe])
+					.stdin(std::process::Stdio::null())
+					.output()
+					.expect("run the probe");
+				host
+					.stdout
+					.write_all(&output.stdout)
+					.expect("capture the answer");
+				output.status.code().expect("the probe exits")
+			},
+			"child-env",
 		);
 	}
 

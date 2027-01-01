@@ -50,11 +50,14 @@ use std::time;
 pub use builder::{CreateOptions, ShellBuilder, ShellBuilderState};
 pub use initscripts::{ProfileLoadBehavior, RcLoadBehavior};
 pub use state::ShellState;
+use tokio_util::sync::DropGuard;
 
 use crate::{
+	background::Lifetime,
 	callstack::CallStack,
 	env::EnvironmentLookup,
 	parser::{ParserImpl, ast::Node},
+	stages::StageLimits,
 	traps::TrapHandlerConfig,
 	variables::ShellVariable,
 };
@@ -153,6 +156,15 @@ pub struct Shell<SE: extensions::ShellExtensions = extensions::DefaultShellExten
 
 	/// Shell-local resource limits keyed by the `ulimit` option letter.
 	virtual_resource_limits: Vec<(char, u64, u64)>,
+
+	/// How many pipeline stages may run, shared with all subshells.
+	pub(crate) stage_limits: StageLimits,
+	/// How many background jobs may run, shared with all subshells.
+	pub(crate) job_limits:   StageLimits,
+	/// How long what this shell leaves running may run.
+	pub(crate) lifetime:     Lifetime,
+	/// Ends that lifetime. Only the shell of the session has it, no subshell.
+	_session_end:            Option<DropGuard>,
 }
 
 impl<SE: extensions::ShellExtensions> Clone for Shell<SE> {
@@ -193,6 +205,10 @@ impl<SE: extensions::ShellExtensions> Clone for Shell<SE> {
 			history: self.history.clone(),
 			virtual_umask: self.virtual_umask,
 			virtual_resource_limits: self.virtual_resource_limits.clone(),
+			stage_limits: self.stage_limits.clone(),
+			job_limits: self.job_limits.clone(),
+			lifetime: self.lifetime.clone(),
+			_session_end: None,
 			depth: self.depth + 1,
 		}
 	}
@@ -373,7 +389,9 @@ impl<SE: extensions::ShellExtensions> Shell<SE> {
 		self.depth > 0
 	}
 
-	pub(crate) const fn virtual_umask(&self) -> u32 {
+	/// The permission bits this shell takes from what it creates. The process
+	/// has its own mask, which all its threads share and no shell changes.
+	pub const fn virtual_umask(&self) -> u32 {
 		self.virtual_umask
 	}
 

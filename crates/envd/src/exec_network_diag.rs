@@ -53,9 +53,41 @@ const NETWORK_PHRASES: &[&[u8]] = &[
 /// Error codes matched as whole words (Node, Python, libuv).
 const NETWORK_TOKENS: &[&[u8]] = &[b"enotfound", b"eai_again", b"enetunreach"];
 
-/// The longest network marker. A chunk keeps this many trailing bytes for its
-/// seam with the next one, so a marker split across chunks is still found.
-const NETWORK_MARKER_TAIL: usize = longest_marker(NETWORK_PHRASES, NETWORK_TOKENS);
+/// Phrases of programs that could not make a user namespace: `unshare`,
+/// Bubblewrap, Podman and Chromium.
+const NAMESPACE_PHRASES: &[&[u8]] = &[
+	b"unshare failed: no space left on device",
+	b"creating new namespace failed",
+	b"no permissions to create new namespace",
+	b"no permissions to create a new namespace",
+	b"cannot clone: no space left on device",
+	b"max_user_namespaces",
+	b"no usable sandbox",
+	b"failed to move to new namespace",
+];
+
+/// Phrases of programs that could not mount a file system in a user namespace
+/// of their own: `bwrap`, `unshare`, `mount` and Podman.
+const MOUNT_PHRASES: &[&[u8]] = &[
+	b"failed to make / slave",
+	b"cannot change root filesystem propagation",
+	// Of `mount`, whatever it names as the reason. Under Landlock the kernel
+	// refuses every mount call, so that is always one.
+	b"after failed mount system call",
+	// Of Podman, whose first mount tries out its storage.
+	b"kernel does not support overlay fs",
+];
+
+/// The longest marker of any kind. A chunk keeps this many trailing bytes
+/// for its seam with the next one, so a marker split across chunks is still
+/// found.
+const NETWORK_MARKER_TAIL: usize = {
+	let network = longest_marker(NETWORK_PHRASES, NETWORK_TOKENS);
+	let namespace = longest_marker(NAMESPACE_PHRASES, &[]);
+	let mount = longest_marker(MOUNT_PHRASES, &[]);
+	let refused = if namespace > mount { namespace } else { mount };
+	if network > refused { network } else { refused }
+};
 
 /// Longest DNS name a diag quotes (RFC 1035).
 const MAX_QUOTED_HOST_BYTES: usize = 253;
@@ -132,6 +164,14 @@ fn network_marker(window: &[u8], before: Option<u8>, closed: bool) -> bool {
 	find_marker(window, before, closed, NETWORK_PHRASES, NETWORK_TOKENS).is_some()
 }
 
+fn namespace_marker(window: &[u8], before: Option<u8>, closed: bool) -> bool {
+	find_marker(window, before, closed, NAMESPACE_PHRASES, &[]).is_some()
+}
+
+fn mount_marker(window: &[u8], before: Option<u8>, closed: bool) -> bool {
+	find_marker(window, before, closed, MOUNT_PHRASES, &[]).is_some()
+}
+
 /// Whether a program argument is a network URL: the whole argument is
 /// `scheme://authority…` with a host, as curl, wget, git and pip take one, and
 /// the scheme is not `file`. A loopback host counts, since a disabled network
@@ -173,12 +213,28 @@ pub(crate) struct NetworkMarkerScan {
 	/// The byte preceding `tail`, which bounds a token at its start.
 	before: Option<u8>,
 	found:  bool,
+	/// Whether a window holds one of the markers looked for.
+	marker: fn(&[u8], Option<u8>, bool) -> bool,
 }
 
 impl NetworkMarkerScan {
 	/// Starts a scan at the beginning of a stream.
 	pub(crate) const fn new() -> Self {
-		Self { tail: [0; NETWORK_MARKER_TAIL], len: 0, before: None, found: false }
+		Self::with(network_marker)
+	}
+
+	/// Starts a scan for a refused user namespace instead.
+	pub(crate) const fn for_namespaces() -> Self {
+		Self::with(namespace_marker)
+	}
+
+	/// Starts a scan for a refused mount instead.
+	pub(crate) const fn for_mounts() -> Self {
+		Self::with(mount_marker)
+	}
+
+	const fn with(marker: fn(&[u8], Option<u8>, bool) -> bool) -> Self {
+		Self { tail: [0; NETWORK_MARKER_TAIL], len: 0, before: None, found: false, marker }
 	}
 
 	/// Scans the next chunk of the stream.
@@ -195,9 +251,9 @@ impl NetworkMarkerScan {
 			let mut seam = [0_u8; 2 * NETWORK_MARKER_TAIL];
 			seam[..tail.len()].copy_from_slice(tail);
 			seam[tail.len()..tail.len() + head].copy_from_slice(&chunk[..head]);
-			network_marker(&seam[..tail.len() + head], self.before, false)
+			(self.marker)(&seam[..tail.len() + head], self.before, false)
 		};
-		self.found = in_seam || network_marker(chunk, chunk_before, false);
+		self.found = in_seam || (self.marker)(chunk, chunk_before, false);
 		self.keep_tail(chunk);
 	}
 
@@ -224,9 +280,9 @@ impl NetworkMarkerScan {
 		}
 	}
 
-	/// Whether the stream, now closed, carried a network marker.
+	/// Whether the stream, now closed, carried a marker.
 	pub(crate) fn found(&self) -> bool {
-		self.found || network_marker(&self.tail[..self.len], self.before, true)
+		self.found || (self.marker)(&self.tail[..self.len], self.before, true)
 	}
 }
 

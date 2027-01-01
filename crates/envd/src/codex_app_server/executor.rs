@@ -92,6 +92,14 @@ impl CodexExecutor {
 		self
 	}
 
+	/// The program that a launch would spawn, or why there is none.
+	///
+	/// # Errors
+	/// The [`LaunchFault`] that withholds the program.
+	pub fn launch(&self) -> Result<&ApprovedProgram, LaunchFault> {
+		self.launch.as_ref().map_err(|fault| *fault)
+	}
+
 	/// Overrides how long the opening exchange may take.
 	#[must_use]
 	pub const fn with_handshake_timeout(mut self, timeout: Duration) -> Self {

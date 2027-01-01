@@ -14,6 +14,10 @@ This crate was ported from [`brush-core` 0.5.0 and `brush-parser` 0.4.0](https:/
 - `jobs`, `processes`, `openfiles`, `traps`, and `sys` handle process lifecycle, file descriptors, signals, and platform-specific behavior.
 - `error`, `results`, `sourceinfo`, `callstack`, and `trace_categories` carry diagnostics and execution metadata.
 
+## Differences from Bash
+
+- Pipeline stages and command substitutions are threads, not processes. At most 512 run at the same time in one session and 1024 in the process. More of them wait for a free place, and fail when none becomes free for 15 seconds. Bash is bound only by the user's process limit. So a recursion through `$( … )` or a pipeline that is more than 512 levels deep fails here, and has to be written as a loop.
+
 ## Philosophy
 
 Keep parsing, expansion, and execution as distinct layers while preserving shell state explicitly through the public API. Platform-sensitive behavior stays behind focused process, file, and system modules, and execution outcomes use structured result and control-flow types rather than ad hoc status handling. Changes should preserve the upstream licensing and source-attribution context above.

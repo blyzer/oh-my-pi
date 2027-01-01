@@ -7,6 +7,7 @@
 use std::{future::Future, io, mem::size_of, time::Duration};
 
 use bytes::Bytes;
+use omp_adw::{NetworkScope, WriteScope};
 use omp_core::Str;
 use omp_proto::{
 	bounds::FrameBoundsError,
@@ -16,6 +17,8 @@ use omp_proto::{
 	},
 };
 use thiserror::Error;
+
+use crate::error::Refusal;
 
 /// Process identity inspection failure.
 #[derive(Debug, Error)]
@@ -259,6 +262,24 @@ pub trait ExecRun: Send + Sync {
 	fn cancel(&self);
 }
 
+/// What a host lets the next command write and reach.
+///
+/// Read from the sandbox the host would start that command in, not from what a
+/// user asked for: a sandbox that could not be constructed confines nothing.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct HostConfinement {
+	/// Write scope in effect.
+	pub write:   WriteScope,
+	/// Network scope in effect.
+	pub network: NetworkScope,
+}
+
+impl HostConfinement {
+	/// A host that starts commands without a sandbox.
+	pub const NONE: Self =
+		Self { write: WriteScope::Unconfined, network: NetworkScope::Unrestricted };
+}
+
 /// Process authority a local execution backend drives.
 ///
 /// envd's session host implements this. The trait is the contract;
@@ -266,6 +287,15 @@ pub trait ExecRun: Send + Sync {
 pub trait ExecHost: Clone + Send + Sync + 'static {
 	/// One live command owned by this host.
 	type Run: ExecRun;
+
+	/// Reports how this host confines the next command it starts.
+	fn confinement(&self) -> HostConfinement;
+
+	/// Why this host must not start a command that nobody approved.
+	///
+	/// `Some` when no sandbox would confine it, unless the user turned the
+	/// sandbox off.
+	fn command_refusal(&self) -> Option<Refusal>;
 
 	/// Opens a persistent shell carrying its own cwd and environment state.
 	fn open_session(

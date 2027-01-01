@@ -1410,6 +1410,15 @@ impl Ctx {
 			.is_some_and(|var| self.layers.read().user_set(var.name))
 	}
 
+	/// The value the user's own configuration gives `name` (see
+	/// [`Self::is_user_set`]), whatever a project overlay or a director bind
+	/// makes effective. `None` when the user set none.
+	#[must_use]
+	pub fn user_value(&self, name: &str) -> Option<Value> {
+		let var = self.var(name).ok()?;
+		self.layers.read().user_value(var.name).cloned()
+	}
+
 	/// Drops a variable's session-layer entry (a rewind re-deriving
 	/// `<meta><con>` from the live chain) without touching the archive layer
 	/// or publishing a session write; the effective value is refreshed.

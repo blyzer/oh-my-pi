@@ -103,8 +103,15 @@ impl<SE: ShellExtensions> Shell<SE> {
 		options.read(true);
 
 		let opened_file: OpenFile = self
-			.open_file(&options, path, params, PathAccess::Read)
-			.map_err(|e| error::ErrorKind::FailedSourcingFile(path.to_owned(), e))?;
+			.open_file_or_wait(&options, path, params, PathAccess::Read)
+			.await
+			.map_err(|error| {
+				if error.kind() == io::ErrorKind::Interrupted {
+					error::ErrorKind::Interrupted
+				} else {
+					error::ErrorKind::FailedSourcingFile(path.to_owned(), error)
+				}
+			})?;
 
 		if opened_file.is_dir() {
 			return Err(

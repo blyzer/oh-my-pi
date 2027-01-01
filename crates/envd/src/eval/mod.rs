@@ -1,5 +1,6 @@
 //! Eval helper prelude and authenticated host bridge.
 
+mod agent_start;
 mod bridge;
 mod process;
 pub mod spawn;

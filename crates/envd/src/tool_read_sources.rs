@@ -20,7 +20,12 @@ use http::{
 	header::{ACCEPT, ACCEPT_ENCODING, ACCEPT_LANGUAGE, CONTENT_TYPE, RETRY_AFTER, USER_AGENT},
 };
 use omp_cache::document_cache::{DocumentCache, DocumentCacheKey};
-use omp_core::{Hash32, Str, dirs::home_dir, sf, shorten_home_path};
+use omp_core::{
+	Hash32, Str,
+	dirs::home_dir,
+	process_files::{self, ProcessFileRefused, names_process},
+	sf, shorten_home_path,
+};
 use omp_tool::Diag;
 use omp_tools::read::{
 	DirectoryEntry, DirectorySource, Fault, ReadLease, ReadSources, SNAPSHOT_MAX_BYTES,
@@ -38,6 +43,7 @@ use url::Url;
 
 use super::{
 	docs::{DocumentHost, DocumentLease},
+	read_guard::ReadGuard,
 	tool_document::{read_document_metadata, read_whole, resolve_read_document, snapshot_text},
 	workspace::WorkspaceHost,
 };
@@ -146,15 +152,29 @@ fn rewrite_document_media_links(destination: &Path, conversion: &mut Conversion)
 
 #[derive(Clone)]
 struct SystemHttpClient {
-	inner: omp_http::Client,
+	inner:   omp_http::Client,
+	/// Sends nothing: the session must not use the network.
+	offline: bool,
 }
 
 impl SystemHttpClient {
 	fn new() -> Self {
-		Self { inner: READ_CLIENT.clone() }
+		Self { inner: READ_CLIENT.clone(), offline: false }
+	}
+
+	/// The one place every request of the read tools passes, whichever tool or
+	/// site reader asks.
+	fn admit(&self) -> Result<(), WebError> {
+		if self.offline {
+			return Err(WebError::request(
+				"this session must not use the network, so omp sent nothing",
+			));
+		}
+		Ok(())
 	}
 
 	async fn request(&self, request: HttpRequest) -> Result<HttpResponse, WebError> {
+		self.admit()?;
 		let mut authored_url = Url::parse(&request.url).map_err(invalid_url_fault)?;
 		validate_http_url(&authored_url)?;
 		authored_url.set_fragment(None);
@@ -165,6 +185,7 @@ impl SystemHttpClient {
 
 	/// Sends one POST: no retry, no user-agent rotation, no redirect, no cache.
 	async fn post_request(&self, request: HttpPostRequest) -> Result<HttpResponse, WebError> {
+		self.admit()?;
 		let mut authored_url = Url::parse(&request.url).map_err(invalid_url_fault)?;
 		validate_http_url(&authored_url)?;
 		authored_url.set_fragment(None);
@@ -605,6 +626,17 @@ impl ReadSourceAdapter {
 		}
 	}
 
+	/// Refuses every web request when `offline`.
+	pub(crate) const fn offline(mut self, offline: bool) -> Self {
+		self.http.offline = offline;
+		self
+	}
+
+	/// What this session's file tools may not read.
+	pub(crate) fn read_guard(&self) -> ReadGuard {
+		self.documents.read_guard()
+	}
+
 	async fn stat_path(&self, authored: &str) -> Result<SourceStat, Fault> {
 		let candidate = resolve_authored_path(self.workspace.root(), authored);
 		let authored_metadata = tokio::fs::symlink_metadata(&candidate)
@@ -613,6 +645,10 @@ impl ReadSourceAdapter {
 		let canonical = tokio::fs::canonicalize(&candidate)
 			.await
 			.map_err(|error| source_io("canonicalize", authored, error))?;
+		if names_process(&canonical) {
+			return Err(Fault::source(ProcessFileRefused { path: candidate }));
+		}
+		self.read_guard().admit(&candidate).map_err(Fault::source)?;
 		let metadata = tokio::fs::metadata(&canonical)
 			.await
 			.map_err(|error| source_io("stat", authored, error))?;
@@ -767,8 +803,14 @@ impl ReadLease for ReadDocumentLease {
 	}
 }
 
+/// Reads a whole file unless procfs keeps it for a process.
+async fn read_file(path: &str) -> io::Result<Vec<u8>> {
+	let path = PathBuf::from(path);
+	task::spawn_blocking(move || process_files::read(&path)).await?
+}
+
 async fn open_filesystem_lease(io_path: Str, source_path: Str) -> Result<ReadDocumentLease, Fault> {
-	let bytes = tokio::fs::read(io_path.as_str())
+	let bytes = read_file(&io_path)
 		.await
 		.map(Bytes::from)
 		.map_err(|error| source_io("read", &io_path, error))?;
@@ -783,6 +825,10 @@ async fn open_filesystem_lease(io_path: Str, source_path: Str) -> Result<ReadDoc
 
 impl ReadSources for ReadSourceAdapter {
 	type Lease = ReadDocumentLease;
+
+	fn leaves_files_untouched(&self) -> bool {
+		self.documents.write_boundary().is_some()
+	}
 
 	async fn stat(&self, path: Str) -> Result<SourceStat, Fault> {
 		self.stat_path(&path).await
@@ -872,7 +918,11 @@ impl ReadSources for ReadSourceAdapter {
 	}
 
 	async fn read_bytes(&self, path: Str) -> Result<Bytes, Fault> {
-		tokio::fs::read(path.as_str())
+		self
+			.read_guard()
+			.admit(Path::new(path.as_str()))
+			.map_err(Fault::source)?;
+		read_file(&path)
 			.await
 			.map(Bytes::from)
 			.map_err(|error| source_io("read", &path, error))
@@ -882,11 +932,15 @@ impl ReadSources for ReadSourceAdapter {
 		if max_bytes == 0 {
 			return Ok(Bytes::new());
 		}
-		let file = tokio::fs::File::open(path.as_str())
+		let target = PathBuf::from(path.as_str());
+		self.read_guard().admit(&target).map_err(Fault::source)?;
+		let file = task::spawn_blocking(move || omp_walker::open_file(&target))
 			.await
+			.map_err(io::Error::from)
+			.flatten()
 			.map_err(|error| source_io("read", &path, error))?;
 		let mut prefix = Vec::with_capacity(max_bytes);
-		file
+		tokio::fs::File::from_std(file)
 			.take(u64::try_from(max_bytes).unwrap_or(u64::MAX))
 			.read_to_end(&mut prefix)
 			.await
@@ -901,6 +955,11 @@ impl ReadSources for ReadSourceAdapter {
 	) -> impl Future<Output = Result<DirectorySource, Fault>> + Send + '_ {
 		ready((|| {
 			let root = PathBuf::from(path.as_str());
+			omp_walker::refuse_process_path(&root).map_err(Fault::source)?;
+			let guard = self.read_guard();
+			guard.admit(&root).map_err(Fault::source)?;
+			let canonical = fs::canonicalize(&root).unwrap_or_else(|_| root.clone());
+			let guard = guard.below(&canonical);
 			let request = WalkRequest::new(root.clone())
 				.hidden(true)
 				.gitignore(false)
@@ -921,6 +980,7 @@ impl ReadSources for ReadSourceAdapter {
 			let entries = outcome
 				.entries
 				.into_iter()
+				.filter(|entry| !guard.holds(&canonical.join(&entry.path)))
 				.map(|entry| DirectoryEntry {
 					path:        Str::from(entry.path),
 					kind:        walker_kind(entry.file_type),
@@ -954,7 +1014,23 @@ impl ReadSources for ReadSourceAdapter {
 			.ok_or_else(|| Fault::source("document media source filename is not UTF-8"))?;
 		let sequence = MEDIA_COMMIT_SEQUENCE.fetch_add(1, Ordering::Relaxed);
 		let destination = parent.join(format!(".{name}.media-{sequence:016x}"));
-		commit_document_media(&destination, conversion).map_err(source_fault)
+		let Some(boundary) = self.documents.write_boundary() else {
+			return commit_document_media(&destination, conversion).map_err(source_fault);
+		};
+		// The images are an extra of the read. Where the session may not write,
+		// the text keeps its placeholders and names no file.
+		if boundary.admit_path(&destination).is_err() {
+			return Ok(());
+		}
+		for attachment in &conversion.attachments {
+			boundary.replace(
+				&destination.join(attachment.name.as_str()),
+				source_fault,
+				|mut file| io::Write::write_all(&mut file, &attachment.bytes).map_err(source_fault),
+			)?;
+		}
+		rewrite_document_media_links(&destination, conversion);
+		Ok(())
 	}
 
 	fn record_snapshot(&self, record: SnapshotRecord) -> Result<Option<Str>, Fault> {
@@ -1088,6 +1164,9 @@ fn float_to_u64(value: f64) -> u64 {
 }
 
 fn source_io(action: &str, path: &str, error: io::Error) -> Fault {
+	if let Some(refused) = omp_walker::process_refusal(&error) {
+		return Fault::source(refused);
+	}
 	Fault::source(format!("Cannot {action} '{path}': {error}"))
 }
 

@@ -604,6 +604,21 @@ impl ProductionConnector {
 	}
 }
 
+/// The connector of a session that must keep every program in omp's sandbox:
+/// it reaches no server, whichever way the server was mounted.
+pub(crate) struct ConfinedConnector;
+
+impl McpConnector for ConfinedConnector {
+	fn connect<'a>(
+		&'a self,
+		_spec: &'a MountSpec,
+		_roots: Arc<[Str]>,
+		_cancel: CancellationToken,
+	) -> Pin<Box<dyn Future<Output = Result<ConnectedClient, ManagerError>> + Send + 'a>> {
+		Box::pin(std::future::ready(Err(ManagerError::Confined)))
+	}
+}
+
 impl McpConnector for ProductionConnector {
 	fn connect<'a>(
 		&'a self,
@@ -1369,6 +1384,20 @@ impl McpManager {
 	/// registry epoch consumers.
 	pub fn catalog_snapshot(&self) -> omp_tool::LeafCatalogSnapshot<McpLeaf> {
 		self.service.leaf_snapshot()
+	}
+
+	/// Whether a mounted device is this original MCP endpoint, not an alias of
+	/// a different server or tool. Used only with a host-issued call receipt.
+	pub(crate) fn is_mounted_tool(&self, path: &str, server: &str, tool: &str) -> bool {
+		self.catalog_snapshot().leaves.iter().any(|leaf| {
+			leaf.mounted
+				&& leaf.name == path
+				&& leaf.value.server == server
+				&& leaf.value.kind == "tool"
+				&& serde_json::from_slice::<Value>(&leaf.value.definition_json)
+					.ok()
+					.is_some_and(|definition| definition["name"] == tool)
+		})
 	}
 
 	/// Returns the declared approval envelope for one live dynamic MCP target,
@@ -3728,6 +3757,9 @@ pub enum ManagerError {
 	/// Declaration cannot construct the selected transport.
 	#[error("MCP declaration is invalid")]
 	InvalidConfig,
+	/// The session requires isolation, and an MCP server has none.
+	#[error("MCP servers run outside omp's sandbox, and this session requires isolation")]
+	Confined,
 	/// Server is no longer mounted.
 	#[error("MCP server is not mounted")]
 	ServerNotFound,

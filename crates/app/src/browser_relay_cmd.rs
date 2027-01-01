@@ -1,9 +1,12 @@
 //! Native `omp browser-relay` serve and extension-install commands.
 
-use std::time::Duration;
+use std::{env, ffi::OsString, time::Duration};
 
 use miette::{IntoDiagnostic as _, miette};
-use omp_envd::browser_relay::{RelayOptions, RelayServer, install_extension, probe_relay_server};
+use omp_core::Str;
+use omp_envd::browser_relay::{
+	RELAY_TOKEN_ENV, RelayOptions, RelayServer, install_extension, probe_relay_server,
+};
 use tokio::io::AsyncReadExt as _;
 
 use crate::cli::{BrowserRelayAction, BrowserRelayArgs};
@@ -26,19 +29,37 @@ fn install(args: BrowserRelayArgs) -> miette::Result<()> {
 	println!("  3. Enable the mode:  omp config set browser.relay true");
 	println!();
 	println!("omp starts the relay automatically when the browser prelude needs it;");
-	println!("run `omp browser-relay` yourself only for --token or --no-group.");
+	println!("run `omp browser-relay` yourself only for --no-group, or for a token, which");
+	println!("it takes from {RELAY_TOKEN_ENV}.");
 	println!("The extension badge shows 'on' once it reaches a relay.");
 	Ok(())
 }
 
+/// Picks the extension token. A token that cannot be used is an error, because
+/// the relay would otherwise start without asking for one.
+fn relay_token(
+	argument: Option<Str>,
+	environment: Option<OsString>,
+) -> miette::Result<Option<Str>> {
+	match (argument, environment) {
+		(Some(token), _) => Ok(Some(token)),
+		(None, Some(token)) if !token.is_empty() => token
+			.into_string()
+			.map(|token| Some(Str::new(token)))
+			.map_err(|_| miette!("{RELAY_TOKEN_ENV} is not valid UTF-8")),
+		(None, _) => Ok(None),
+	}
+}
+
 async fn serve(args: BrowserRelayArgs) -> miette::Result<()> {
 	let requested_endpoint = format!("http://{}", std::net::SocketAddr::new(args.bind, args.port));
-	let token_required = args.token.is_some();
+	let token = relay_token(args.token, env::var_os(RELAY_TOKEN_ENV))?;
+	let token_required = token.is_some();
 	let relay = match RelayServer::start(RelayOptions {
-		bind:    args.bind,
-		port:    args.port,
-		token:   args.token,
-		group:   !args.no_group,
+		bind: args.bind,
+		port: args.port,
+		token,
+		group: !args.no_group,
 		verbose: args.verbose,
 		managed: args.managed,
 	}) {
@@ -132,4 +153,29 @@ async fn termination_signal() {
 #[cfg(not(unix))]
 async fn termination_signal() {
 	let _ = tokio::signal::ctrl_c().await;
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn the_token_comes_from_the_environment_unless_the_argument_names_one() {
+		let environment = || Some(OsString::from("environment"));
+		let token = |argument: Option<&str>, environment| {
+			relay_token(argument.map(Str::new), environment).expect("usable token")
+		};
+		assert_eq!(token(None, environment()).as_deref(), Some("environment"));
+		assert_eq!(token(Some("argument"), environment()).as_deref(), Some("argument"));
+		assert_eq!(token(None, Some(OsString::new())), None);
+		assert_eq!(token(None, None), None);
+	}
+
+	#[cfg(unix)]
+	#[test]
+	fn an_unusable_token_does_not_start_an_open_relay() {
+		use std::os::unix::ffi::OsStringExt as _;
+
+		assert!(relay_token(None, Some(OsString::from_vec(vec![0xff]))).is_err());
+	}
 }

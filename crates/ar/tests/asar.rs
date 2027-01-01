@@ -68,6 +68,53 @@ fn reads_unpacked_members_from_the_adjacent_sibling_tree() {
 	assert!(matches!(archive.read("assets/external.txt"), Err(Error::Io(_))));
 }
 
+/// What the caller opened is what is read, whatever the path leads to by then.
+#[test]
+fn an_opened_archive_needs_its_path_only_to_find_unpacked_members() {
+	let directory = tempdir().unwrap();
+	let archive_path = directory.path().join("bundle.asar");
+	let files = json!({"external.txt": {"size": 8, "unpacked": true}});
+	fs::write(&archive_path, fixture(files, b"")).unwrap();
+	let unpacked_path = directory.path().join("bundle.asar.unpacked");
+	fs::create_dir(&unpacked_path).unwrap();
+	fs::write(unpacked_path.join("external.txt"), b"external").unwrap();
+
+	let file = fs::File::open(&archive_path).unwrap();
+	fs::remove_file(&archive_path).unwrap();
+	let mut archive =
+		Archive::from_file_with_format_and_limits(file, &archive_path, Format::Asar, Limits::DEFAULT)
+			.unwrap();
+	assert_eq!(archive.read("external.txt").unwrap(), b"external");
+}
+
+/// An archive names its unpacked members, and the tree beside it can be a link,
+/// so both choose the file that is opened.
+#[cfg(target_os = "linux")]
+#[test]
+fn unpacked_members_never_come_from_a_process() {
+	use std::{os::unix::fs::symlink, process};
+
+	use omp_core::process_files::ProcessFileRefused;
+
+	let pid = process::id().to_string();
+	let member = json!({"environ": {"size": 1, "unpacked": true}});
+	let nested = json!({"proc": {"files": {pid.as_str(): {"files": member.clone()}}}});
+	for (tree, files, path) in [
+		("/".to_owned(), nested, format!("proc/{pid}/environ")),
+		(format!("/proc/{pid}"), member, "environ".to_owned()),
+	] {
+		let directory = tempdir().unwrap();
+		let archive_path = directory.path().join("bundle.asar");
+		fs::write(&archive_path, fixture(files, b"")).unwrap();
+		symlink(&tree, directory.path().join("bundle.asar.unpacked")).unwrap();
+		let read = Archive::open(&archive_path).unwrap().read(&path).map(drop);
+		let refused = matches!(&read, Err(Error::Io(error)) if error
+			.get_ref()
+			.is_some_and(|source| source.is::<ProcessFileRefused>()));
+		assert!(refused, "{tree}: {read:?}");
+	}
+}
+
 #[test]
 fn byte_backed_unpacked_members_fail_recoverably() {
 	let bytes = fixture(json!({"external.txt": {"size": 1, "unpacked": true}}), b"");

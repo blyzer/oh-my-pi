@@ -15,7 +15,7 @@ use std::{
 };
 
 use bytes::Bytes;
-use omp_core::{Str, sf};
+use omp_core::{Str, process_files, sf};
 use omp_edit::store::file_hash;
 use omp_tool::FetchEffects;
 use omp_tools::{
@@ -38,8 +38,8 @@ use tokio::{task, time};
 use tokio_util::sync::CancellationToken;
 
 use super::{
-	docs::DocumentHost, tool_document::snapshot_text, tool_read_sources::ReadSourceAdapter,
-	tool_url::UrlResolver, workspace::WorkspaceHost,
+	docs::DocumentHost, read_guard::ReadGuard, tool_document::snapshot_text,
+	tool_read_sources::ReadSourceAdapter, tool_url::UrlResolver, workspace::WorkspaceHost,
 };
 
 const CANCELLED_REASON: &str = "workspace traversal future was dropped";
@@ -78,17 +78,18 @@ impl WorkspaceSearch for WorkspaceSearchAdapter {
 		unsplit: Option<SearchRoot>,
 	) -> impl Future<Output = Result<Vec<SearchRoot>, grep::Fault>> + Send + '_ {
 		let host = self.host.clone();
+		let guard = self.documents.read_guard();
 		async move {
 			let Some(mut unsplit) = unsplit.filter(|root| root.kind == SearchRootKind::Filesystem)
 			else {
 				return Ok(roots);
 			};
-			if resolve_literal_grep_target(&host, unsplit.original.as_str())?.is_some() {
+			if resolve_literal_grep_target(&host, &guard, unsplit.original.as_str())?.is_some() {
 				unsplit.path = unsplit.original.clone();
 				unsplit.ranges = Box::default();
 				return Ok(vec![unsplit]);
 			}
-			if resolve_literal_grep_target(&host, unsplit.path.as_str())?.is_some() {
+			if resolve_literal_grep_target(&host, &guard, unsplit.path.as_str())?.is_some() {
 				return Ok(vec![unsplit]);
 			}
 			Ok(roots)
@@ -100,6 +101,7 @@ impl WorkspaceSearch for WorkspaceSearchAdapter {
 		request: grep::SearchRequest,
 	) -> impl Future<Output = Result<SearchResult, grep::Fault>> + Send + '_ {
 		let host = self.host.clone();
+		let guard = self.documents.read_guard();
 		let read_sources = self.read_sources.clone();
 		let resolvers = sync::Arc::clone(&self.resolvers);
 		let site_extractors = self.site_extractors;
@@ -115,6 +117,7 @@ impl WorkspaceSearch for WorkspaceSearchAdapter {
 				.unwrap_or_else(Instant::now);
 			let external = materialize_external_roots(
 				&host,
+				&guard,
 				&read_sources,
 				&resolvers,
 				&request,
@@ -124,7 +127,7 @@ impl WorkspaceSearch for WorkspaceSearchAdapter {
 			)
 			.await?;
 			let operation = task::spawn_blocking(move || {
-				search_blocking(&host, request, external, deadline, &cancel, blocking_cancel)
+				search_blocking(&host, &guard, request, external, deadline, &cancel, blocking_cancel)
 			});
 			let result = operation.await.map_err(grep_task_failed)?;
 			drop(cancel_on_drop);
@@ -173,9 +176,11 @@ impl WorkspaceSearch for WorkspaceSearchAdapter {
 		cancellation: CancellationToken,
 	) -> impl Future<Output = Result<WalkResult, glob::Fault>> + Send + '_ {
 		let host = self.host.clone();
+		let guard = self.documents.read_guard();
 		async move {
 			let cancel_on_drop = CancelOnDrop(cancellation.clone());
-			let operation = task::spawn_blocking(move || glob_blocking(&host, request, &cancellation));
+			let operation =
+				task::spawn_blocking(move || glob_blocking(&host, &guard, request, &cancellation));
 			let result = operation.await.map_err(glob_task_failed)?;
 			drop(cancel_on_drop);
 			result
@@ -189,11 +194,12 @@ impl WorkspaceSearch for WorkspaceSearchAdapter {
 	) -> impl Future<Output = Option<Result<WalkResult, glob::Fault>>> + Send + '_ {
 		let resolvers = sync::Arc::clone(&self.resolvers);
 		let host = self.host.clone();
+		let guard = self.documents.read_guard();
 		async move {
 			if !walks_resources(request.path.as_str()) {
 				return None;
 			}
-			Some(resource_glob(&resolvers, &host, request, &cancellation).await)
+			Some(resource_glob(&resolvers, &host, &guard, request, &cancellation).await)
 		}
 	}
 
@@ -292,6 +298,7 @@ fn walk_base(resource: &str) -> &str {
 async fn resource_glob(
 	resolvers: &ResolverTable<UrlResolver>,
 	host: &WorkspaceHost,
+	guard: &ReadGuard,
 	request: glob::WalkRequest,
 	cancellation: &CancellationToken,
 ) -> Result<WalkResult, glob::Fault> {
@@ -319,9 +326,10 @@ async fn resource_glob(
 				timeout_ms: duration_millis(remaining),
 			};
 			let local_host = host.clone();
+			let local_guard = guard.clone();
 			let local_cancellation = cancellation.clone();
 			let local = task::spawn_blocking(move || {
-				glob_blocking(&local_host, local_request, &local_cancellation)
+				glob_blocking(&local_host, &local_guard, local_request, &local_cancellation)
 			})
 			.await
 			.map_err(glob_task_failed)?;
@@ -475,6 +483,7 @@ struct ExternalMaterialization {
 
 async fn materialize_external_roots(
 	host: &WorkspaceHost,
+	guard: &ReadGuard,
 	sources: &ReadSourceAdapter,
 	resolvers: &ResolverTable<UrlResolver>,
 	request: &grep::SearchRequest,
@@ -486,7 +495,7 @@ async fn materialize_external_roots(
 	for (root_index, root) in request.roots.iter().enumerate() {
 		check_grep_cancel(cancel)?;
 		if root.original != root.path
-			&& resolve_literal_grep_target(host, root.original.as_str())?.is_some()
+			&& resolve_literal_grep_target(host, guard, root.original.as_str())?.is_some()
 		{
 			continue;
 		}
@@ -733,6 +742,7 @@ struct PendingSnapshot {
 
 fn search_blocking(
 	host: &WorkspaceHost,
+	guard: &ReadGuard,
 	request: grep::SearchRequest,
 	mut external: ExternalMaterialization,
 	deadline: Instant,
@@ -746,7 +756,7 @@ fn search_blocking(
 		let literal_original = if root.original == root.path {
 			None
 		} else {
-			resolve_literal_grep_target(host, root.original.as_str())?
+			resolve_literal_grep_target(host, guard, root.original.as_str())?
 		};
 		if let Some(GrepTarget::Filesystem { path, glob, is_file, .. }) = literal_original {
 			targets.push(GrepTarget::Filesystem { root_index: u64::MAX, path, glob, is_file });
@@ -763,25 +773,27 @@ fn search_blocking(
 						.map(GrepTarget::Memory),
 				);
 			},
-			SearchRootKind::Filesystem => match resolve_grep_target(host, root.path.as_str())? {
-				Some(GrepTarget::Filesystem { path, glob, is_file, .. }) => {
-					if !root.ranges.is_empty() && !is_file {
-						return Err(grep::Fault::InvalidSelector {
-							message: Str::from(format!(
-								"Line-range selector requires a single file: {} is a directory",
-								root.original
-							)),
+			SearchRootKind::Filesystem => {
+				match resolve_grep_target(host, guard, root.path.as_str())? {
+					Some(GrepTarget::Filesystem { path, glob, is_file, .. }) => {
+						if !root.ranges.is_empty() && !is_file {
+							return Err(grep::Fault::InvalidSelector {
+								message: Str::from(format!(
+									"Line-range selector requires a single file: {} is a directory",
+									root.original
+								)),
+							});
+						}
+						targets.push(GrepTarget::Filesystem {
+							root_index: u64::try_from(root_index).unwrap_or(u64::MAX),
+							path,
+							glob,
+							is_file,
 						});
-					}
-					targets.push(GrepTarget::Filesystem {
-						root_index: u64::try_from(root_index).unwrap_or(u64::MAX),
-						path,
-						glob,
-						is_file,
-					});
-				},
-				Some(GrepTarget::Memory(_)) => unreachable!("filesystem resolver returned memory"),
-				None => missing_paths.push(root.original.clone()),
+					},
+					Some(GrepTarget::Memory(_)) => unreachable!("filesystem resolver returned memory"),
+					None => missing_paths.push(root.original.clone()),
+				}
 			},
 		}
 	}
@@ -862,6 +874,11 @@ fn search_blocking(
 		skipped_oversized = skipped_oversized.saturating_add(native.skipped_oversized);
 		limit_reached |= native.limit_reached;
 
+		// A walk from above a closed directory finds what lies in it.
+		let below = match target {
+			GrepTarget::Filesystem { path, .. } => guard.below(path),
+			GrepTarget::Memory(_) => ReadGuard::default(),
+		};
 		for matched in native.matches {
 			check_grep_cancel(cancel)?;
 			let context_before: Vec<_> = matched
@@ -882,6 +899,9 @@ fn search_blocking(
 						path.join(matched.path.as_str())
 					};
 					let canonical = fs::canonicalize(&source_path).unwrap_or(source_path);
+					if below.holds(&canonical) {
+						continue;
+					}
 					let source_key = Str::from(canonical.to_string_lossy().into_owned());
 					pending_snapshots
 						.entry(source_key.clone())
@@ -946,10 +966,13 @@ fn search_blocking(
 
 fn resolve_literal_grep_target(
 	host: &WorkspaceHost,
+	guard: &ReadGuard,
 	input: &str,
 ) -> Result<Option<GrepTarget>, grep::Fault> {
 	let input = normalize_input(input);
 	let literal = resolve_input_path(host.root(), &input);
+	omp_walker::refuse_process_path(&literal).map_err(grep_workspace_message)?;
+	guard.admit(&literal).map_err(grep_workspace_message)?;
 	let metadata = match fs::metadata(&literal) {
 		Ok(metadata) => metadata,
 		Err(error) if is_missing(&error) => return Ok(None),
@@ -966,10 +989,13 @@ fn resolve_literal_grep_target(
 
 fn resolve_grep_target(
 	host: &WorkspaceHost,
+	guard: &ReadGuard,
 	input: &str,
 ) -> Result<Option<GrepTarget>, grep::Fault> {
 	let input = normalize_input(input);
 	let literal = resolve_input_path(host.root(), &input);
+	omp_walker::refuse_process_path(&literal).map_err(grep_workspace_message)?;
+	guard.admit(&literal).map_err(grep_workspace_message)?;
 	match fs::metadata(&literal) {
 		Ok(metadata) => {
 			let canonical = fs::canonicalize(&literal).map_err(grep_workspace_message)?;
@@ -987,6 +1013,8 @@ fn resolve_grep_target(
 		return Ok(None);
 	};
 	let base = resolve_input_path(host.root(), &parsed.base);
+	omp_walker::refuse_process_path(&base).map_err(grep_workspace_message)?;
+	guard.admit(&base).map_err(grep_workspace_message)?;
 	let metadata = match fs::metadata(&base) {
 		Ok(metadata) => metadata,
 		Err(error) if is_missing(&error) => return Ok(None),
@@ -1009,7 +1037,7 @@ fn prepare_grep_snapshot(source_key: Str, path: &Path) -> Option<SearchSnapshot>
 	if metadata.len() > SNAPSHOT_MAX_BYTES {
 		return None;
 	}
-	let bytes = Bytes::from(fs::read(path).ok()?);
+	let bytes = Bytes::from(process_files::read(path).ok()?);
 	let text = snapshot_text(&bytes)?;
 	let revision = Bytes::from(file_hash(&text));
 	Some(SearchSnapshot { source_key, revision, bytes })
@@ -1031,7 +1059,7 @@ fn map_native_grep_fault(error: omp_grep::GrepError) -> grep::Fault {
 		omp_grep::GrepError::InvalidGlob { cause } | omp_grep::GrepError::Search { cause } => {
 			grep::Fault::Workspace { message: crate::fault(cause) }
 		},
-		omp_grep::GrepError::Walk { fault: message } => grep::Fault::Workspace { message },
+		omp_grep::GrepError::Walk { source } => grep_workspace_message(source),
 	}
 }
 fn strip_regex_error_prefix(message: &str) -> &str {
@@ -1110,6 +1138,7 @@ fn parse_find_pattern(input: &str) -> FindPattern {
 
 fn glob_blocking(
 	host: &WorkspaceHost,
+	guard: &ReadGuard,
 	request: glob::WalkRequest,
 	cancel: &CancellationToken,
 ) -> Result<WalkResult, glob::Fault> {
@@ -1125,6 +1154,8 @@ fn glob_blocking(
 			return Err(glob::Fault::RootSearch);
 		}
 		let literal_path = resolve_input_path(host.root(), &input);
+		omp_walker::refuse_process_path(&literal_path).map_err(glob_workspace_message)?;
+		guard.admit(&literal_path).map_err(glob_workspace_message)?;
 		let (parsed, metadata, target_path) = match fs::metadata(&literal_path) {
 			Ok(metadata) => (
 				FindPattern { base: input.clone(), pattern: "**/*".to_owned(), has_glob: false },
@@ -1137,6 +1168,8 @@ fn glob_blocking(
 					return Err(glob::Fault::RootSearch);
 				}
 				let target_path = resolve_input_path(host.root(), &parsed.base);
+				omp_walker::refuse_process_path(&target_path).map_err(glob_workspace_message)?;
+				guard.admit(&target_path).map_err(glob_workspace_message)?;
 				match fs::metadata(&target_path) {
 					Ok(metadata) => (parsed, metadata, target_path),
 					Err(error) if is_missing(&error) => {
@@ -1217,6 +1250,7 @@ fn glob_blocking(
 		let outcome = walk_glob_target(
 			host.root(),
 			&target.canonical,
+			&guard.below(&target.canonical),
 			target.visible_root.as_deref(),
 			&walk,
 			request.limit,
@@ -1279,9 +1313,14 @@ impl WalkStop {
 	}
 }
 
+#[allow(
+	clippy::too_many_arguments,
+	reason = "walk inputs remain explicit at the authority boundary"
+)]
 fn walk_glob_target(
 	workspace_root: &Path,
 	canonical_root: &Path,
+	below: &ReadGuard,
 	visible_root: Option<&Path>,
 	request: &WalkRequest,
 	limit: u64,
@@ -1301,6 +1340,9 @@ fn walk_glob_target(
 			}
 		},
 		|entry| {
+			if below.holds(&entry.absolute_path) {
+				return Ok(WalkDecision::Include);
+			}
 			let mut path =
 				glob_display_path(workspace_root, canonical_root, visible_root, &entry.absolute_path)
 					.map_err(WalkStop::workspace)?;
@@ -1628,6 +1670,76 @@ mod tests {
 		vault::{VaultPaths, VaultService},
 	};
 
+	#[test]
+	fn native_grep_walk_fault_renders_only_the_structured_cause() {
+		let source = omp_grep::WalkFailure::Scan {
+			path:   PathBuf::from("workspace/subdir"),
+			step:   Some("read directory"),
+			source: Some(io::Error::other("scan denied")),
+		};
+		let grep::Fault::Workspace { message } =
+			map_native_grep_fault(omp_grep::GrepError::Walk { source })
+		else {
+			panic!("expected workspace fault");
+		};
+		assert_eq!(
+			message.as_str(),
+			"native directory scan failed for workspace/subdir: read directory: scan denied"
+		);
+	}
+
+	#[test]
+	fn native_grep_boxed_faults_keep_cause_only_display() {
+		for error in [
+			omp_grep::GrepError::InvalidGlob {
+				cause: Box::new(io::Error::other("invalid glob cause")),
+			},
+			omp_grep::GrepError::Search { cause: Box::new(io::Error::other("search cause")) },
+		] {
+			let expected = match &error {
+				omp_grep::GrepError::InvalidGlob { cause } | omp_grep::GrepError::Search { cause } => {
+					cause.to_string()
+				},
+				_ => unreachable!(),
+			};
+			let grep::Fault::Workspace { message } = map_native_grep_fault(error) else {
+				panic!("expected workspace fault");
+			};
+			assert_eq!(message.as_str(), expected);
+		}
+		assert!(matches!(
+			map_native_grep_fault(omp_grep::GrepError::Timeout { timeout_ms: 0 }),
+			grep::Fault::TimedOut
+		));
+		assert!(matches!(
+			map_native_grep_fault(omp_grep::GrepError::Cancelled),
+			grep::Fault::Cancelled { .. }
+		));
+	}
+
+	#[test]
+	fn walk_stop_workspace_exposes_io_source_without_changing_display() {
+		use std::error::Error as _;
+
+		let io = io::Error::from_raw_os_error(13);
+		let expected = io.to_string();
+		let error = WalkStop::workspace(io);
+		assert_eq!(error.to_string(), expected);
+		let source = error.source().unwrap().downcast_ref::<io::Error>().unwrap();
+		assert_eq!(source.raw_os_error(), Some(13));
+		let outer = WalkError::Interrupted(error);
+		let source = outer.source().unwrap().downcast_ref::<WalkStop>().unwrap();
+		assert_eq!(
+			source
+				.source()
+				.unwrap()
+				.downcast_ref::<io::Error>()
+				.unwrap()
+				.raw_os_error(),
+			Some(13)
+		);
+	}
+
 	async fn connected_search_adapter(root: &Path) -> WorkspaceSearchAdapter {
 		let config = ServerConfig::new(root).expect("docserver config");
 		let environment = Environment::new(config).expect("document authority");
@@ -1844,6 +1956,7 @@ mod tests {
 		let result = resource_glob(
 			&resolvers,
 			&host,
+			&ReadGuard::default(),
 			glob::WalkRequest {
 				path:       Str::new_static("vault://reports/**/*.json"),
 				hidden:     true,
@@ -1863,6 +1976,7 @@ mod tests {
 		let mixed = resource_glob(
 			&resolvers,
 			&host,
+			&ReadGuard::default(),
 			glob::WalkRequest {
 				path:       Str::new_static("local/**/*.json; vault://reports/**/*.json"),
 				hidden:     true,
@@ -1909,6 +2023,7 @@ mod tests {
 
 		let literal_match = glob_blocking(
 			&host,
+			&ReadGuard::default(),
 			glob::WalkRequest {
 				path:       sf!("route[id].rs"),
 				hidden:     true,
@@ -1934,6 +2049,7 @@ mod tests {
 
 		let respected = glob_blocking(
 			&host,
+			&ReadGuard::default(),
 			glob::WalkRequest {
 				path:       sf!("**/*.rs"),
 				hidden:     true,
@@ -1955,6 +2071,7 @@ mod tests {
 
 		let ignored_disabled = glob_blocking(
 			&host,
+			&ReadGuard::default(),
 			glob::WalkRequest {
 				path:       sf!("**/*.rs"),
 				hidden:     false,
@@ -2001,6 +2118,7 @@ mod tests {
 
 		let result = glob_blocking(
 			&host,
+			&ReadGuard::default(),
 			glob::WalkRequest {
 				path:       sf!("one/**/*.rs; missing/**/*.rs; two/**/*.rs"),
 				hidden:     true,
@@ -2023,6 +2141,7 @@ mod tests {
 
 		let timed_out = glob_blocking(
 			&host,
+			&ReadGuard::default(),
 			glob::WalkRequest {
 				path:       sf!("one/**/*.rs"),
 				hidden:     true,
@@ -2041,6 +2160,7 @@ mod tests {
 		assert!(matches!(
 			glob_blocking(
 				&host,
+				&ReadGuard::default(),
 				glob::WalkRequest {
 					path:       sf!("one/**/*.rs"),
 					hidden:     true,
@@ -2092,9 +2212,13 @@ mod tests {
 		fs::create_dir(&workspace).expect("workspace directory");
 		fs::write(&external, "alpha\nneedle\nomega\n").expect("external file");
 		let host = WorkspaceHost::open(&workspace).expect("workspace host");
-		let target = resolve_grep_target(&host, external.to_str().expect("UTF-8 external path"))
-			.expect("resolve target")
-			.expect("external target");
+		let target = resolve_grep_target(
+			&host,
+			&ReadGuard::default(),
+			external.to_str().expect("UTF-8 external path"),
+		)
+		.expect("resolve target")
+		.expect("external target");
 		let GrepTarget::Filesystem { path, .. } = target else {
 			panic!("external file resolved to memory");
 		};
@@ -2124,6 +2248,7 @@ mod tests {
 		let host = WorkspaceHost::open(&workspace).expect("workspace host");
 		let result = glob_blocking(
 			&host,
+			&ReadGuard::default(),
 			glob::WalkRequest {
 				path:       Str::from(format!("{}/**/*.rs", external.to_string_lossy())),
 				hidden:     true,
@@ -2611,6 +2736,7 @@ mod tests {
 		assert_eq!(
 			glob_blocking(
 				&host,
+				&ReadGuard::default(),
 				glob::WalkRequest {
 					path:       sf!("."),
 					hidden:     true,
@@ -2625,6 +2751,7 @@ mod tests {
 
 		let timed_out = glob_blocking(
 			&host,
+			&ReadGuard::default(),
 			glob::WalkRequest {
 				path:       sf!("."),
 				hidden:     true,

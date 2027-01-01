@@ -48,7 +48,7 @@ use omp_collab::{
 	presence::{CollabRole as RuntimeCollabRole, ConnectionState, PresenceFacts},
 };
 use omp_con::{Ctx, Severity};
-use omp_core::{Str, Ulid};
+use omp_core::{Str, Ulid, process_files};
 use omp_dom::{Event, Handle, KnownTag, NodeSpec, Op, PropId, PropKey, Tag, Txn, Value};
 use omp_driver::{
 	collab::admission::{GuestAction, GuestAgentCommand},
@@ -3264,9 +3264,20 @@ impl<C: omp_agent::Inference> Controller<C> {
 				("todo.rm", found.iter().map(|handle| Op::Rm(*handle)).collect(), "Removed".to_owned())
 			},
 			TodoOp::Import(path) => {
-				let path =
-					path.map_or_else(|| PathBuf::from("TODO.md"), |path| PathBuf::from(path.as_str()));
-				let text = fs::read_to_string(&path).map_err(TodoFailure::Io)?;
+				// Only the default path is one the user did not type.
+				let (path, text) = match path {
+					Some(path) => {
+						let path = PathBuf::from(path.as_str());
+						let text = fs::read_to_string(&path);
+						(path, text)
+					},
+					None => {
+						let path = PathBuf::from("TODO.md");
+						let text = process_files::read_to_string(&path);
+						(path, text)
+					},
+				};
+				let text = text.map_err(TodoFailure::Io)?;
 				let mut ops = items
 					.iter()
 					.map(|(handle, ..)| Op::Rm(*handle))
@@ -3453,7 +3464,7 @@ fn remove_session_local_tree(journal: &Path) {
 
 fn copy_private_file(source: &Path, destination: &Path) -> io::Result<()> {
 	let result = (|| {
-		let mut source = fs::File::open(source)?;
+		let mut source = process_files::open_file(source)?;
 		let mut destination = OpenOptions::new()
 			.write(true)
 			.create_new(true)

@@ -9,7 +9,7 @@ use std::{
 	time::{Duration, Instant},
 };
 
-use omp_core::Str;
+use omp_core::{Str, process_files};
 
 use super::{MCP_CONFIG_SCHEMA_URL, McpConfigFile, McpServerConfig};
 
@@ -246,7 +246,7 @@ fn validate_file(path: &Path, file: &McpConfigFile) -> Result<(), ConfigStoreErr
 }
 
 fn read_file(path: &Path) -> Result<McpConfigFile, ConfigStoreError> {
-	let bytes = match fs::read(path) {
+	let bytes = match process_files::read(path) {
 		Ok(bytes) => bytes,
 		Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(McpConfigFile::default()),
 		Err(source) => return Err(ConfigStoreError::Io { path: path.to_path_buf(), source }),
@@ -481,6 +481,19 @@ mod tests {
 			oauth:             None,
 			protocol_versions: Vec::new(),
 		}
+	}
+
+	#[cfg(target_os = "linux")]
+	#[test]
+	fn a_config_that_links_to_a_process_file_is_refused() {
+		let directory = tempfile::tempdir().expect("directory");
+		let path = directory.path().join("mcp.json");
+		std::os::unix::fs::symlink("/proc/self/environ", &path).expect("process link");
+		let kind = match read_file(&path) {
+			Err(ConfigStoreError::Io { source, .. }) => Some(source.kind()),
+			_ => None,
+		};
+		assert_eq!(kind, Some(io::ErrorKind::PermissionDenied));
 	}
 
 	#[test]

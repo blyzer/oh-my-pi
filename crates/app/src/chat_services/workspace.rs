@@ -8,7 +8,7 @@ use std::{
 };
 
 use omp_chat::overlays::services::{ServiceError, ServiceResult, WorktreeInfo};
-use omp_core::{Str, sf};
+use omp_core::{Str, process_files, sf};
 
 use super::ServiceState;
 
@@ -84,7 +84,7 @@ fn create_worktree_at(cwd: &Path, base: &Path, branch: &str) -> ServiceResult<Wo
 			if let Some(parent) = to.parent() {
 				let _ = fs::create_dir_all(parent);
 			}
-			let _ = fs::copy(&from, &to);
+			let _ = process_files::copy(&from, &to);
 		}
 	}
 	let path = fs::canonicalize(&path).unwrap_or(path);
@@ -154,6 +154,41 @@ mod tests {
 		assert!(validate_branch("a..b").is_err());
 		assert!(validate_branch("has space").is_err());
 		assert!(validate_branch("star*").is_err());
+	}
+
+	/// Untracked files are copied with links followed, so an untracked link
+	/// into a process would become a plain file holding its environment.
+	#[cfg(target_os = "linux")]
+	#[test]
+	fn worktree_leaves_out_a_link_to_a_process_environment() {
+		use std::process::Stdio;
+
+		let mut child = Command::new("/bin/sh")
+			.args(["-c", "read line"])
+			.env_clear()
+			.env("OMP_READ_HOLE", "marker")
+			.stdin(Stdio::piped())
+			.spawn()
+			.unwrap();
+		let temp = tempfile::tempdir().expect("tempdir");
+		let root = temp.path().join("repo");
+		fs::create_dir_all(&root).unwrap();
+		let run = |args: &[&str]| omp_vcs::testing::run(&root, args);
+		run(&["init", "-q", "-b", "main"]);
+		run(&["config", "user.email", "t@example.com"]);
+		run(&["config", "user.name", "t"]);
+		run(&["commit", "-q", "--allow-empty", "-m", "init"]);
+		fs::write(root.join("new.txt"), "untracked\n").unwrap();
+		let environment = format!("/proc/{}/environ", child.id());
+		std::os::unix::fs::symlink(environment, root.join("leak.txt")).unwrap();
+
+		let worktree = create_worktree_at(&root, &temp.path().join("wts"), "wt/leak");
+		let _ = child.kill();
+		let _ = child.wait();
+
+		let worktree = worktree.expect("worktree");
+		assert!(worktree.path.join("new.txt").is_file());
+		assert!(!worktree.path.join("leak.txt").exists());
 	}
 
 	#[test]

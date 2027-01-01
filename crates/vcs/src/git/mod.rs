@@ -13,6 +13,7 @@ mod diff;
 mod mutate;
 mod open;
 mod patch;
+mod private;
 mod read;
 use std::{
 	path::{Path, PathBuf},
@@ -21,10 +22,11 @@ use std::{
 
 pub use cli::{
 	COMMAND_TIMEOUT, CREDENTIAL_TIMEOUT, HelperCredential, NETWORK_TIMEOUT, OUTPUT_LIMIT_BYTES,
-	SYNC_TIMEOUT, clone, credential_fill,
+	SYNC_TIMEOUT, clone, credential_fill, run_sync,
 };
 pub use mutate::detach_git_dir;
 pub use patch::{join_patches, validate_hunk_selections};
+pub use private::{PrivateError, PrivateRepo};
 
 use crate::{
 	error::{Error, Result},

@@ -11,7 +11,7 @@ use std::{
 	time::Duration,
 };
 
-use omp_core::{Str, Ulid};
+use omp_core::{Str, Ulid, process_files};
 use omp_journal::{
 	Journal, JournalError,
 	blob::{BlobStore, Error as BlobError},
@@ -305,7 +305,7 @@ fn lock_owner(root: &Path) -> Result<File, ConsultError> {
 }
 
 fn copy_into(root: &ConsultRoot, source: &ConsultSource) -> Result<(), ConsultError> {
-	let mut input = File::open(&source.path)?;
+	let mut input = process_files::open_file(&source.path)?;
 	let mut output = OpenOptions::new()
 		.write(true)
 		.create_new(true)

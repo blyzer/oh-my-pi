@@ -5,7 +5,7 @@ use std::{
 	process,
 	sync::{
 		Arc, OnceLock,
-		atomic::{AtomicU64, Ordering},
+		atomic::{AtomicBool, AtomicU64, Ordering},
 	},
 	time::Duration,
 };
@@ -14,16 +14,16 @@ use async_trait::async_trait;
 use bytes::Bytes;
 use futures::StreamExt as _;
 use im::OrdSet;
-use omp_contract::eval_bridge::ParentRegistry;
 pub use omp_contract::eval_bridge::{
 	BridgeHost, BridgeHostError, BridgeProgressSink, EvalSessionConfig, NoopBridgeProgress,
 	ParentBindingLease, ParentSessionHost,
 };
+use omp_contract::{CallRules, eval_bridge::ParentRegistry};
 use omp_core::{ExposeSecret as _, SecretString, Str, Ulid, sf};
 use omp_proto::toolhost::v1::PreludeParamKind;
 use omp_tool::{
 	CapsBase, Diag, DiagEnvelope, ErasedEv, ErasedOutcome, IncomingParams, ModelClass, Part,
-	PromptCaps, Registry, ToolIdentity, ToolRestrictions, ToolRoute,
+	PromptCaps, Registry, Rev, ToolIdentity, ToolRestrictions, ToolRoute,
 };
 use omp_tools::eval::{RuntimeSnapshot, idle_timeout::TimeoutHandle, kernel::NamespaceInstaller};
 use parking_lot::Mutex;
@@ -38,9 +38,11 @@ use thiserror::Error;
 use tokio::{runtime::Handle, time};
 use tokio_util::sync::CancellationToken;
 
-use super::PYTHON_PRELUDE;
+use super::{PYTHON_PRELUDE, agent_start::AgentStart};
 use crate::admission::ApprovalPolicy;
 
+/// The tool whose hooks also judge the agents a cell starts.
+const TASK: &str = "task";
 const COMPLETION: &str = "__completion__";
 const AGENT: &str = "__agent__";
 const WORKPOOL: &str = "__workpool__";
@@ -827,32 +829,32 @@ impl RegistryBridgeHost {
 	pub(crate) const fn new(registry: Arc<Registry>) -> Self {
 		Self { registry }
 	}
-}
 
-#[async_trait]
-impl BridgeHost for RegistryBridgeHost {
-	async fn call(
+	/// Runs exactly the revision that `identity` names, also when another
+	/// claimant wins its name.
+	async fn run(
 		&self,
-		name: &str,
+		identity: &ToolIdentity,
 		mut args: Value,
 		progress: &dyn BridgeProgressSink,
 	) -> Result<Value, BridgeHostError> {
-		let Some((live_name, revision)) = self.registry.live_identity(name) else {
-			return Err(BridgeHostError::message(format!("Unknown tool from py runtime: {name}")));
-		};
+		let name = &identity.name;
+		let tool = self
+			.registry
+			.claimed(identity)
+			.ok_or_else(|| unknown_tool(name))?;
 		// Owner decision 2026-12-11 (ADR 0058 C1 P1-5): a list-only entry (the
 		// config device) is listed but never invoked from Eval.
-		if self.registry.list_only(name).map_err(registry_error)? {
+		if tool.list_only() {
 			return Err(BridgeHostError::message(format!(
 				"Device tool from py runtime is list-only from Eval and cannot be invoked: {name}"
 			)));
 		}
-		if !matches!(self.registry.route(name).map_err(registry_error)?, ToolRoute::Native) {
+		if !matches!(tool.route(), ToolRoute::Native) {
 			return Err(BridgeHostError::message(format!(
 				"Tool from py runtime is not available through the native eval bridge: {name}"
 			)));
 		}
-		let identity = ToolIdentity { name: live_name.clone(), rev: revision.clone() };
 		if let Some(object) = args.as_object_mut() {
 			object.remove("i");
 		}
@@ -865,7 +867,7 @@ impl BridgeHost for RegistryBridgeHost {
 		feed
 			.args_committed(Str::from(raw))
 			.map_err(BridgeHostError::caused)?;
-		let mut events = self.registry.invoke(name, params).map_err(registry_error)?;
+		let mut events = tool.invoke(params).map_err(registry_error)?;
 		let mut diags = Vec::<Diag>::new();
 		while let Some(event) = events.next().await {
 			match event.map_err(registry_error)? {
@@ -890,7 +892,7 @@ impl BridgeHost for RegistryBridgeHost {
 					let projected = self
 						.registry
 						.project_verdict(
-							&identity,
+							identity,
 							&verdict,
 							false,
 							&PromptCaps::for_tool(
@@ -921,6 +923,26 @@ impl BridgeHost for RegistryBridgeHost {
 	}
 }
 
+fn unknown_tool(name: &str) -> BridgeHostError {
+	BridgeHostError::message(format!("Unknown tool from py runtime: {name}"))
+}
+
+#[async_trait]
+impl BridgeHost for RegistryBridgeHost {
+	async fn call(
+		&self,
+		name: &str,
+		args: Value,
+		progress: &dyn BridgeProgressSink,
+	) -> Result<Value, BridgeHostError> {
+		let Some((name, rev)) = self.registry.live_identity(name) else {
+			return Err(unknown_tool(name));
+		};
+		let identity = ToolIdentity { name: name.clone(), rev: rev.clone() };
+		self.run(&identity, args, progress).await
+	}
+}
+
 fn attach_diags(mut value: Value, diags: Vec<Diag>) -> Result<Value, BridgeHostError> {
 	if diags.is_empty() {
 		return Ok(value);
@@ -945,6 +967,20 @@ fn runtime_snapshot(config: &EvalSessionConfig) -> RuntimeSnapshot {
 	}
 }
 
+/// The rules for the calls of one cell ([`SessionBridgeHost::admit_nested`]),
+/// whatever helper makes them.
+struct CellRules<'a> {
+	host:         &'a SessionBridgeHost,
+	/// The roster of the invocation that started the cell.
+	restrictions: Option<&'a ToolRestrictions>,
+}
+
+impl CallRules<BridgeHostError> for CellRules<'_> {
+	fn check(&self, tool: &str, args: &Value) -> Result<(), BridgeHostError> {
+		self.host.admit_nested(tool, args, self.restrictions)
+	}
+}
+
 #[derive(Clone)]
 struct RuntimeLease {
 	binding_owner: Str,
@@ -964,7 +1000,14 @@ pub struct SessionBridgeHost {
 	approval:          OnceLock<Arc<BTreeMap<Str, ApprovalPolicy>>>,
 	prelude:           OnceLock<(Arc<PreludeTable>, Arc<dyn PreludeInvoker>)>,
 	parents:           ParentRegistry,
+	/// A session was bound to this bridge. Its hooks judge nested calls, so a
+	/// call without a live session is refused from then on.
+	owned:             AtomicBool,
 	runtime_snapshots: Mutex<BTreeMap<(Str, Bytes), RuntimeLease>>,
+}
+
+fn revoked() -> BridgeHostError {
+	BridgeHostError::message("eval bridge parent lease was revoked")
 }
 
 impl SessionBridgeHost {
@@ -974,6 +1017,7 @@ impl SessionBridgeHost {
 			approval:          OnceLock::new(),
 			prelude:           OnceLock::new(),
 			parents:           ParentRegistry::new(),
+			owned:             AtomicBool::new(false),
 			runtime_snapshots: Mutex::new(BTreeMap::new()),
 		}
 	}
@@ -1025,22 +1069,95 @@ impl SessionBridgeHost {
 		Ok(())
 	}
 
-	/// Runs one admitted nested call against the bound native registry.
+	/// Runs one nested call against the bound native registry, if it may run.
+	///
+	/// The session that owns the cell decides ([`ParentSessionHost`]): this
+	/// environment's rules first, then the session's mandatory hooks. A bare
+	/// in-process bridge, to which no session was ever bound, has only the
+	/// rules.
 	async fn call_native(
 		&self,
 		name: &str,
-		args: Value,
+		mut args: Value,
+		lease: Option<&RuntimeLease>,
 		restrictions: Option<&ToolRestrictions>,
 		progress: &dyn BridgeProgressSink,
 	) -> Result<Value, BridgeHostError> {
-		self.admit_nested(name, &args, restrictions)?;
 		let registry = self
 			.registry
 			.get()
 			.ok_or_else(|| BridgeHostError::message("eval bridge registry is not bound"))?;
+		// The prelude's own marker is not an argument of the tool: the hooks see
+		// what the tool gets.
+		if let Some(object) = args.as_object_mut() {
+			object.remove("i");
+		}
+		// An unknown name reaches no hook and no tool.
+		let identity = registry
+			.live_identity(name)
+			.map(|(name, rev)| ToolIdentity { name: name.clone(), rev: rev.clone() });
+		let (identity, args) = match (lease, identity) {
+			(Some(lease), Some(identity)) => {
+				let (identity, args) = lease
+					.parent
+					.authorize_call(identity, args, &CellRules { host: self, restrictions })
+					.await?;
+				// The session can have ended while its hooks ran.
+				self.check_lease(lease)?;
+				(identity, args)
+			},
+			(None, _) if self.owned.load(Ordering::Acquire) => return Err(revoked()),
+			(_, identity) => {
+				// The rules know a tool by its bare name.
+				let known = identity
+					.as_ref()
+					.map_or(name, |identity| identity.name.as_str());
+				self.admit_nested(known, &args, restrictions)?;
+				(identity.ok_or_else(|| unknown_tool(name))?, args)
+			},
+		};
+		// The name alone would select its winning claimant, which can be another
+		// one than the hooks judged.
 		RegistryBridgeHost::new(Arc::clone(registry))
-			.call(name, args, progress)
+			.run(&identity, args, progress)
 			.await
+	}
+
+	fn check_lease(&self, lease: &RuntimeLease) -> Result<(), BridgeHostError> {
+		self
+			.parents
+			.generation_matches(lease.binding_owner.as_str(), lease.generation)
+			.then_some(())
+			.ok_or_else(revoked)
+	}
+
+	/// Holds agents that a cell starts without the `task` tool to the rules and
+	/// the hooks for that tool, with the arguments of that tool
+	/// ([`AgentStart`]). The host's own spawn policy still applies.
+	async fn judge_spawn(
+		&self,
+		lease: &RuntimeLease,
+		start: AgentStart,
+		args: Value,
+		restrictions: Option<&ToolRestrictions>,
+	) -> Result<Value, BridgeHostError> {
+		let task = ToolIdentity {
+			name: Str::new_static(TASK),
+			rev:  self
+				.registry
+				.get()
+				.and_then(|registry| registry.live_identity(TASK))
+				.map_or(Rev { family: Str::default(), n: 0 }, |(_, rev)| rev.clone()),
+		};
+		let (judged, args) = lease
+			.parent
+			.authorize_call(task, args, &CellRules { host: self, restrictions })
+			.await?;
+		self.check_lease(lease)?;
+		if judged.name != TASK {
+			return Err(BridgeHostError::message("a hook replaced an agent start with another tool"));
+		}
+		start.into_args(args)
 	}
 
 	pub(crate) fn bind_prelude(
@@ -1064,7 +1181,9 @@ impl SessionBridgeHost {
 		owner: Str,
 		parent: Arc<dyn ParentSessionHost>,
 	) -> Result<ParentBindingLease, BridgeHostError> {
-		self.parents.bind(owner, parent)
+		let lease = self.parents.bind(owner, parent)?;
+		self.owned.store(true, Ordering::Release);
+		Ok(lease)
 	}
 
 	fn parent_for(
@@ -1202,8 +1321,8 @@ impl SessionBridgeHost {
 			.runtime_snapshots
 			.lock()
 			.get(&(Str::new(owner), session.clone()))
-			.map(|lease| (lease.binding_owner.clone(), lease.generation, Arc::clone(&lease.parent)));
-		let Some((binding_owner, generation, parent)) = lease else {
+			.cloned();
+		let Some(lease) = lease else {
 			// Bare in-process sessions carry no parent lease: registry-backed
 			// native tools stay available while parent-scoped helpers fail with
 			// their typed absence below.
@@ -1212,36 +1331,49 @@ impl SessionBridgeHost {
 					"eval bridge parent session is not bound for this owner",
 				));
 			}
-			return self.call_native(name, args, restrictions, progress).await;
+			return self
+				.call_native(name, args, None, restrictions, progress)
+				.await;
 		};
-		if !self
-			.parents
-			.generation_matches(binding_owner.as_str(), generation)
-		{
-			return Err(BridgeHostError::message("eval bridge parent lease was revoked"));
-		}
+		self.check_lease(&lease)?;
 		self
-			.call_with_parent(parent, name, args, restrictions, progress)
+			.call_with_parent(&lease, name, args, restrictions, progress)
 			.await
 	}
 
 	async fn call_with_parent(
 		&self,
-		parent: Arc<dyn ParentSessionHost>,
+		lease: &RuntimeLease,
 		name: &str,
 		args: Value,
 		restrictions: Option<&ToolRestrictions>,
 		progress: &dyn BridgeProgressSink,
 	) -> Result<Value, BridgeHostError> {
+		let parent = &lease.parent;
 		match name {
 			COMPLETION => parent.completion(args, progress).await,
-			AGENT => parent.agent(args, progress).await,
-			WORKPOOL => parent.workpool(args, progress).await,
+			AGENT => {
+				let (start, args) = AgentStart::agent(args)?;
+				let args = self.judge_spawn(lease, start, args, restrictions).await?;
+				parent.agent(args, progress).await
+			},
+			WORKPOOL => {
+				let (start, args) = AgentStart::workpool(args, parent.as_ref())?;
+				let args = match start {
+					Some(start) => self.judge_spawn(lease, start, args, restrictions).await?,
+					None => args,
+				};
+				parent.workpool(args, progress).await
+			},
 			CONCURRENCY => parent.concurrency(args).await,
 			BUDGET => parent.budget(args).await,
 			EVALGATE => parent.evalgate(args).await,
 			DYN => self.call_dyn(args),
-			_ => self.call_native(name, args, restrictions, progress).await,
+			_ => {
+				self
+					.call_native(name, args, Some(lease), restrictions, progress)
+					.await
+			},
 		}
 	}
 }
@@ -1271,9 +1403,10 @@ impl BridgeHost for SessionBridgeHost {
 		args: Value,
 		progress: &dyn BridgeProgressSink,
 	) -> Result<Value, BridgeHostError> {
-		let (_, _, parent) = self.parent_for("__unscoped_eval_bridge__")?;
+		let (binding_owner, generation, parent) = self.parent_for("__unscoped_eval_bridge__")?;
+		let lease = RuntimeLease { binding_owner, generation, parent };
 		self
-			.call_with_parent(parent, name, args, None, progress)
+			.call_with_parent(&lease, name, args, None, progress)
 			.await
 	}
 }
@@ -1579,6 +1712,7 @@ mod tests {
 
 	use async_stream::stream;
 	use futures::Stream;
+	use omp_contract::eval_bridge::WorkpoolTerms;
 	use omp_tool::{
 		Claims, Constraint, DiagKind, Effects, Ev, Precedence, Presentation, Rev, Tool, ToolSpec,
 		ToolTerminal, Unit,
@@ -1636,6 +1770,16 @@ mod tests {
 
 	#[async_trait]
 	impl ParentSessionHost for RecordingParent {
+		async fn authorize_call(
+			&self,
+			identity: omp_tool::ToolIdentity,
+			args: Value,
+			rules: &omp_contract::eval_bridge::NestedRules<'_>,
+		) -> Result<(omp_tool::ToolIdentity, Value), BridgeHostError> {
+			rules.check(identity.name.as_str(), &args)?;
+			Ok((identity, args))
+		}
+
 		fn eval_session_config(&self) -> Result<EvalSessionConfig, BridgeHostError> {
 			Ok(EvalSessionConfig {
 				cwd:              PathBuf::from("/runtime"),
@@ -2251,6 +2395,352 @@ mod tests {
 			.with_plan_file(sf!("local://PLAN.md"));
 		restrictions.set_available(names(&["read", "write", "bash"]));
 		restrictions
+	}
+
+	/// A parent with one pool, `p`, whose hooks refuse, rewrite or outlive a
+	/// call.
+	struct JudgingParent {
+		asked: Mutex<Vec<(Str, Value)>>,
+		judge: Box<
+			dyn Fn(ToolIdentity, Value) -> Result<(ToolIdentity, Value), BridgeHostError>
+				+ Send
+				+ Sync,
+		>,
+	}
+
+	#[async_trait]
+	impl ParentSessionHost for JudgingParent {
+		fn eval_session_config(&self) -> Result<EvalSessionConfig, BridgeHostError> {
+			Ok(EvalSessionConfig {
+				cwd:              PathBuf::from("/runtime"),
+				local_roots_json: None,
+			})
+		}
+
+		fn workpool_available(&self) -> bool {
+			true
+		}
+
+		fn workpool_terms(&self, name: &str) -> Option<WorkpoolTerms> {
+			(name == "p")
+				.then(|| WorkpoolTerms { agent: sf!("scout"), context: Some(sf!("shared")) })
+		}
+
+		async fn authorize_call(
+			&self,
+			identity: ToolIdentity,
+			args: Value,
+			rules: &omp_contract::eval_bridge::NestedRules<'_>,
+		) -> Result<(ToolIdentity, Value), BridgeHostError> {
+			rules.check(identity.name.as_str(), &args)?;
+			self
+				.asked
+				.lock()
+				.push((identity.name.clone(), args.clone()));
+			(self.judge)(identity, args)
+		}
+
+		async fn completion(
+			&self,
+			_args: Value,
+			_progress: &dyn BridgeProgressSink,
+		) -> Result<Value, BridgeHostError> {
+			Ok(json!("completed"))
+		}
+
+		async fn agent(
+			&self,
+			_args: Value,
+			_progress: &dyn BridgeProgressSink,
+		) -> Result<Value, BridgeHostError> {
+			Ok(json!("started"))
+		}
+
+		async fn workpool(
+			&self,
+			_args: Value,
+			_progress: &dyn BridgeProgressSink,
+		) -> Result<Value, BridgeHostError> {
+			Ok(json!("started"))
+		}
+
+		async fn concurrency(&self, _args: Value) -> Result<Value, BridgeHostError> {
+			Ok(json!(1))
+		}
+
+		async fn budget(&self, _args: Value) -> Result<Value, BridgeHostError> {
+			Ok(json!(1))
+		}
+	}
+
+	fn refusing(identity: &ToolIdentity) -> BridgeHostError {
+		BridgeHostError::HookRefused { tool: identity.name.clone(), reason: sf!("no") }
+	}
+
+	#[tokio::test]
+	async fn a_session_judges_every_nested_call_and_every_agent_a_cell_starts() {
+		let host = restricted_host();
+		let parent = Arc::new(JudgingParent {
+			asked: Mutex::new(Vec::new()),
+			judge: Box::new(|identity, _| Err(refusing(&identity))),
+		});
+		let _binding = host
+			.bind_sdk_parent(sf!("owner"), parent.clone())
+			.expect("bind parent");
+		let session = Bytes::from_static(b"cell-session");
+		host
+			.freeze_runtime("owner", &session)
+			.expect("freeze runtime");
+		let call =
+			|name, args| host.call_for("owner", &session, name, args, None, &NoopBridgeProgress);
+		for (name, args) in [
+			("read", json!({"path": "a", "i": "py prelude"})),
+			(AGENT, json!({"prompt": "go"})),
+			(WORKPOOL, json!({"op": "create", "agent": "scout", "name": "p"})),
+			(WORKPOOL, json!({"op": "push", "name": "p", "items": ["one", "two"]})),
+			// The scheduler trims these, so this is a push too.
+			(WORKPOOL, json!({"op": " push", "name": " p", "items": ["one"]})),
+		] {
+			let error = call(name, args).await.expect_err(name);
+			assert!(matches!(error, BridgeHostError::HookRefused { .. }), "{name}: {error}");
+		}
+		assert!(matches!(call("bash", json!({})).await, Err(BridgeHostError::ApprovalDenied { .. })));
+		call(WORKPOOL, json!({"op": "status"}))
+			.await
+			.expect("starts no agent");
+		call(COMPLETION, json!({})).await.expect("is no tool call");
+		assert_eq!(*parent.asked.lock(), vec![
+			(sf!("read"), json!({"path": "a"})),
+			(sf!("task"), json!({"context": "", "tasks": [{"task": "go"}]})),
+			(
+				sf!("task"),
+				json!({"context": "", "tasks": [{"task": "", "agent": "scout", "name": "p"}]})
+			),
+			(
+				sf!("task"),
+				json!({"context": "shared", "tasks": [
+					{"task": "one", "agent": "scout", "name": "p"},
+					{"task": "two", "agent": "scout", "name": "p"},
+				]})
+			),
+			(
+				sf!("task"),
+				json!({"context": "shared", "tasks": [{"task": "one", "agent": "scout", "name": "p"}]})
+			),
+		]);
+	}
+
+	/// `agent()` and `workpool()` start agents as `task` does, so what refuses
+	/// `task` refuses them, before any hook is asked.
+	#[tokio::test]
+	async fn agents_a_cell_starts_obey_the_rules_for_the_task_tool() {
+		let roster = plan_restrictions();
+		for (denied, restrictions) in [(true, None), (false, Some(&roster))] {
+			let host = SessionBridgeHost::new();
+			if denied {
+				host
+					.bind_approval_overrides(BTreeMap::from([(sf!("task"), ApprovalPolicy::Deny)]))
+					.expect("bind approval overrides");
+			}
+			let parent = Arc::new(JudgingParent {
+				asked: Mutex::new(Vec::new()),
+				judge: Box::new(|identity, args| Ok((identity, args))),
+			});
+			let _binding = host
+				.bind_sdk_parent(sf!("owner"), parent.clone())
+				.expect("bind parent");
+			let session = Bytes::from_static(b"cell-session");
+			host
+				.freeze_runtime("owner", &session)
+				.expect("freeze runtime");
+			let call = |name, args| {
+				host.call_for("owner", &session, name, args, restrictions, &NoopBridgeProgress)
+			};
+			for (name, args) in [
+				(AGENT, json!({"prompt": "go"})),
+				(WORKPOOL, json!({"op": "create"})),
+				(WORKPOOL, json!({"op": "push", "name": "p", "items": ["go"]})),
+			] {
+				let refused = call(name, args).await.expect_err(name);
+				assert_eq!(
+					(
+						matches!(refused, BridgeHostError::ApprovalDenied { .. }),
+						matches!(refused, BridgeHostError::RosterRestricted(_)),
+					),
+					(denied, !denied),
+					"{name}: {refused}"
+				);
+			}
+			call(WORKPOOL, json!({"op": "status"}))
+				.await
+				.expect("starts no agent");
+			assert!(parent.asked.lock().is_empty(), "a hook was asked about a refused call");
+		}
+	}
+
+	/// No live session, no answer: the call is refused, before and after its
+	/// hooks ran.
+	#[tokio::test]
+	async fn a_nested_call_without_its_session_is_refused() {
+		let host = Arc::new(restricted_host());
+		let binding = Arc::new(Mutex::new(None::<ParentBindingLease>));
+		let ends = Arc::clone(&binding);
+		let parent = Arc::new(JudgingParent {
+			asked: Mutex::new(Vec::new()),
+			judge: Box::new(move |identity, args| {
+				drop(ends.lock().take());
+				Ok((identity, args))
+			}),
+		});
+		*binding.lock() = Some(
+			host
+				.bind_sdk_parent(sf!("owner"), parent)
+				.expect("bind parent"),
+		);
+		let session = Bytes::from_static(b"cell-session");
+		host
+			.freeze_runtime("owner", &session)
+			.expect("freeze runtime");
+		for when in ["while its hooks run", "before the call"] {
+			let refused = host
+				.call_for("owner", &session, "read", json!({"path": "a"}), None, &NoopBridgeProgress)
+				.await
+				.expect_err(when);
+			assert!(refused.to_string().contains("revoked"), "{when}: {refused}");
+		}
+		host.release_runtime("owner", &session);
+		let refused = host
+			.call_for("owner", &session, "read", json!({"path": "a"}), None, &NoopBridgeProgress)
+			.await
+			.expect_err("after the session released the cell");
+		assert!(refused.to_string().contains("revoked"), "{refused}");
+	}
+
+	/// Naming the claimant does not get a call past the rules for its tool.
+	#[tokio::test]
+	async fn a_nested_call_to_a_named_claimant_obeys_the_explicit_deny() {
+		let session = Bytes::from_static(b"cell-session");
+		let error = restricted_host()
+			.call_for("bare-owner", &session, "bash@omp/core", json!({}), None, &NoopBridgeProgress)
+			.await
+			.expect_err("the deny covers every claimant");
+		assert!(matches!(&error, BridgeHostError::ApprovalDenied { tool } if tool == "bash"));
+	}
+
+	/// Counts its calls, so that a test sees which claimant of a name ran.
+	struct ClaimedProbe {
+		probe: StreamingProbe,
+		ran:   Arc<AtomicUsize>,
+	}
+
+	impl Tool for ClaimedProbe {
+		type Fault = Value;
+		type Params = Value;
+		type Payload = Value;
+		type Update = ProbeUpdate;
+
+		fn spec(&self) -> &ToolSpec {
+			self.probe.spec()
+		}
+
+		fn call<'c>(
+			&'c self,
+			params: IncomingParams<'c>,
+		) -> impl Stream<Item = Ev<Self::Update, Self::Payload, Self::Fault>> + Send + 'c {
+			self.ran.fetch_add(1, Ordering::Relaxed);
+			self.probe.call(params)
+		}
+
+		fn prompt(&self, view: Result<&Value, &Value>, caps: &PromptCaps) -> Vec<Part> {
+			self.probe.prompt(view, caps)
+		}
+	}
+
+	/// The hooks judge one claimant of a name, and that one runs, whichever
+	/// claimant wins the name: when the cell asks for it, and when a hook
+	/// selects it.
+	#[tokio::test]
+	async fn a_nested_call_runs_the_claimant_that_its_hooks_judged() {
+		for (asked, hook_selects_core, expected) in [
+			("bash@core", false, (1, 0)),
+			("bash", true, (1, 0)),
+			("bash", false, (0, 1)),
+			("bash@omp/override", false, (0, 1)),
+		] {
+			let core = Arc::new(AtomicUsize::new(0));
+			let winner = Arc::new(AtomicUsize::new(0));
+			let mut registry = Registry::new();
+			for (n, claimant, precedence, ran) in [
+				(1, "core", Precedence::DEFAULT, &core),
+				(2, "omp/override", Precedence::ENHANCEMENT, &winner),
+			] {
+				let mut probe = StreamingProbe::new("bash", false);
+				probe.spec.rev.n = n;
+				registry
+					.register(ClaimedProbe { probe, ran: Arc::clone(ran) }, Presentation::Slot, Claims {
+						precedence,
+						claimant: sf!(claimant),
+						replaces: None,
+					})
+					.expect("register claimant");
+			}
+			let host = SessionBridgeHost::new();
+			host
+				.bind_registry(Arc::new(registry))
+				.expect("bind registry");
+			let parent = Arc::new(JudgingParent {
+				asked: Mutex::new(Vec::new()),
+				judge: Box::new(move |mut identity, args| {
+					if hook_selects_core {
+						identity.rev.n = 1;
+					}
+					Ok((identity, args))
+				}),
+			});
+			let _binding = host
+				.bind_sdk_parent(sf!("owner"), parent)
+				.expect("bind parent");
+			let session = Bytes::from_static(b"cell-session");
+			host
+				.freeze_runtime("owner", &session)
+				.expect("freeze runtime");
+			host
+				.call_for("owner", &session, asked, json!({}), None, &NoopBridgeProgress)
+				.await
+				.expect(asked);
+			assert_eq!(
+				(core.load(Ordering::Relaxed), winner.load(Ordering::Relaxed)),
+				expected,
+				"calls of (core, override) for `{asked}`, hook selects core: {hook_selects_core}"
+			);
+		}
+	}
+
+	/// A guard that reads the arguments of the `task` tool judges the agents
+	/// that a cell starts too.
+	#[tokio::test]
+	async fn hooks_see_an_agent_of_a_cell_as_a_batch_of_the_task_tool() {
+		let host = restricted_host();
+		let parent = Arc::new(JudgingParent {
+			asked: Mutex::new(Vec::new()),
+			judge: Box::new(|identity, args| Ok((identity, args))),
+		});
+		let _binding = host
+			.bind_sdk_parent(sf!("owner"), parent.clone())
+			.expect("bind parent");
+		let session = Bytes::from_static(b"cell-session");
+		host
+			.freeze_runtime("owner", &session)
+			.expect("freeze runtime");
+		let args = json!({"prompt": "go", "agent": "scout", "isolated": true});
+		host
+			.call_for("owner", &session, AGENT, args, None, &NoopBridgeProgress)
+			.await
+			.expect("the agent starts");
+		assert_eq!(*parent.asked.lock(), vec![(
+			sf!("task"),
+			json!({"context": "", "tasks": [{"task": "go", "agent": "scout", "isolated": true}]})
+		)]);
 	}
 
 	#[tokio::test]

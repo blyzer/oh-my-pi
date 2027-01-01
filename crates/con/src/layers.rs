@@ -257,10 +257,19 @@ impl Layers {
 	/// class, inherited, or archive layer. A project overlay, a director
 	/// engagement, and the registration default are not the user's choice.
 	pub(crate) fn user_set(&self, name: &str) -> bool {
-		(self.session.contains_key(name) && !self.model.contains(name))
-			|| self.class.contains_key(name)
-			|| self.inherited.contains_key(name)
-			|| self.archive.contains_key(name)
+		self.user_value(name).is_some()
+	}
+
+	/// The value the layers of [`Self::user_set`] give `name`, innermost first.
+	/// It can differ from [`Self::effective`], which other layers can cover.
+	pub(crate) fn user_value(&self, name: &str) -> Option<&Value> {
+		self
+			.session
+			.get(name)
+			.filter(|_| !self.model.contains(name))
+			.or_else(|| self.class.get(name))
+			.or_else(|| self.inherited.get(name))
+			.or_else(|| self.archive.get(name))
 	}
 
 	pub(crate) fn shadow(&self, name: &str) -> Option<(LayerId, Str)> {

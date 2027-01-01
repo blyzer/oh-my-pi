@@ -231,6 +231,22 @@ remote-plain-test pkg:
 remote-plain-test-features pkg features:
     NEXTEST_HIDE_PROGRESS_BAR=1 cargo nextest run -p {{ pkg }} --features {{ features }} --locked --no-fail-fast --status-level all --final-status-level all 2>&1 | cat
 
+# ADR 0078 S2: focused correctness checks, including the non-ignored benchmark harness tests.
+# Run with `just remote remote-test-shared-auth`; measurements remain opt-in below.
+[group('remote')]
+remote-test-shared-auth:
+    NEXTEST_HIDE_PROGRESS_BAR=1 cargo nextest run -p omp-driver --lib --locked -E 'test(shared_auth)' --no-tests=fail --no-fail-fast --status-level all --final-status-level all 2>&1 | cat
+    NEXTEST_HIDE_PROGRESS_BAR=1 cargo nextest run -p omp-driver --test it --locked -E 'test(child_stack_reuses_the_parent_catalog_and_authentication_objects)' --no-tests=fail --no-fail-fast --status-level all --final-status-level all 2>&1 | cat
+
+# ADR 0078 S2: full kernel/subagent measurements, fresh worker per sample. Use libtest,
+# not nextest: the orchestrator can run for hours. No live provider or real key is used.
+[group('remote')]
+remote-bench-shared-auth-full reps="9" children="1,4,16" profile="release":
+    case '{{ profile }}' in release|dev) ;; *) echo "profile must be release or dev" >&2; exit 2;; esac
+    command -v bwrap >/dev/null 2>&1 || (sudo -n apt-get update -qq && sudo -n apt-get install -y -qq bubblewrap)
+    echo "bench git sha: $(git rev-parse HEAD) (remote runner also applies the worktree patch)"
+    OMP_BENCH_REPS='{{ reps }}' OMP_BENCH_CHILDREN='{{ children }}' OMP_BENCH_PROFILE='{{ profile }}' OMP_BENCH_GIT_SHA=$(git rev-parse HEAD) cargo test --profile '{{ profile }}' -p omp-driver --lib --locked registry::shared_auth_full_bench::bench_orchestrator -- --ignored --exact --nocapture 2>&1 | cat
+
 # Run only the live REAPI gRPC tests (#[ignore]d) with --run-ignored only.
 # This recipe is called only by `remote-live-reapi`, which sets LIVE_REAPI_TESTS=1
 # so the runner preserves BUILDBUDDY_API_KEY for authentication.
@@ -266,7 +282,13 @@ remote-key-probe:
 [group('remote')]
 remote-heavy:
     command -v bwrap >/dev/null 2>&1 || (sudo -n apt-get update -qq && sudo -n apt-get install -y -qq bubblewrap)
-    cargo nextest run --workspace --exclude omp-e2e --locked
+    # The live Bubblewrap tests fail here instead of skipping when it cannot start (CI `remote_linux`).
+    # OMP_REQUIRE_LIVE_RELAY does the same for the scoped network: other tests accept a refused relay
+    # as a limit of the host, so this run must prove that the relay starts.
+    # The runner's kernel (Linux 5.15) has no Landlock (`landlock_create_ruleset` gives ENOSYS), so
+    # the live Landlock tests skip here: `just linux-vm omp-sandbox` proves them, and the system call
+    # filters' verdicts on a current ARM64 kernel.
+    OMP_REQUIRE_LIVE_BUBBLEWRAP=1 OMP_REQUIRE_LIVE_RELAY=1 cargo nextest run --workspace --exclude omp-e2e --locked
     cargo test --doc --workspace --exclude omp-e2e --locked
     CARGO_TARGET_DIR="$HOME/.cache/omp-target-clippy" cargo clippy --workspace --all-targets --locked
     # ADR 0049 D3.7: the workspace runs above build realtime-core only. The native live peer
@@ -309,6 +331,7 @@ ci-p9-p10-linux:
         --test p9_hook_data_authority \
         --test p9_continuation_grants \
         --test p9_eval_bridge_owner \
+        --test p9_unavailable_guard \
         --test p10_lift_idempotence \
         --test p11_collab_spectator \
         --test p14_session_attach
@@ -359,9 +382,13 @@ ci-format-steps:
     python3 scripts/check-editing-discipline.py
     python3 scripts/check-e2e-wiring.py
     python3 scripts/test_check_e2e_wiring.py
+    python3 scripts/test_check_async_executors.py
+    python3 scripts/check-async-executors.py
     python3 scripts/test_ff_merge.py
     python3 scripts/test_check_adr_bookkeeping.py
     python3 scripts/test_check_adr_seals.py
+    python3 scripts/test_attest_local.py
+    python3 scripts/test_linux_vm.py
     python3 scripts/check-adr-seals.py
 # Run every formatter-check and linter this repo defines.
 [group('format & lint')]
@@ -486,6 +513,13 @@ test-pkg pkg:
     cargo nextest run -p {{ pkg }} --locked
     cargo test --doc -p {{ pkg }} --locked
 
+# Tests of one crate on a real ARM64 Linux kernel in a VM on this Mac (Apple's `container`), as an
+# ordinary user, where a live sandbox test that would skip fails. One run at a time; see the script.
+# e.g. `just linux-vm omp-sandbox landlock` or `just linux-vm omp-envd 'test(/exec_sandbox/)'`.
+[group('test')]
+linux-vm crate filter='':
+    scripts/linux-vm.sh {{ quote(crate) }} {{ quote(filter) }}
+
 # Same commands as CI `Lint workspace (macOS)`. attest-local runs this on Darwin.
 [group('test')]
 macos-lint:
@@ -509,6 +543,19 @@ remote-heavy-local:
     CARGO_TARGET_DIR="$HOME/.cache/omp-target-clippy" cargo clippy --workspace --all-targets --locked
     cargo nextest run -p omp-ai --features realtime-media --locked --no-fail-fast
     CARGO_TARGET_DIR="$HOME/.cache/omp-target-clippy" cargo clippy -p omp-ai --all-targets --features realtime-media --locked
+
+# Every reader of documentation Markdown. scripts/attest-local.py runs it when recipes are reused across a
+# Markdown change; a full attestation does not need it (remote-heavy and macos-rust cover the tests).
+# The build is the one of remote-heavy-local, so the `cap-*` features and the `omp` binary that omp-envd's
+# tests start match the reused run; only omp-tools (embeds docs/) and omp-envd (serves omp://) read it.
+# `touch docs` makes crates/tools/build.rs run again: cargo compares times, and another worktree with
+# the same target directory may have built its own docs after this checkout wrote these.
+# check-docs-surface.py is not here: it reads docs/py/ and crates/py/ only, and those need a full attestation.
+[group('test')]
+attest-docs: check-adr-bookkeeping
+    touch docs
+    python3 scripts/check-python-examples.py
+    cargo nextest run --profile ci --workspace --exclude omp-e2e --locked -E 'package(omp-tools) + package(omp-envd)'
 
 # Run the macOS SSH backend loopback fixture with an ephemeral sshd and agent.
 [group('test')]
@@ -571,6 +618,8 @@ e2e-p9:
         --test p9_hook_data_authority \
         --test p9_continuation_grants \
         --test p9_eval_bridge_owner \
+        --test p9_unavailable_guard \
+        --test p9_guard_calls \
         --test p9_extension_isolation \
         --test p9_hot_reload_devices \
         --test p9_credential_placement \
@@ -582,7 +631,8 @@ e2e-p9:
         --test p9_stored_account_live \
         --test p9_kill_resume_live \
         --test p9_kill_resume_loopback \
-        --test p9_session_shell_isolation
+        --test p9_session_shell_isolation \
+        --test adw_host_reach_tests
 
 # Run proof P10: idempotent historical tool lift through live dispatch.
 [group('e2e')]
@@ -747,16 +797,22 @@ remote-license-check:
 remote-live-bubblewrap:
     command -v bwrap >/dev/null 2>&1 || (sudo -n apt-get update -qq && sudo -n apt-get install -y -qq bubblewrap)
     OMP_REQUIRE_LIVE_BUBBLEWRAP=1 NEXTEST_HIDE_PROGRESS_BAR=1 cargo nextest run -p omp-sandbox --locked --no-fail-fast --no-capture --status-level all --final-status-level all --test bubblewrap live_bubblewrap 2>&1 | cat
+    OMP_REQUIRE_LIVE_BUBBLEWRAP=1 NEXTEST_HIDE_PROGRESS_BAR=1 cargo nextest run -p omp-sandbox --locked --no-fail-fast --no-capture --status-level all --final-status-level all --test process_isolation 2>&1 | cat
+    # With Landlock these prove that named pipes are blocked, without it that the plan does not claim so.
+    OMP_REQUIRE_LIVE_BUBBLEWRAP=1 NEXTEST_HIDE_PROGRESS_BAR=1 cargo nextest run -p omp-sandbox --locked --no-fail-fast --no-capture --status-level all --final-status-level all --test named_pipe_tests --test pipe_guard_tests 2>&1 | cat
+    OMP_REQUIRE_LIVE_RELAY=1 NEXTEST_HIDE_PROGRESS_BAR=1 cargo nextest run -p omp-sandbox --locked --no-fail-fast --no-capture --status-level all --final-status-level all --test scoped_relay_tests 2>&1 | cat
+    OMP_REQUIRE_LIVE_BUBBLEWRAP=1 NEXTEST_HIDE_PROGRESS_BAR=1 cargo nextest run -p omp-shell --locked --no-fail-fast --no-capture --status-level all --final-status-level all live_bubblewrap 2>&1 | cat
     OMP_REQUIRE_LIVE_BUBBLEWRAP=1 NEXTEST_HIDE_PROGRESS_BAR=1 cargo nextest run -p omp-envd --locked --no-fail-fast --no-capture --status-level all --final-status-level all live_bubblewrap 2>&1 | cat
 
-# ADR 0075: run the four P9 proofs that need a user extension's sandboxed host on a Linux BuildBuddy runner. First with the bubblewrap path pointing nowhere, where every proof must fail with the backend error; then with the real bubblewrap, where every proof must pass.
+# ADR 0075 and ADR 0053 I-8: run the P9 proofs that need a user extension's sandboxed host, and the proof that a workflow phase reaches no process of the host, on a Linux BuildBuddy runner. First with the bubblewrap path pointing nowhere, where every proof must fail with the backend error; then with the real bubblewrap, where every proof must pass.
 [group('remote')]
 remote-p9-linux-gates:
     #!/usr/bin/env bash
     set -euo pipefail
-    gates=(--test p9_extension_isolation --test p9_credential_placement --test p9_delegated_route --test p9_recovery_lookup --test p9_exec_profile_routing --test p9_continuation_grants --test p9_hot_reload_devices)
+    gates=(--test p9_extension_isolation --test p9_credential_placement --test p9_delegated_route --test p9_recovery_lookup --test p9_exec_profile_routing --test p9_continuation_grants --test p9_hot_reload_devices --test adw_host_reach_tests)
     run() { NEXTEST_HIDE_PROGRESS_BAR=1 cargo nextest run -p omp-e2e --locked --no-fail-fast --no-capture --status-level all --final-status-level all "${gates[@]}" 2>&1; }
     command -v bwrap >/dev/null 2>&1 || { sudo -n apt-get update -qq; sudo -n apt-get install -y -qq bubblewrap; }
+    # One test passes here too: it is about a run that has no sandbox.
     echo "== bubblewrap path points nowhere: every proof must fail =="
     status=0
     OMP_SANDBOX_BWRAP=/nonexistent/bwrap run || status=$?

@@ -1,7 +1,7 @@
 use std::{
 	collections::HashMap,
 	fs,
-	io::Write,
+	io::{Read, Write},
 	path::{Path, PathBuf},
 	str::FromStr as _,
 	sync::Arc,
@@ -13,7 +13,7 @@ use strum::IntoEnumIterator;
 use tokio::sync::Mutex;
 
 use crate::{
-	ExecutionExitCode, ExecutionResult, builtins,
+	ExecutionExitCode, ExecutionResult, PathAccess, PathDenied, builtins,
 	interfaces::{self, InputFunction, KeyAction, KeySequence},
 	sys, trace_categories,
 };
@@ -111,6 +111,10 @@ pub(crate) enum BindError {
 		function: String,
 	},
 
+	/// The path policy refused to read a bindings file.
+	#[error(transparent)]
+	PathDenied(#[from] PathDenied),
+
 	/// An I/O error occurred.
 	#[error("I/O error occurred")]
 	IoError(#[from] std::io::Error),
@@ -120,7 +124,11 @@ pub(crate) enum BindError {
 	BindingParseError(#[from] crate::parser::BindingParseError),
 }
 
-impl crate::BuiltinError for BindError {}
+impl crate::BuiltinError for BindError {
+	fn is_path_denied(&self) -> bool {
+		matches!(self, Self::PathDenied(_))
+	}
+}
 
 impl From<&BindError> for crate::ExecutionExitCode {
 	fn from(_err: &BindError) -> Self {
@@ -272,6 +280,8 @@ impl BindCommand {
 	}
 }
 
+/// Applies the readline bindings in `path` and in the files it includes. Each
+/// is opened as a redirection would be, through the shell's path policy.
 fn import_bindings_file(
 	bindings: &mut dyn interfaces::KeyBindings,
 	context: &mut crate::ExecutionContext<'_, impl crate::ShellExtensions>,
@@ -281,7 +291,17 @@ fn import_bindings_file(
 	if depth >= 32 {
 		return Err(std::io::Error::other("readline include nesting is too deep").into());
 	}
-	let contents = fs::read_to_string(path)?;
+	let mut options = fs::File::options();
+	options.read(true);
+	let mut file = context
+		.shell
+		.open_file(&options, path, &context.params, PathAccess::Read)
+		.map_err(|error| match PathDenied::from_open(&error) {
+			Some(denied) => BindError::from(denied),
+			None => error.into(),
+		})?;
+	let mut contents = String::new();
+	file.read_to_string(&mut contents)?;
 	for raw_line in contents.lines() {
 		let line = raw_line.trim();
 		if line.is_empty() || line.starts_with('#') || line.starts_with("$if ") || line == "$endif" {

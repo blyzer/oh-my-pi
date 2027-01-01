@@ -2389,6 +2389,7 @@ impl Codec for GeminiCodec {
 			},
 			sealed_body: None,
 			adjustments,
+			prompt_cache: None,
 		})
 	}
 
@@ -2468,6 +2469,8 @@ fn encode_google_count_tokens(
 		reasoning:         Setting::Unset,
 		verbosity:         Setting::Unset,
 		cache_retention:   Setting::Unset,
+		cache_limit:       Default::default(),
+		cache_scope:       Default::default(),
 		service_tier:      Setting::Unset,
 		sampling:          Sampling::default(),
 		max_output_tokens: None,
@@ -2658,6 +2661,7 @@ fn encode_google_unary(
 		},
 		sealed_body: None,
 		adjustments: Vec::new(),
+		prompt_cache: None,
 	})
 }
 
@@ -3369,6 +3373,8 @@ mod tests {
 			reasoning:         Setting::Unset,
 			verbosity:         Setting::Unset,
 			cache_retention:   Setting::Unset,
+			cache_limit:       Default::default(),
+			cache_scope:       Default::default(),
 			service_tier:      Setting::Unset,
 			sampling:          CallSampling::default(),
 			max_output_tokens: None,
@@ -4343,6 +4349,8 @@ mod tests {
 					reasoning:         Setting::Unset,
 					verbosity:         Setting::Unset,
 					cache_retention:   Setting::Unset,
+					cache_limit:       Default::default(),
+					cache_scope:       Default::default(),
 					service_tier:      Setting::Unset,
 					sampling:          CallSampling::default(),
 					max_output_tokens: None,
@@ -4509,6 +4517,8 @@ mod tests {
 			}),
 			verbosity:         Setting::Unset,
 			cache_retention:   Setting::Unset,
+			cache_limit:       Default::default(),
+			cache_scope:       Default::default(),
 			service_tier:      Setting::Unset,
 			sampling:          CallSampling {
 				temperature:        Some(0.2),

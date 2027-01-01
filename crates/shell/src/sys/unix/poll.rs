@@ -49,6 +49,11 @@ pub fn poll_for_input(file: &OpenFile, timeout: Duration) -> io::Result<bool> {
 		return Ok(true);
 	}
 
+	#[cfg(target_os = "macos")]
+	if is_readable_pipe(fd) {
+		return Ok(true);
+	}
+
 	// Convert timeout to deadline for accurate time tracking across EINTR retries.
 	let deadline = if timeout.is_zero() {
 		// For zero timeout, use current instant so first check sees zero remaining.
@@ -103,6 +108,44 @@ fn poll_fd_for_input(fd: BorrowedFd<'_>, deadline: Option<Instant>) -> io::Resul
 			Err(e) => return Err(io::Error::from_raw_os_error(e as i32)),
 		}
 	}
+}
+
+/// Whether `fd` is a pipe with input, or one whose writers are all gone.
+///
+/// On macOS `poll()` never reports the end of a named pipe, so a reader would
+/// wait for input for ever. `select()` does.
+#[cfg(target_os = "macos")]
+fn is_readable_pipe(fd: BorrowedFd<'_>) -> bool {
+	use std::{os::fd::AsRawFd as _, ptr};
+
+	unsafe extern "C" {
+		/// The variant that takes descriptors above `FD_SETSIZE`.
+		#[link_name = "select$DARWIN_EXTSN"]
+		fn select(
+			count: libc::c_int,
+			read: *mut u32,
+			write: *mut u32,
+			error: *mut u32,
+			timeout: *mut libc::timeval,
+		) -> libc::c_int;
+	}
+
+	if !stat::fstat(fd).is_ok_and(|stat| stat.st_mode & libc::S_IFMT == libc::S_IFIFO) {
+		return false;
+	}
+	let number = fd.as_raw_fd();
+	let Ok(at) = usize::try_from(number) else {
+		return false;
+	};
+	let mut set = vec![0_u32; at / 32 + 1];
+	set[at / 32] = 1 << (at % 32);
+	let mut now = libc::timeval { tv_sec: 0, tv_usec: 0 };
+	// SAFETY: `set` has a bit for every descriptor up to `number`, the other sets
+	// may be null, and `now` outlives the call.
+	let ready = unsafe {
+		select(number + 1, set.as_mut_ptr(), ptr::null_mut(), ptr::null_mut(), &raw mut now)
+	};
+	ready > 0
 }
 
 /// Checks if a file descriptor refers to a regular file.
@@ -169,6 +212,22 @@ mod tests {
 		};
 		let ready = poll_for_input(&null, Duration::from_millis(50));
 		assert!(matches!(ready, Ok(true)));
+	}
+
+	/// On macOS `poll()` never says so.
+	#[test]
+	fn a_named_pipe_without_writers_polls_ready() -> crate::TestResult<()> {
+		let dir = tempfile::tempdir()?;
+		let path = dir.path().join("p");
+		nix::unistd::mkfifo(&path, stat::Mode::S_IRWXU)?;
+		let writer = fs::File::options().read(true).write(true).open(&path)?;
+		let reader = OpenFile::from(fs::File::open(&path)?);
+		let soon = Duration::from_millis(50);
+		assert!(!poll_for_input(&reader, soon)?);
+		drop(writer);
+		assert!(poll_for_input(&reader, soon)?);
+		assert!(poll_for_input(&reader, Duration::ZERO)?);
+		Ok(())
 	}
 
 	#[test]

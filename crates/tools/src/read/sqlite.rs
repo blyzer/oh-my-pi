@@ -3,8 +3,8 @@
 use std::{
 	collections::HashMap,
 	fmt::Write,
-	fs::File,
-	io::{Read, Seek, SeekFrom},
+	fs,
+	io::{self, Read, Seek, SeekFrom},
 	path::{Path, PathBuf},
 	sync::{
 		Arc,
@@ -47,6 +47,9 @@ pub enum Error {
 	/// SQLite rejected or failed the operation.
 	#[error(transparent)]
 	Sqlite(#[from] rusqlite::Error),
+	/// The database or a file beside it cannot be opened safely.
+	#[error(transparent)]
+	Io(#[from] io::Error),
 	/// `limit` was not a positive integer.
 	#[error("SQLite limit must be a positive integer; got '{value}'")]
 	InvalidLimit { value: String },
@@ -113,6 +116,16 @@ pub enum Error {
 	/// A raw query would write.
 	#[error("attempt to write a readonly database")]
 	ReadonlyViolation,
+	/// Reading the database would write its log into it, which the session may
+	/// not do.
+	#[error(
+		"SQLite database has unfinished changes in its '{suffix}' file, and this session may not 		 \
+		 write them into the database to read it"
+	)]
+	UnfinishedLog {
+		/// Ending of the name of the log file.
+		suffix: &'static str,
+	},
 	/// The authored path target could not be parsed.
 	#[error("SQLite path target '{target}' is invalid")]
 	InvalidTarget { target: String },
@@ -310,8 +323,18 @@ pub fn is_sqlite_target(display_path: &str, prefix: &[u8]) -> bool {
 /// after SQLite removes its `-wal` and `-shm` files. SQLite cannot recreate
 /// those sidecars through a read-only file handle, so that case is opened
 /// read-write once and immediately constrained with `query_only`.
+///
+/// SQLite opens the database and its sidecars by name and keeps the
+/// descriptors to itself, so their paths are judged before the open and again
+/// after the first read. A swap in between, or an `ATTACH` in a raw query, can
+/// still make it open a process's file, but shows the model nothing of it:
+/// procfs gives those files size 0, so SQLite takes the database for an empty
+/// one and a `-wal` or `-journal` for one without records, and its errors
+/// never quote a file. It looks only at the first 100 bytes of a database, and
+/// takes from them no more than the page layout.
 pub fn open_read_only(path: &Path) -> Result<Connection, Error> {
-	let flags = if requires_wal_sidecar_initialization(path) {
+	refuse_process_files(path)?;
+	let flags = if requires_wal_sidecar_initialization(path)? {
 		OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_URI
 	} else {
 		OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI
@@ -322,19 +345,69 @@ pub fn open_read_only(path: &Path) -> Result<Connection, Error> {
 	connection
 		.query_row("SELECT name FROM sqlite_master LIMIT 1", [], |_| Ok(()))
 		.optional()?;
+	refuse_process_files(path)?;
 	Ok(connection)
 }
 
-fn requires_wal_sidecar_initialization(path: &Path) -> bool {
-	let Ok(mut file) = File::open(path) else {
-		return false;
+/// Opens a database without changing anything on disk, for a session that may
+/// not write there.
+///
+/// SQLite writes when it reads: it folds a log into the database and makes
+/// files beside it. `immutable` stops all of that, and with it SQLite's own
+/// view of a log, so a database with one is refused instead of shown stale.
+pub fn open_untouched(path: &Path) -> Result<Connection, Error> {
+	refuse_process_files(path)?;
+	let database = fs::canonicalize(path)?;
+	for suffix in ["-wal", "-journal"] {
+		if fs::metadata(sidecar_path(&database, suffix)).is_ok_and(|log| log.len() != 0) {
+			return Err(Error::UnfinishedLog { suffix });
+		}
+	}
+	let mut uri = url::Url::from_file_path(&database)
+		.map_err(|()| Error::InvalidTarget { target: database.to_string_lossy().into_owned() })?;
+	uri.set_query(Some("immutable=1"));
+	let connection = Connection::open_with_flags(
+		uri.as_str(),
+		OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI,
+	)?;
+	connection.pragma_update(None, "query_only", true)?;
+	connection
+		.query_row("SELECT name FROM sqlite_master LIMIT 1", [], |_| Ok(()))
+		.optional()?;
+	refuse_process_files(path)?;
+	Ok(connection)
+}
+
+/// Refuses a database when it, or a file SQLite opens beside it, belongs to a
+/// process. Only paths are judged: closing a second descriptor of an open
+/// database would drop the locks SQLite holds on it.
+fn refuse_process_files(path: &Path) -> io::Result<()> {
+	if !cfg!(target_os = "linux") {
+		return Ok(());
+	}
+	omp_walker::refuse_process_path(path)?;
+	// SQLite follows links to the database and names the sidecars after its
+	// target. A missing database is SQLite's to report.
+	let Ok(database) = fs::canonicalize(path) else {
+		return Ok(());
+	};
+	["-wal", "-shm", "-journal"]
+		.into_iter()
+		.try_for_each(|suffix| omp_walker::refuse_process_path(&sidecar_path(&database, suffix)))
+}
+
+fn requires_wal_sidecar_initialization(path: &Path) -> io::Result<bool> {
+	let mut file = match omp_walker::open_file(path) {
+		Ok(file) => file,
+		Err(error) if omp_walker::process_refusal(&error).is_some() => return Err(error),
+		Err(_) => return Ok(false),
 	};
 	let mut format_versions = [0; 2];
 	if file.seek(SeekFrom::Start(18)).is_err() || file.read_exact(&mut format_versions).is_err() {
-		return false;
+		return Ok(false);
 	}
-	format_versions == [2, 2]
-		&& (!sidecar_path(path, "-wal").exists() || !sidecar_path(path, "-shm").exists())
+	Ok(format_versions == [2, 2]
+		&& (!sidecar_path(path, "-wal").exists() || !sidecar_path(path, "-shm").exists()))
 }
 
 fn sidecar_path(path: &Path, suffix: &str) -> PathBuf {
@@ -1272,9 +1345,11 @@ pub fn read_path(path: &Path, sub_path: &str, query_string: &str) -> Result<Rend
 }
 
 /// Opens, executes, and renders a SQLite target with cross-thread interruption.
+/// `untouched` opens it with [`open_untouched`].
 pub fn read_interruptible(
 	path: &Path,
 	authored_target: &str,
+	untouched: bool,
 	interrupt: Arc<QueryInterrupt>,
 ) -> Result<Rendered, Error> {
 	let candidate = parse_path_candidates(authored_target)
@@ -1282,7 +1357,11 @@ pub fn read_interruptible(
 		.next()
 		.ok_or_else(|| Error::InvalidTarget { target: authored_target.to_owned() })?;
 	let selector = parse_selector(&candidate.sub_path, &candidate.query_string)?;
-	let connection = open_read_only(path)?;
+	let connection = if untouched {
+		open_untouched(path)?
+	} else {
+		open_read_only(path)?
+	};
 	interrupt.install(&connection)?;
 	if interrupt.is_interrupted() {
 		return Err(Error::Interrupted);
@@ -1367,5 +1446,93 @@ mod tests {
 				.execute("INSERT INTO records VALUES ('changed')", [])
 				.is_err()
 		);
+	}
+
+	/// Why [`open_read_only`] may leave the moment between its two checks open:
+	/// here SQLite opens the files with no check at all.
+	#[cfg(target_os = "linux")]
+	#[test]
+	fn sqlite_shows_nothing_of_a_process_file_it_opens() {
+		use std::os::unix::fs::symlink;
+
+		const SCHEMA: &str = "SELECT * FROM sqlite_master";
+		let process = crate::marked_process::MarkedProcess::spawn();
+		let environment = process.environment();
+		let held = fs::read(&environment).unwrap();
+		assert!(held.ends_with(b"marker\0"), "the marker must be there to be found");
+
+		let unchecked =
+			|path: &Path| Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+		let main = unchecked(&environment);
+		assert!(execute_read_query(&main, SCHEMA).unwrap().rows.is_empty());
+
+		let directory = tempfile::tempdir().unwrap();
+		let database = directory.path().join("real.sqlite");
+		let writer = Connection::open(&database).unwrap();
+		writer
+			.execute_batch("CREATE TABLE records(value TEXT);")
+			.unwrap();
+		drop(writer);
+		let reader = unchecked(&database);
+		let attach = format!("ATTACH '{}' AS process", environment.display());
+		assert!(
+			execute_read_query(&reader, &attach)
+				.unwrap()
+				.rows
+				.is_empty()
+		);
+		let attached = execute_read_query(&reader, "SELECT * FROM process.sqlite_master").unwrap();
+		assert!(attached.rows.is_empty());
+		drop(reader);
+
+		for (mode, suffix) in [("DELETE", "-journal"), ("WAL", "-wal")] {
+			let writer = Connection::open(&database).unwrap();
+			writer.pragma_update(None, "journal_mode", mode).unwrap();
+			drop(writer);
+			let sidecar = sidecar_path(&database, suffix);
+			symlink(&environment, &sidecar).unwrap();
+			let shown = match execute_read_query(&unchecked(&database), SCHEMA) {
+				Ok(result) => format!("{result:?}"),
+				Err(error) => error.to_string(),
+			};
+			assert!(!shown.contains("marker") && !shown.contains("OMP_READ_HOLE"), "{suffix}");
+			let _ = fs::remove_file(sidecar);
+		}
+	}
+
+	#[cfg(target_os = "linux")]
+	#[test]
+	fn process_files_are_refused_as_database_and_as_sidecar() {
+		use std::os::unix::fs::symlink;
+
+		let refused = |path: &Path| {
+			matches!(
+				open_read_only(path),
+				Err(Error::Io(error)) if omp_walker::process_refusal(&error).is_some()
+			)
+		};
+		let process = crate::marked_process::MarkedProcess::spawn();
+		let directory = tempfile::tempdir().unwrap();
+		let link = directory.path().join("environ.sqlite");
+		symlink(process.environment(), &link).unwrap();
+		assert!(refused(&link));
+		assert!(refused(&process.environment()));
+		assert!(!refused(Path::new("/proc/meminfo")));
+
+		let database = directory.path().join("real.sqlite");
+		Connection::open(&database)
+			.unwrap()
+			.execute_batch("CREATE TABLE records(value TEXT);")
+			.unwrap();
+		let alias = directory.path().join("alias.sqlite");
+		symlink(&database, &alias).unwrap();
+		assert!(open_read_only(&alias).is_ok());
+		for suffix in ["-wal", "-shm", "-journal"] {
+			let sidecar = sidecar_path(&database, suffix);
+			symlink(process.directory().join("mem"), &sidecar).unwrap();
+			assert!(refused(&database), "{suffix}");
+			assert!(refused(&alias), "{suffix} through a link");
+			fs::remove_file(sidecar).unwrap();
+		}
 	}
 }

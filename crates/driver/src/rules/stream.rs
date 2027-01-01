@@ -33,7 +33,7 @@ use omp_agent::{
 		StreamRuleInterrupt,
 	},
 };
-use omp_core::Str;
+use omp_core::{Str, process_files};
 use omp_ext::{
 	claude_plugin::{ClaudeCodeHome, ClaudePlugins},
 	workspace_trust::WorkspaceTrust,
@@ -354,7 +354,7 @@ impl StreamRuleInspector {
 		let mut buffer = Vec::new();
 		for path in files.0 {
 			buffer.clear();
-			std::fs::File::open(&path)
+			process_files::open_file(&path)
 				.and_then(|file| file.take(options.max_bytes).read_to_end(&mut buffer))
 				.map_err(|source| InspectError::Read { path: path.clone(), source })?;
 			let Ok(text) = std::str::from_utf8(&buffer) else {

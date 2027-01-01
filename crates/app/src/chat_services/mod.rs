@@ -27,6 +27,7 @@ mod debug;
 /// Production `UiControlOwner`: extension `omp.ui.*` requests as chat dialogs.
 pub mod extension_ui;
 mod extensions;
+mod job_output;
 mod mcp;
 pub use mcp::mcp_config_paths;
 mod misc;
@@ -535,6 +536,13 @@ impl Services for AppServices {
 		debug::dump_raw_sse(&self.state)
 	}
 
+	fn job_output(
+		&self,
+		target: omp_chat::overlays::services::JobOutputTarget,
+	) -> ServiceResult<omp_chat::overlays::services::JobOutputFeed> {
+		Ok(job_output::start(&self.state.runtime, self.state.env.clone(), target))
+	}
+
 	fn branch_change_request(
 		&self,
 		branch: &str,
@@ -627,10 +635,16 @@ async fn resume_adw_run(
 		require_trusted:  true,
 		approval_ceiling: Some(misc::adw_approval_ceiling(state)),
 	};
-	let outcome =
-		crate::adw_cmd::resume_recorded(request, &data_dir, Arc::clone(&state.con), None, cancel)
-			.await
-			.map_err(ServiceError::failed)?;
+	let outcome = crate::adw_cmd::resume_recorded(
+		request,
+		&data_dir,
+		Arc::clone(&state.con),
+		None,
+		None,
+		cancel,
+	)
+	.await
+	.map_err(ServiceError::failed)?;
 	Ok(crate::adw_cmd::outcome_line(&outcome))
 }
 

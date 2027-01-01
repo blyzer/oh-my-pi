@@ -2,12 +2,12 @@
 
 #[cfg(unix)]
 use std::os::unix::process::ExitStatusExt;
-use std::{os::raw, process};
+use std::{os::raw, process, time::Duration};
 
-use tokio::task;
+use tokio::{task, time};
 use tokio_util::sync::CancellationToken;
 
-use crate::{error, processes};
+use crate::{error, processes, processes::CancelGrace};
 
 /// Represents the result of executing a command or similar item.
 #[derive(Default)]
@@ -229,6 +229,32 @@ impl ExecutionControlFlow {
 	}
 }
 
+/// How long a cancelled run waits for a task, so that the task can end its own
+/// children first. One that is stuck in a builtin is left behind after that.
+const CANCEL_GRACE: Duration = Duration::from_millis(500);
+
+/// Waits for a task, and after cancellation for no longer than
+/// [`CANCEL_GRACE`], which starts when the grace of the host is over.
+async fn join_task(
+	mut task: task::JoinHandle<Result<ExecutionResult, error::Error>>,
+	cancel_token: Option<CancellationToken>,
+	cancel_grace: &CancelGrace,
+) -> Result<ExecutionResult, error::Error> {
+	if let Some(token) = cancel_token {
+		tokio::select! {
+			biased;
+			result = &mut task => return result?,
+			() = token.cancelled() => {},
+		}
+		let children_end = cancel_grace.deadline().unwrap_or_else(time::Instant::now);
+		return match time::timeout_at(children_end + CANCEL_GRACE, task).await {
+			Ok(result) => result?,
+			Err(_) => Err(error::ErrorKind::Interrupted.into()),
+		};
+	}
+	task.await?
+}
+
 /// Represents the result of spawning an execution; captures both execution
 /// that immediately returns as well as execution that starts a process
 /// asynchronously.
@@ -261,6 +287,18 @@ impl ExecutionSpawnResult {
 		self,
 		cancel_token: Option<CancellationToken>,
 	) -> Result<ExecutionWaitResult, error::Error> {
+		self
+			.wait_with_grace(cancel_token, &CancelGrace::default())
+			.await
+	}
+
+	/// Waits as [`Self::wait_with_cancel`] does, but leaves the children of a
+	/// task to the host for as long as `cancel_grace` says.
+	pub(crate) async fn wait_with_grace(
+		self,
+		cancel_token: Option<CancellationToken>,
+		cancel_grace: &CancelGrace,
+	) -> Result<ExecutionWaitResult, error::Error> {
 		let result = match self {
 			Self::StartedProcess(mut child) => {
 				// Wait for the process to exit or for a relevant signal, whichever happens
@@ -277,22 +315,25 @@ impl ExecutionSpawnResult {
 			},
 			Self::Completed(result) => ExecutionWaitResult::Completed(result),
 			Self::StartedTask(join_handle) => {
-				let result = join_handle.await?;
-				ExecutionWaitResult::Completed(result?)
+				let result = join_task(join_handle, cancel_token, cancel_grace).await?;
+				ExecutionWaitResult::Completed(result)
 			},
 		};
 
 		Ok(result)
 	}
 
-	pub(crate) async fn poll(self) -> Result<ExecutionWaitResult, error::Error> {
+	pub(crate) async fn poll(
+		self,
+		cancel_token: Option<CancellationToken>,
+	) -> Result<ExecutionWaitResult, error::Error> {
 		let result = match self {
 			Self::StartedProcess(child) => ExecutionWaitResult::Stopped(child),
 			Self::Completed(result) => ExecutionWaitResult::Completed(result),
 			Self::StartedTask(join_handle) => {
 				// TODO(jobs): This isn't right.
-				let result = join_handle.await?;
-				ExecutionWaitResult::Completed(result?)
+				let result = join_task(join_handle, cancel_token, &CancelGrace::default()).await?;
+				ExecutionWaitResult::Completed(result)
 			},
 		};
 

@@ -694,6 +694,33 @@ mod tests {
 
 	use super::*;
 
+	/// The debugged program is the user's own, so it may need any of the user's
+	/// credentials, model provider keys included.
+	#[cfg(unix)]
+	#[tokio::test]
+	async fn an_adapter_inherits_the_whole_environment() {
+		let root = tempfile::tempdir().expect("directory");
+		// SAFETY: set before the children start, and each test runs in a process
+		// of its own.
+		unsafe {
+			std::env::set_var("DATABASE_PASSWORD", "for-the-program");
+			std::env::set_var("OPENAI_API_KEY", "for-the-program");
+		}
+		let script = |file: &str| [Str::new_static("-c"), Str::from(format!("env > {file}"))];
+		let stdio = DapProtocol::spawn_stdio("/bin/sh", &script("stdio"), root.path())
+			.expect("start a stdio adapter");
+		stdio.child.lock().await.wait().await.expect("wait");
+		let mut socket = spawn_socket_process("/bin/sh", &script("socket"), root.path())
+			.expect("start a socket adapter");
+		socket.wait().await.expect("wait");
+		for file in ["stdio", "socket"] {
+			let seen = std::fs::read_to_string(root.path().join(file)).expect("the adapter ran");
+			for name in ["DATABASE_PASSWORD", "OPENAI_API_KEY"] {
+				assert!(seen.contains(&format!("{name}=for-the-program")), "{file}: {seen}");
+			}
+		}
+	}
+
 	#[tokio::test]
 	async fn correlates_response_and_publishes_event() {
 		let (client, mut adapter) = {

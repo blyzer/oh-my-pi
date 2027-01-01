@@ -40,8 +40,8 @@ use crate::{
 	input::{Input, Key, Modifiers, MouseButton},
 	options::{FrameConfig, FrameFormat, PageOptions, WindowConfig},
 	remote::{
-		Command, DriverCtx, ProfileDir, damage_rect, data_url, decode_frame, resolve_profile,
-		ws::WsLink,
+		Command, DriverCtx, ProfileDir, browser_command, damage_rect, data_url, decode_frame,
+		resolve_profile, ws::WsLink,
 	},
 };
 
@@ -193,7 +193,7 @@ async fn setup(
 	let port_file = profile.path().join("WebDriverBiDiServer.json");
 	let _ = fs::remove_file(&port_file);
 
-	let mut cmd = process::Command::new(&binary);
+	let mut cmd = browser_command(&binary, &page);
 	cmd.arg("--remote-debugging-port")
 		.arg("0")
 		.arg("-profile")

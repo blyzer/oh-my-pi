@@ -23,9 +23,12 @@ use omp_ai::{
 	Usage,
 };
 use omp_catalog::{ProviderId, RouteId};
-use omp_core::Str;
+use omp_core::{Hash32, Str};
 use omp_driver::{
-	plugin_commands::{approve_launch, blocked_launches, plugin_launches},
+	plugin_commands::{
+		CommandSelection, HookMigration, approve_commands_as, approve_launch, blocked_launches,
+		command_sets, plugin_launches, withdraw_command,
+	},
 	plugin_hooks::{PluginHookHost, PluginHookSession},
 	subagent::AgentName,
 };
@@ -34,10 +37,11 @@ use omp_envd::{
 	mcp::{McpConfigPaths, McpSettings},
 };
 use omp_ext::{
+	claude_hooks::HookFailurePolicy,
 	claude_plugin::{
 		ClaudePlugins, InstallScope, InstalledPluginEntry, InstalledPluginsRegistry, REGISTRY_FILE,
 	},
-	plugin_command::{PluginCommandBlocked, PluginLaunchKind},
+	plugin_command::{PluginCommandBlocked, PluginId, PluginLaunchKind},
 	workspace_trust::WorkspaceTrust,
 };
 use omp_proto::toolhost::v1::HookEventId;
@@ -219,11 +223,17 @@ impl Fixture {
 		harness.turn().await
 	}
 
+	/// [`Self::run`] in a second session, as after `/restart`.
+	async fn rerun(&self, command: &str) -> Outcome {
+		std::fs::remove_file(self.scratch.path().join("hooks.oms")).expect("first session");
+		self.run(command).await
+	}
+
 	/// A kernel and session in the workspace, the session's tool authority
 	/// installed as `compose_kernel` installs it and the plugin host attached.
 	async fn harness(&self, command: &str, kind: Kind) -> Harness {
 		let plugins = ClaudePlugins::resolve(&self.data, &self.root, None, WorkspaceTrust::Untrusted);
-		assert!(plugins.diagnostics.is_empty(), "{:?}", plugins.diagnostics);
+		assert_eq!(plugins.diagnostics.len(), kind.diagnostics, "{:?}", plugins.diagnostics);
 		let state = self.scratch.path().join("state");
 		std::fs::create_dir_all(&state).expect("state");
 		let con = hermetic_con();
@@ -279,6 +289,7 @@ impl Fixture {
 				agent:           kind
 					.subagent
 					.map(|name| AgentName::new(Str::new_static(name))),
+				hook_depth:      kind.hook_depth,
 				idle_prompt:     kind.idle_prompt,
 				shutdown_budget: kind.shutdown_budget,
 			},
@@ -304,6 +315,10 @@ struct Kind {
 	idle_prompt:     Option<Duration>,
 	/// The session's shutdown budget; `None` waits for each hook to finish.
 	shutdown_budget: Option<Duration>,
+	/// How many plugin hooks lead to this session.
+	hook_depth:      u32,
+	/// How many plugin declarations do not load.
+	diagnostics:     usize,
 }
 
 impl Default for Kind {
@@ -313,6 +328,8 @@ impl Default for Kind {
 			fail:            None,
 			idle_prompt:     None,
 			shutdown_budget: Some(omp_agent::SESSION_SHUTDOWN_BUDGET),
+			hook_depth:      0,
+			diagnostics:     0,
 		}
 	}
 }
@@ -437,6 +454,59 @@ async fn pre_tool_use_exit_2_blocks_the_mapped_tool_with_stderr_as_the_reason() 
 	assert_eq!(input["session_id"], "hooks");
 }
 
+/// The hook's input is sent, and ends, before the environment gets to its
+/// command.
+#[tokio::test]
+async fn a_pre_tool_use_hook_reads_input_sent_before_its_command_starts() {
+	let fixture = Fixture::new(
+		r#"{"hooks":{"PreToolUse":[{"matcher":"Bash","hooks":[{"type":"command","timeout":60,
+			"command":"cat > \"$CLAUDE_PLUGIN_DATA/pre.json\"; echo 'read and refused' >&2; exit 2"}]}]}}"#,
+		true,
+	)
+	.approved();
+	let harness = fixture.harness(BASH, Kind::default()).await;
+	harness
+		.environment
+		.exec_host()
+		.start_next_run_after_its_input();
+	let outcome = harness.turn().await;
+	assert!(!fixture.root.join("marker.txt").exists(), "the blocked bash never ran");
+	assert!(outcome.journal.contains("read and refused"), "{}", outcome.journal);
+	let input = json(&read(&fixture.plugin_data().join("pre.json")));
+	assert_eq!(input["tool_input"]["command"], BASH);
+}
+
+/// Without its input a hook could only wait for its timeout.
+#[tokio::test]
+async fn a_hook_that_does_not_get_its_input_fails_at_once() {
+	let fixture = Fixture::new(
+		r#"{"hooks":{"PreToolUse":[{"matcher":"Bash","hooks":[{"type":"command","timeout":600,
+			"command":"cat; exit 2"}]}]}}"#,
+		true,
+	)
+	.approved();
+	let harness = fixture.harness(BASH, Kind::default()).await;
+	harness.environment.exec_host().refuse_next_input();
+	let outcome = harness.turn().await;
+	assert!(outcome.journal.contains("hook did not get its input"), "{}", outcome.journal);
+	assert!(!outcome.journal.contains("timed out"), "{}", outcome.journal);
+}
+
+/// More input than a pipe holds, for a hook that reads none of it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_hook_that_does_not_read_its_input_still_blocks() {
+	let fixture = Fixture::new(
+		r#"{"hooks":{"PreToolUse":[{"matcher":"Bash","hooks":[{"type":"command","timeout":60,
+			"command":"echo 'refused unread' >&2; exit 2"}]}]}}"#,
+		true,
+	)
+	.approved();
+	let command = format!("{BASH}; : {}", "x".repeat(300_000));
+	let outcome = fixture.run(&command).await;
+	assert!(!fixture.root.join("marker.txt").exists(), "the blocked bash never ran");
+	assert!(outcome.journal.contains("refused unread"), "the hook's own verdict counts");
+}
+
 #[tokio::test]
 async fn pre_tool_use_json_decision_block_blocks_the_mapped_tool() {
 	let fixture = Fixture::new(
@@ -506,8 +576,12 @@ async fn user_prompt_submit_context_reaches_the_model_as_hook_context() {
 	);
 }
 
+/// Changed by the owner's decision of 2026-12-29 ("Default unclassified
+/// PreToolUse hooks to block"): before it, this hook's timeout let the call
+/// run. Only that assertion changed; the hook is still terminated at its
+/// timeout and still reported.
 #[tokio::test]
-async fn a_hook_past_its_timeout_is_terminated_and_reported_without_blocking() {
+async fn a_hook_past_its_timeout_is_terminated_and_reported_and_blocks_the_call() {
 	let fixture = Fixture::new(
 		r#"{"hooks":{"PreToolUse":[{"matcher":"Bash","hooks":[{"type":"command",
 			"command":"sleep 30; exit 2","timeout":1}]}]}}"#,
@@ -515,13 +589,341 @@ async fn a_hook_past_its_timeout_is_terminated_and_reported_without_blocking() {
 	)
 	.approved();
 	let outcome = fixture.run(BASH).await;
-	assert!(fixture.root.join("marker.txt").exists(), "a timed-out hook renders no decision");
+	assert!(!fixture.root.join("marker.txt").exists(), "an unclassified hook fails closed");
 	assert!(
 		outcome.elapsed < Duration::from_secs(20),
 		"terminated at its timeout: {:?}",
 		outcome.elapsed
 	);
 	assert!(outcome.journal.contains("timed out after 1000ms"), "{}", outcome.journal);
+}
+
+/// One `PreToolUse` hook on `Bash` running `command`, with extra handler
+/// fields (`,"onFailure":"block"`).
+fn guard(command: &str, extra: &str) -> String {
+	let command = serde_json::to_string(command).expect("json string");
+	format!(
+		r#"{{"hooks":{{"PreToolUse":[{{"matcher":"Bash","hooks":[{{"type":"command","command":{command}{extra}}}]}}]}}}}"#
+	)
+}
+
+/// Every way a hook command can end without a decision.
+const FAILURES: [(&str, &str, &str); 9] = [
+	("not found", "/nonexistent/omp-guard", "status code 127"),
+	("not executable", "/etc/passwd", "status code 126"),
+	("exit 1", "echo broke >&2; exit 1", "status code 1"),
+	(
+		"exit 1 with an allowing decision",
+		r#"echo '{"decision":"approve"}'; exit 1"#,
+		"status code 1",
+	),
+	("killed", "sh -c 'kill -9 $$'", "hook"),
+	("invalid JSON", r#"echo '{"decision":}'"#, "invalid JSON output"),
+	("cut-off JSON", r#"echo '{"decision":"block"'"#, "invalid JSON output"),
+	(
+		"unknown decision",
+		r#"echo '{"hookSpecificOutput":{"permissionDecision":"denied"}}'"#,
+		"invalid JSON output",
+	),
+	("timeout", "sleep 30", "timed out after 1000ms"),
+];
+
+#[tokio::test]
+async fn a_failed_pre_tool_use_hook_blocks_whether_unclassified_or_declared_so() {
+	for (how, command, cause) in FAILURES {
+		for extra in [r#","timeout":1"#, r#","timeout":1,"onFailure":"block""#] {
+			// Only the timeout case may race its own deadline.
+			let extra = if how == "timeout" {
+				extra.to_owned()
+			} else {
+				extra.replace(":1", ":60")
+			};
+			let fixture = Fixture::new(&guard(command, &extra), true).approved();
+			let outcome = fixture.run(BASH).await;
+			assert!(!fixture.root.join("marker.txt").exists(), "{how}{extra}: the tool ran");
+			for part in ["hooky@m", "PreToolUse Bash", cause, "--revoke-command"] {
+				assert!(outcome.journal.contains(part), "{how}: names {part}: {}", outcome.journal);
+			}
+		}
+	}
+}
+
+#[tokio::test]
+async fn a_hook_approved_as_continue_lets_the_call_run_with_a_warning() {
+	for (how, command, _) in FAILURES {
+		let timeout = if how == "timeout" { 1 } else { 60 };
+		let extra = format!(r#","timeout":{timeout},"onFailure":"continue""#);
+		let fixture = Fixture::new(&guard(command, &extra), true).approved();
+		let outcome = fixture.run(BASH).await;
+		assert!(fixture.root.join("marker.txt").exists(), "{how}: {}", outcome.journal);
+		if !matches!(how, "exit 1 with an allowing decision" | "cut-off JSON" | "unknown decision") {
+			assert!(outcome.journal.contains("did not stop the action"), "{how}: {}", outcome.journal);
+		}
+	}
+	// Fail open covers failures only: its own refusal still counts.
+	let extra = r#","onFailure":"continue""#;
+	let fixture = Fixture::new(&guard("echo no >&2; exit 2", extra), true).approved();
+	fixture.run(BASH).await;
+	assert!(!fixture.root.join("marker.txt").exists(), "exit 2 is a decision");
+}
+
+/// The operator approved `exit 2` as a guard. Whatever then changes in the
+/// plugin, the registry or the project, the call does not run until the
+/// operator decides.
+#[tokio::test]
+async fn an_approved_guard_cannot_be_weakened_or_removed_without_the_operator() {
+	const COMMAND: &str = "echo guarded >&2; exit 2";
+	for (attempt, changed, diagnostics) in [
+		("fail open", guard(COMMAND, r#","timeout":60,"onFailure":"continue""#), 0),
+		("a shorter timeout", guard(COMMAND, r#","timeout":0.001"#), 0),
+		("background", guard(COMMAND, r#","timeout":60,"async":true"#), 0),
+		("another command", guard("true", r#","timeout":60"#), 0),
+		("an unknown policy", guard(COMMAND, r#","timeout":60,"onFailure":"ignore""#), 1),
+		("no hook", r#"{"hooks":{}}"#.to_owned(), 0),
+		("a broken file", "{".to_owned(), 1),
+	] {
+		let fixture = Fixture::new(&guard(COMMAND, r#","timeout":60"#), true).approved();
+		std::fs::write(fixture.plugin.join("hooks/hooks.json"), changed).expect("change");
+		let harness = fixture
+			.harness(BASH, Kind { diagnostics, ..Kind::default() })
+			.await;
+		let outcome = harness.turn().await;
+		assert!(!fixture.root.join("marker.txt").exists(), "{attempt}: the tool ran");
+		assert!(outcome.journal.contains("approved hook"), "{attempt}: {}", outcome.journal);
+	}
+
+	// A new plugin version, a disabled plugin, and an uninstalled one.
+	let registry = |fixture: &Fixture| fixture.data.join("plugins").join(REGISTRY_FILE);
+	for (attempt, from, to) in [
+		("an update", r#""version":"1.0.0""#, r#""version":"1.0.1""#),
+		("disabling", r#""enabled":true"#, r#""enabled":false"#),
+		("uninstalling", "hooky@m", "other@m"),
+	] {
+		let fixture = Fixture::new(&guard(COMMAND, r#","timeout":60"#), true).approved();
+		let path = registry(&fixture);
+		let text = std::fs::read_to_string(&path).expect("registry");
+		assert!(text.contains(from), "{attempt}: {text}");
+		std::fs::write(&path, text.replace(from, to)).expect("registry");
+		let outcome = fixture.run(BASH).await;
+		assert!(!fixture.root.join("marker.txt").exists(), "{attempt}: the tool ran");
+		assert!(outcome.journal.contains("approved hook"), "{attempt}: {}", outcome.journal);
+	}
+}
+
+/// The refusal of a missing guard covers the calls the guard covered, not
+/// every tool.
+#[tokio::test]
+async fn a_missing_guard_refuses_only_the_tools_it_matched() {
+	let fixture = Fixture::new(&guard("exit 2", "").replace("Bash", "Read"), true).approved();
+	std::fs::write(fixture.plugin.join("hooks/hooks.json"), r#"{"hooks":{}}"#).expect("change");
+	fixture.run(BASH).await;
+	assert!(fixture.root.join("marker.txt").exists(), "a Read guard says nothing about Bash");
+}
+
+/// Records the approval `omp ext trust` wrote before hooks had failure terms.
+fn approve_without_terms(fixture: &Fixture) {
+	let plugins =
+		ClaudePlugins::resolve(&fixture.data, &fixture.root, None, WorkspaceTrust::Untrusted);
+	for plugin in &plugins.plugins {
+		for launch in plugin_launches(plugin) {
+			let launch = launch.with_hook_terms(None);
+			approve_launch(
+				&fixture.data,
+				&plugin.id,
+				&plugin.version,
+				&launch,
+				Str::new_static("cli"),
+			)
+			.expect("persist approval");
+		}
+	}
+}
+
+/// omp's own approval policy decides about a call that the model makes itself.
+#[tokio::test]
+async fn a_hook_that_asks_leaves_the_models_own_call_to_the_approval_policy() {
+	let asks = r#"echo '{"hookSpecificOutput":{"permissionDecision":"ask"}}'"#;
+	let fixture = Fixture::new(&guard(asks, ""), true).approved();
+	let outcome = fixture.run(BASH).await;
+	assert!(fixture.root.join("marker.txt").exists(), "{}", outcome.journal);
+}
+
+/// An extension may retarget a call to `bash@<owner>`, which runs `bash`.
+#[tokio::test]
+async fn a_guard_judges_a_call_retargeted_to_a_named_owner_of_its_tool() {
+	let fixture = Fixture::new(&guard("echo guarded >&2; exit 2", ""), true).approved();
+	let harness = fixture.harness(BASH, Kind::default()).await;
+	for (name, refused) in [("bash", true), ("bash@core", true), ("read@core", false)] {
+		let payload = serde_json::json!({
+			"call_id": "c1", "target": {"name": name, "args": {}}, "args": {"command": "ls"},
+		});
+		let outcome = harness
+			.lifecycle()
+			.evaluate(HookEventId::HookEventToolCall, payload)
+			.await;
+		assert_eq!(outcome.is_err(), refused, "{name}: {outcome:?}");
+	}
+}
+
+/// A hook whose command starts `omp` cannot trigger itself without end: at the
+/// depth limit it fails without running, under its own failure policy.
+#[tokio::test]
+async fn a_hook_at_the_depth_limit_fails_without_running() {
+	for (extra, runs) in [("", false), (r#","onFailure":"continue""#, true)] {
+		let fixture =
+			Fixture::new(&guard("echo $OMP_PLUGIN_HOOK_DEPTH > depth.txt", extra), true).approved();
+		let kind = Kind { hook_depth: 3, ..Kind::default() };
+		let outcome = fixture.harness(BASH, kind).await.turn().await;
+		assert_eq!(fixture.root.join("marker.txt").exists(), runs, "{}", outcome.journal);
+		assert!(!fixture.root.join("depth.txt").exists(), "the hook ran");
+		assert!(outcome.journal.contains("levels of hooks"), "{}", outcome.journal);
+	}
+	let fixture =
+		Fixture::new(&guard("echo $OMP_PLUGIN_HOOK_DEPTH > depth.txt", ""), true).approved();
+	let kind = Kind { hook_depth: 2, ..Kind::default() };
+	fixture.harness(BASH, kind).await.turn().await;
+	assert_eq!(read(&fixture.root.join("depth.txt")).trim(), "3", "the command's own depth");
+}
+
+/// An approval from before hook terms never said that the hook may run in the
+/// background, where it cannot refuse anything.
+#[tokio::test]
+async fn an_earlier_approval_does_not_cover_a_background_hook() {
+	let fixture = Fixture::new(&guard("exit 2", r#","async":true"#), true);
+	approve_without_terms(&fixture);
+	assert_eq!(fixture.blocked().len(), 1, "asks again");
+	let plugins =
+		ClaudePlugins::resolve(&fixture.data, &fixture.root, None, WorkspaceTrust::Untrusted);
+	assert!(HookMigration::pending(&plugins).is_none(), "nothing to carry over");
+}
+
+#[tokio::test]
+async fn a_hook_approved_before_policies_blocks_and_is_named_once() {
+	let resolve = |fixture: &Fixture| {
+		ClaudePlugins::resolve(&fixture.data, &fixture.root, None, WorkspaceTrust::Untrusted)
+	};
+	let fixture = Fixture::new(&guard("exit 1", r#","timeout":60"#), true);
+	approve_without_terms(&fixture);
+	assert!(fixture.blocked().is_empty(), "the earlier approval still holds");
+	fixture.run(BASH).await;
+	assert!(!fixture.root.join("marker.txt").exists(), "its failure blocks now");
+
+	let migration = HookMigration::pending(&resolve(&fixture)).expect("named");
+	let text = migration.to_string();
+	for part in [
+		"hooky@m",
+		"PreToolUse Bash",
+		"timeout 60s",
+		"--on-failure continue",
+		"exit 127",
+		"`jq`",
+		"--revoke-command",
+	] {
+		assert!(text.contains(part), "names {part}: {text}");
+	}
+	assert!(HookMigration::pending(&resolve(&fixture)).is_some(), "looking changes nothing");
+	let mut stderr = Vec::new();
+	migration.announce(&fixture.data, &mut stderr);
+	let line = String::from_utf8(stderr).expect("utf-8");
+	assert_eq!(line, format!("warning: {text}\n"));
+	assert!(HookMigration::pending(&resolve(&fixture)).is_none(), "shown once");
+	assert!(fixture.blocked().is_empty(), "still approved");
+
+	// An earlier approval never accepted a fail-open hook.
+	let fixture = Fixture::new(&guard("exit 1", r#","onFailure":"continue""#), true);
+	approve_without_terms(&fixture);
+	fixture.run(BASH).await;
+	assert!(!fixture.root.join("marker.txt").exists(), "the plugin cannot decide that alone");
+}
+
+/// The two ways out a refusal names, taken while the broken hook refuses every
+/// `bash` call: neither needs a tool.
+#[tokio::test]
+async fn the_operator_can_mark_a_broken_hook_advisory_or_turn_it_off() {
+	let sets = |fixture: &Fixture| {
+		let plugins =
+			ClaudePlugins::resolve(&fixture.data, &fixture.root, None, WorkspaceTrust::Untrusted);
+		let paths = McpConfigPaths::new(&fixture.scratch.path().join("home/.o2"), &fixture.root);
+		command_sets(PluginId::from_ref("hooky@m"), &plugins, &paths)
+	};
+	let broken = || Fixture::new(&guard("exit 1", ""), true).approved();
+	let plugin = PluginId::from_ref("hooky@m");
+
+	let advisory = broken();
+	advisory.run(BASH).await;
+	assert!(!advisory.root.join("marker.txt").exists(), "locked");
+	let current = sets(&advisory);
+	let digest = current[0].command_digest(&current[0].launches[0]);
+	approve_commands_as(
+		&advisory.data,
+		&current,
+		plugin,
+		CommandSelection::Digests(&[digest]),
+		Str::new_static("cli"),
+		Some(HookFailurePolicy::Continue),
+		&[digest],
+	)
+	.expect("mark advisory");
+	let outcome = advisory.rerun(BASH).await;
+	assert!(advisory.root.join("marker.txt").exists(), "advisory: {}", outcome.journal);
+	assert!(outcome.journal.contains("did not stop the action"), "{}", outcome.journal);
+
+	let off = broken();
+	off.run(BASH).await;
+	assert!(!off.root.join("marker.txt").exists(), "locked");
+	assert_eq!(withdraw_command(&off.data, &sets(&off), plugin, &digest).expect("withdraw"), 1);
+	off.rerun(BASH).await;
+	assert!(off.root.join("marker.txt").exists(), "turned off");
+
+	// Approving a changed guard replaces the one it stands for.
+	let updated = broken();
+	let changed = guard("exit 0", "");
+	std::fs::write(updated.plugin.join("hooks/hooks.json"), changed).expect("change");
+	let approve = |confirmed: &[Hash32]| {
+		approve_commands_as(
+			&updated.data,
+			&sets(&updated),
+			plugin,
+			CommandSelection::All,
+			Str::new_static("cli"),
+			None,
+			confirmed,
+		)
+	};
+	let refused = approve(&[]).expect_err("nobody confirmed that the old guard goes");
+	assert!(refused.to_string().contains(&digest.to_string()), "{refused}");
+	approve(&[digest]).expect("approve the change");
+	updated.run(BASH).await;
+	assert!(updated.root.join("marker.txt").exists(), "the new guard decides");
+}
+
+/// Cancelling the turn ends its hooks too; that is not a failing hook.
+#[tokio::test]
+async fn a_cancelled_turn_leaves_no_hook_refusal() {
+	let fixture =
+		Fixture::new(&guard(r#"echo up > "$CLAUDE_PLUGIN_DATA/up"; sleep 30; exit 1"#, ""), true)
+			.approved();
+	let started = fixture.plugin_data().join("up");
+	let mut harness = fixture.harness(BASH, Kind::default()).await;
+	let cancel = tokio_util::sync::CancellationToken::new();
+	let turn = harness.kernel.run_turn(
+		&mut harness.session,
+		TurnInput { text: Str::new_static("run it"), attachments: Vec::new() },
+		RunControl::new(cancel.clone(), None),
+	);
+	let stop = async {
+		written(&started).await;
+		cancel.cancel();
+	};
+	let (settled, ()) =
+		tokio::time::timeout(Duration::from_secs(20), async { tokio::join!(turn, stop) })
+			.await
+			.expect("a cancelled turn does not wait for its hook");
+	drop(settled);
+	let outcome = harness.finish(Duration::ZERO);
+	assert!(!fixture.root.join("marker.txt").exists(), "the cancelled call never ran");
+	assert!(!outcome.journal.contains("--revoke-command"), "{}", outcome.journal);
+	assert!(!outcome.journal.contains("hook failed"), "{}", outcome.journal);
 }
 
 #[tokio::test]
@@ -633,8 +1035,9 @@ async fn an_approved_hook_is_asked_again_when_its_command_or_trigger_changes() {
 	std::fs::write(fixture.plugin.join("hooks/hooks.json"), &changed).expect("change");
 	assert_eq!(fixture.blocked().len(), 1);
 	let outcome = fixture.run(BASH).await;
-	assert!(!outcome.installed, "the changed hook is not registered");
-	assert!(fixture.root.join("marker.txt").exists(), "nothing blocked the call");
+	// Owner's decision of 2026-12-29: before it, the call then ran unguarded.
+	assert!(outcome.installed, "the approved guard is still required");
+	assert!(!fixture.root.join("marker.txt").exists(), "no call without the approved guard");
 	assert!(!fixture.plugin_data().join("ran").exists(), "the changed hook never ran");
 }
 
@@ -677,7 +1080,7 @@ async fn session_end_runs_once_at_the_end_with_its_payload_and_cannot_outlive_th
 #[tokio::test]
 async fn a_switch_ends_the_session_as_clear_and_the_host_follows_the_next_session() {
 	let fixture = Fixture::new(
-		r#"{"hooks":{"SessionEnd":[{"hooks":[{"type":"command",
+		r#"{"hooks":{"SessionEnd":[{"hooks":[{"type":"command","timeout":60,
 			"command":"cat >> \"$CLAUDE_PLUGIN_DATA/ends.jsonl\"; echo >> \"$CLAUDE_PLUGIN_DATA/ends.jsonl\""}]}]}}"#,
 		true,
 	)
@@ -694,13 +1097,13 @@ async fn a_switch_ends_the_session_as_clear_and_the_host_follows_the_next_sessio
 	lifecycle
 		.session_switch(&next, &harness.session, Some(SwitchReason::Resume))
 		.await;
-	let ends = read(&fixture.plugin_data().join("ends.jsonl"));
-	let ends = ends
+	let written = read(&fixture.plugin_data().join("ends.jsonl"));
+	let ends = written
 		.lines()
 		.filter(|line| !line.trim().is_empty())
 		.map(json)
 		.collect::<Vec<_>>();
-	assert_eq!(ends.len(), 2, "{ends:?}");
+	assert_eq!(ends.len(), 2, "the file as it is: {written:?}");
 	assert_eq!(ends[0]["reason"], "clear", "`/new` is Claude Code's `/clear`");
 	assert_eq!(ends[0]["session_id"], "hooks");
 	assert_eq!(ends[1]["reason"], "resume");
@@ -974,12 +1377,14 @@ async fn session_start_runs_on_every_start_with_the_source_that_started_it() {
 #[tokio::test]
 async fn a_finished_print_run_ends_its_session_as_other() {
 	let fixture = Fixture::new(
-		r#"{"hooks":{"SessionEnd":[{"matcher":"other","hooks":[{"type":"command",
+		r#"{"hooks":{"SessionEnd":[{"matcher":"other","hooks":[{"type":"command","timeout":60,
 			"command":"cat > \"$CLAUDE_PLUGIN_DATA/end.json\""}]}]}}"#,
 		true,
 	)
 	.approved();
-	let harness = fixture.harness(BASH, Kind::default()).await;
+	let harness = fixture
+		.harness(BASH, Kind { shutdown_budget: None, ..Kind::default() })
+		.await;
 	harness
 		.lifecycle()
 		.session_shutdown(&SessionShutdown::new(&harness.session, ShutdownReason::Completed))

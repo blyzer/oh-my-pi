@@ -55,13 +55,17 @@ use std::{
 	fs, io,
 	path::{Path, PathBuf},
 	sync::Arc,
+	time::Duration,
 };
 
 use omp_core::{Hash32, Str};
 use serde::{Deserialize, Serialize};
 use strum::{Display as StrumDisplay, IntoStaticStr};
 
-use crate::claude_plugin::{expand_plugin_vars, resolve_plugin_command};
+use crate::{
+	claude_hooks::HookFailurePolicy,
+	claude_plugin::{expand_plugin_vars, resolve_plugin_command},
+};
 
 /// Domain separator of [`plugin_command_digest`]'s canonical encoding. `v2`
 /// binds the plugin files a launch names; `v1` approvals match nothing.
@@ -145,6 +149,34 @@ pub enum PluginLaunchKind {
 	Hook,
 }
 
+/// What an approval of a hook that can block binds beside its command: what
+/// its failure does, and when it counts as failed.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct HookTerms {
+	/// What a failure does to the action.
+	pub on_failure: HookFailurePolicy,
+	/// How long it may run.
+	pub timeout:    Duration,
+	/// Runs in the background, so it never decides anything.
+	pub detached:   bool,
+	/// The project whose own registry installed the plugin; not in the digest.
+	pub project:    Option<Str>,
+}
+
+impl Display for HookTerms {
+	fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+		if self.detached {
+			return formatter.write_str("it runs in the background and never blocks");
+		}
+		let effect = if self.on_failure == HookFailurePolicy::Block {
+			"blocks the action"
+		} else {
+			"lets the action go ahead"
+		};
+		write!(formatter, "its failure {effect}, timeout {:?}", self.timeout)
+	}
+}
+
 /// One process a plugin declaration would start, as the launching seam
 /// resolved it (plugin variables expanded, relative commands rooted).
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -168,6 +200,9 @@ pub struct PluginLaunch {
 	/// The plugin files it names, by content ([`Self::with_plugin_files`]);
 	/// none until the launching seam binds them.
 	pub files:   PluginFiles,
+	/// The failure terms of a hook that can block; `None` for every other
+	/// launch.
+	pub hook:    Option<HookTerms>,
 }
 
 impl PluginLaunch {
@@ -191,7 +226,23 @@ impl PluginLaunch {
 			env: env.into(),
 			cwd: None,
 			files: PluginFiles::default(),
+			hook: None,
 		}
+	}
+
+	/// Whether it is a hook with terms that runs in the background. An
+	/// approval without terms never covers one: it did not say that the hook
+	/// may stop deciding.
+	#[must_use]
+	pub fn is_detached_hook(&self) -> bool {
+		self.hook.as_ref().is_some_and(|terms| terms.detached)
+	}
+
+	/// The same hook launch under `terms`.
+	#[must_use]
+	pub fn with_hook_terms(mut self, terms: Option<HookTerms>) -> Self {
+		self.hook = terms;
+		self
 	}
 
 	/// The same launch run in the working directory `cwd`.
@@ -511,8 +562,10 @@ fn write_word(formatter: &mut fmt::Formatter<'_>, word: &str) -> fmt::Result {
 /// reads on stdin and what its output can decide (deny a tool call, add
 /// model context, continue a stopped turn), and the matcher decides when it
 /// runs, so moving an approved command to another event or widening its
-/// matcher asks again. A hook's timeout and `async` flag are not: they bound
-/// or discard what the approved command does, never what runs or when.
+/// matcher asks again. So are the terms of a hook that can block
+/// ([`HookTerms`]: `onFailure`, timeout, `async`): each could turn an approved
+/// guard into one that lets calls through. The timeout and `async` flag of
+/// every other hook are not.
 #[must_use]
 pub fn plugin_command_digest(
 	plugin_id: &PluginId<str>,
@@ -548,6 +601,13 @@ pub fn plugin_command_digest(
 		field(b"hook");
 		field(launch.server.as_bytes());
 	}
+	if let Some(terms) = &launch.hook {
+		let on_failure: &'static str = terms.on_failure.into();
+		field(b"hook-terms");
+		field(on_failure.as_bytes());
+		field(&terms.timeout.as_nanos().to_le_bytes());
+		field(&[u8::from(terms.detached)]);
+	}
 	match &launch.files {
 		PluginFiles::Hashed(files) => {
 			field(b"files");
@@ -565,6 +625,20 @@ pub fn plugin_command_digest(
 		},
 	}
 	hasher.finalize()
+}
+
+/// The key an approval of `launch` had before hook terms were bound; `None`
+/// when it has no terms. Such an approval still admits the hook, which then
+/// always fails closed, until the host binds it to its terms.
+#[must_use]
+pub fn plugin_command_digest_without_terms(
+	plugin_id: &PluginId<str>,
+	version: &str,
+	launch: &PluginLaunch,
+) -> Option<Hash32> {
+	launch.hook.as_ref()?;
+	let bare = launch.clone().with_hook_terms(None);
+	Some(plugin_command_digest(plugin_id, version, &bare))
 }
 
 /// The operator's plugin command approvals, read once from the local grant
@@ -598,6 +672,22 @@ impl CommandApprovals {
 	#[must_use]
 	pub fn approves(&self, plugin: &PluginId<str>, digest: &Hash32) -> bool {
 		self.of(plugin).any(|approved| approved == *digest)
+	}
+
+	/// Whether the operator approved `launch` of `plugin` at `version`, also
+	/// by an approval from before hook terms were bound
+	/// ([`plugin_command_digest_without_terms`]).
+	#[must_use]
+	pub fn approves_launch(
+		&self,
+		plugin: &PluginId<str>,
+		version: &str,
+		launch: &PluginLaunch,
+	) -> bool {
+		self.approves(plugin, &plugin_command_digest(plugin, version, launch))
+			|| (!launch.is_detached_hook()
+				&& plugin_command_digest_without_terms(plugin, version, launch)
+					.is_some_and(|digest| self.approves(plugin, &digest)))
 	}
 
 	/// Admits `launch` of `plugin` at `version` when the operator approved
@@ -650,16 +740,19 @@ pub struct PluginCommandBlocked {
 	/// approved at all.
 	#[source]
 	pub unreadable:      Option<Arc<PluginFileUnreadable>>,
+	/// What approving it accepts, for a hook that can block.
+	pub terms:           Option<Box<HookTerms>>,
 }
 
 impl PluginCommandBlocked {
 	/// The refusal of `launch` for `plugin`, whose approval key is `digest`.
 	#[must_use]
 	pub fn new(plugin: PluginId, launch: PluginLaunch, digest: Hash32) -> Self {
-		let PluginLaunch { kind, server, command, args, env: _, cwd: _, files } = launch;
+		let PluginLaunch { kind, server, command, args, env: _, cwd: _, files, hook } = launch;
 		let argv = std::iter::once(command).chain(args).collect();
 		let unreadable = files.unreadable().cloned();
-		Self { plugin, kind, approved_others: false, server, argv, digest, unreadable }
+		let terms = hook.map(Box::new);
+		Self { plugin, kind, approved_others: false, server, argv, digest, unreadable, terms }
 	}
 
 	/// The same refusal, noting whether the operator approved other launches
@@ -703,7 +796,8 @@ pub struct Refusal<'a> {
 
 impl Display for Refusal<'_> {
 	fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-		let PluginCommandBlocked { plugin, digest, approved_others, unreadable, .. } = self.blocked;
+		let PluginCommandBlocked { plugin, digest, approved_others, unreadable, terms, .. } =
+			self.blocked;
 		if let Some(unreadable) = unreadable {
 			return write!(
 				formatter,
@@ -723,7 +817,11 @@ impl Display for Refusal<'_> {
 			formatter,
 			", so it does not run; approve it with `omp ext trust {plugin} --approve-command \
 			 {digest}` and start a new session"
-		)
+		)?;
+		if let Some(terms) = terms {
+			write!(formatter, " (once approved, {terms})")?;
+		}
+		Ok(())
 	}
 }
 
@@ -731,7 +829,7 @@ impl Display for Refusal<'_> {
 // and carried in plugin diagnostic lists; keep it below clippy's 128-byte
 // large-error threshold.
 const _: () =
-	assert!(size_of::<PluginCommandBlocked>() <= 112, "PluginCommandBlocked must stay compact");
+	assert!(size_of::<PluginCommandBlocked>() <= 120, "PluginCommandBlocked must stay compact");
 
 #[cfg(test)]
 mod tests {

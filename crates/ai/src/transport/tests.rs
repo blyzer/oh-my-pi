@@ -196,6 +196,7 @@ fn request(
 			bounds: SizeBounds { request_body: 1024, frame: 1024, response: 1024 },
 			sealed_body: None,
 			adjustments: Vec::new(),
+			prompt_cache: None,
 		},
 		credentials: None,
 		signature: None,

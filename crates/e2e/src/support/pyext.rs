@@ -11,7 +11,8 @@ use omp_core::{ArtifactDigest, Provenance, Str};
 use omp_envd::{
 	EnvServer, ExtensionDataBinding,
 	exthost::{
-		ActivationTrigger, DeclarationSet, ExtensionManifest, ServiceManifest, ToolDeclarationKey,
+		ActivationTrigger, DeclarationSet, ExtensionManifest, HookDeclarationKey, ServiceManifest,
+		ToolDeclarationKey,
 	},
 	policy::Grants,
 	worker::{ExtHostSpec, HostKey},
@@ -27,6 +28,8 @@ pub struct PythonExtension {
 	module:      &'static str,
 	source:      &'static str,
 	tools:       &'static [&'static str],
+	parents:     &'static [(&'static str, &'static str, u16)],
+	hooks:       &'static [&'static str],
 	trusted:     bool,
 	data_grants: &'static [&'static str],
 }
@@ -44,13 +47,30 @@ impl PythonExtension {
 		source: &'static str,
 		tools: &'static [&'static str],
 	) -> Self {
-		Self { module, source, tools, trusted: false, data_grants: &[] }
+		Self { module, source, tools, parents: &[], hooks: &[], trusted: false, data_grants: &[] }
 	}
 
 	/// Lets the module publish hooks its manifest does not declare, as an
 	/// operator-trusted module may.
 	pub const fn trusting(mut self) -> Self {
 		self.trusted = true;
+		self
+	}
+
+	/// Declares these hooks in the manifest, each as `event/phase` with the
+	/// failure class `fail-closed`.
+	pub const fn declaring_guards(mut self, hooks: &'static [&'static str]) -> Self {
+		self.hooks = hooks;
+		self
+	}
+
+	/// Declares dynamic device parents (`omp.devices.parent`) in the manifest,
+	/// each as `(name, family, rev)`, so their leaves can be mounted at runtime.
+	pub const fn declaring_parents(
+		mut self,
+		parents: &'static [(&'static str, &'static str, u16)],
+	) -> Self {
+		self.parents = parents;
 		self
 	}
 
@@ -67,15 +87,9 @@ impl PythonExtension {
 		format!("{}.1", self.module)
 	}
 
-	/// Writes the module under `root` and builds the host spec and DATA
-	/// endpoint scoped to `session_id` and `generation`.
-	pub(super) fn install(
-		&self,
-		root: &Path,
-		state: &Path,
-		session_id: &str,
-		generation: u64,
-	) -> Result<ExtensionInstall> {
+	/// Writes the module under `root` and builds the host spec, for a
+	/// composition that binds the DATA endpoint itself.
+	pub fn host_spec(&self, root: &Path) -> Result<ExtHostSpec> {
 		let entry = root.join(format!("{}.py", self.module));
 		fs::write(&entry, self.source).context("install extension module")?;
 		let key = HostKey::new("workspace", "trusted", self.module);
@@ -88,11 +102,17 @@ impl PythonExtension {
 			key.tier().clone(),
 			1,
 		);
-		let keys: Vec<ToolDeclarationKey> = self
+		let mut keys: Vec<ToolDeclarationKey> = self
 			.tools
 			.iter()
 			.map(|name| ToolDeclarationKey::new(*name, self.module, 1))
 			.collect();
+		keys.extend(
+			self
+				.parents
+				.iter()
+				.map(|&(name, family, rev)| ToolDeclarationKey::new(name, family, rev)),
+		);
 		let declarations: Vec<StaticDeclaration> = keys
 			.iter()
 			.map(|tool| {
@@ -109,15 +129,41 @@ impl PythonExtension {
 				}
 			})
 			.collect();
+		let hooks: Vec<StaticDeclaration> = self
+			.hooks
+			.iter()
+			.map(|hook| StaticDeclaration {
+				id: Str::new_static(hook),
+				kind: Str::new_static("hook"),
+				module: Str::new_static(self.module),
+				key: Str::new_static(hook),
+				trigger: Str::new_static("eager-prompt"),
+				api: 1,
+				failure: Str::new_static("fail-closed"),
+				..StaticDeclaration::default()
+			})
+			.collect();
+		let hook_keys = self
+			.hooks
+			.iter()
+			.map(|hook| {
+				let (event, phase) = hook.split_once('/').context("a hook key is event/phase")?;
+				let phase = phase
+					.parse()
+					.map_err(|_| error(format!("unknown hook phase in {hook}")))?;
+				Ok(HookDeclarationKey { event: Str::new_static(event), phase })
+			})
+			.collect::<Result<Vec<_>>>()?;
 		let mut manifest = ExtensionManifest::new_with_static(
 			provenance,
 			Str::new_static(self.module),
 			[],
-			DeclarationSet::new(keys, []),
+			DeclarationSet::new(keys, hook_keys),
 			ServiceManifest::default(),
 			StaticDeclarations {
-				ordered: declarations.clone().into_boxed_slice(),
+				ordered: declarations.iter().chain(&hooks).cloned().collect(),
 				tools: declarations.into_boxed_slice(),
+				hooks: hooks.into_boxed_slice(),
 				..StaticDeclarations::default()
 			},
 			[],
@@ -126,12 +172,30 @@ impl PythonExtension {
 		if self.trusted {
 			manifest.trust_runtime_declarations();
 		}
-		let mut spec = ExtHostSpec::new(key.clone(), manifest);
+		let mut spec = ExtHostSpec::new(key, manifest);
 		spec.data_grants = Grants::supported(self.data_grants.iter().copied());
 		spec.python_site = Some(root.to_path_buf());
 		spec.entry_path = Some(entry);
-		let mut binding =
-			ExtensionDataBinding::scoped(state, key, session_id, generation, spec.data_grants.clone());
+		Ok(spec)
+	}
+
+	/// [`Self::host_spec`] with a DATA endpoint scoped to `session_id` and
+	/// `generation`.
+	pub(super) fn install(
+		&self,
+		root: &Path,
+		state: &Path,
+		session_id: &str,
+		generation: u64,
+	) -> Result<ExtensionInstall> {
+		let mut spec = self.host_spec(root)?;
+		let mut binding = ExtensionDataBinding::scoped(
+			state,
+			spec.key.clone(),
+			session_id,
+			generation,
+			spec.data_grants.clone(),
+		);
 		binding
 			.prepare_endpoint()
 			.context("prepare scoped extension DATA socket")?;

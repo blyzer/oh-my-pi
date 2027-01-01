@@ -16,9 +16,9 @@ use std::{
 	time::{SystemTime, UNIX_EPOCH},
 };
 
-use omp_shell::PathAccess;
+use omp_shell::{PathAccess, PathPolicy};
 
-use crate::host::Host;
+use crate::host::{Host, open_resolved_write_with_mode};
 
 /// Unique-name attempts before giving up on a sibling temporary file.
 const TEMP_ATTEMPTS: usize = 16;
@@ -118,8 +118,8 @@ pub(crate) fn replace_observed(
 
 /// Creates a uniquely named `.<base>.<tag>.<unique>` file in `dir` with
 /// create-new, retrying on collision. The file is created with `create_mode`
-/// (before the umask), so a caller passing a mode no wider than its target's
-/// never has a moment when the temporary file is wider.
+/// less the umask of the session, so a caller passing a mode no wider than its
+/// target's never has a moment when the temporary file is wider.
 pub(crate) fn create_sibling_temp(
 	host: &Host,
 	dir: &Path,
@@ -127,9 +127,23 @@ pub(crate) fn create_sibling_temp(
 	tag: &str,
 	create_mode: u32,
 ) -> io::Result<(OsString, File)> {
+	let policy = host.path_policy().map(|policy| &**policy);
+	let create_mode = create_mode & !host.umask();
+	create_resolved_sibling_temp(policy, &host.resolve(dir), base, tag, create_mode)
+}
+
+/// [`create_sibling_temp`] for an absolute `dir`, without a [`Host`].
+pub(crate) fn create_resolved_sibling_temp(
+	policy: Option<&dyn PathPolicy>,
+	dir: &Path,
+	base: &OsStr,
+	tag: &str,
+	create_mode: u32,
+) -> io::Result<(OsString, File)> {
 	for _ in 0..TEMP_ATTEMPTS {
 		let name = temp_name(base, tag);
-		match host.open_write_with_mode(dir.join(&name), PathAccess::CreateNew, create_mode) {
+		let path = dir.join(&name);
+		match open_resolved_write_with_mode(policy, &path, PathAccess::CreateNew, create_mode) {
 			Ok(file) => return Ok((name, file)),
 			Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {},
 			Err(error) => return Err(error),

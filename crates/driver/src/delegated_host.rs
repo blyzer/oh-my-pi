@@ -32,6 +32,13 @@
 //! or malformed digest) or both digest prefixes (a mismatch), never as an
 //! unknown executor.
 //!
+//! # Authorization
+//!
+//! omp starts these programs and does not confine them, and what their own
+//! sandboxes enforce is not verified. [`run_delegated_turn`] therefore starts
+//! none without an [`ExternalAuthorization`], which exists only for a row that
+//! the user wrote with `omp trust --external` ([`omp_ext::external_agent`]).
+//!
 //! # Host function
 //!
 //! [`run_delegated_turn`] composes `start_session` + `ActiveSession::run_turn`
@@ -66,9 +73,9 @@ use std::{
 use flume::Sender;
 use omp_agent::delegated::{
 	ActiveSession, Capabilities, CliVersion, DelegatedEvent, DelegatedExecutor, DelegatedPolicy,
-	DelegatedPrompt, ExecutionMode, ExecutorError, ExecutorId, FeatureSet, LifecycleEvent,
-	PermissionResolver, PromptRole, PromptSection, SessionRequest, TurnInput, TurnLimits,
-	TurnReport, UnknownAuth, VersionRange, start_session,
+	DelegatedPrompt, ExecutionMode, ExecutorError, ExecutorId, FeatureSet, LaunchRefusal,
+	LifecycleEvent, PermissionResolver, PromptRole, PromptSection, SessionRequest, TurnInput,
+	TurnLimits, TurnReport, UnknownAuth, VersionRange, start_session,
 };
 use omp_con::Ctx;
 use omp_core::{Hash32, Hash32ParseError, Str};
@@ -76,6 +83,10 @@ use omp_dom::{Handle, KnownTag, PropId, Sid, Tag};
 use omp_envd::{
 	acp_client::{AcpExecutor, ApprovedProgram, LaunchFault},
 	codex_app_server::CodexExecutor,
+};
+use omp_ext::{
+	external_agent::{ExternalProgram, WorkflowText, store_is_outside},
+	trust::{GrantsFile, GrantsFileError, grants_path},
 };
 use omp_journal::data::TurnReceipt;
 use omp_session::{Session, SessionError};
@@ -267,6 +278,34 @@ impl ExecutorRegistry {
 		self.codex_withheld.map(CodexWithheld::into_error)
 	}
 
+	/// The program that `id` would start, without starting it.
+	///
+	/// # Errors
+	///
+	/// The typed refusal of an executor that is not registered or whose program
+	/// was not approved.
+	pub fn external_program(&self, id: &ExecutorId) -> Result<ExternalProgram, DelegatedHostError> {
+		let approved = match self.get(id) {
+			Some(ExecutorKind::Codex(codex)) => codex.launch().map_err(CodexExecutor::launch_error),
+			Some(ExecutorKind::Acp(acp)) => acp
+				.launch()
+				.unwrap_or(Err(LaunchFault::Refused(LaunchRefusal::Unapproved)))
+				.map_err(|fault| acp.launch_error(fault)),
+			Some(ExecutorKind::Native) | None => {
+				return Err(
+					self
+						.withheld(id)
+						.unwrap_or_else(|| DelegatedHostError::UnknownExecutor { id: id.clone() }),
+				);
+			},
+		}?;
+		Ok(ExternalProgram {
+			executor:       Str::new(id.as_str()),
+			program:        approved.path().to_path_buf(),
+			program_digest: *approved.digest(),
+		})
+	}
+
 	/// Looks up an executor by its declared id.
 	///
 	/// Returns `None` when no executor with that id is registered.
@@ -279,6 +318,39 @@ impl ExecutorRegistry {
 	#[must_use]
 	pub fn executors(&self) -> &[ExecutorKind] {
 		&self.executors
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Authorization
+// ---------------------------------------------------------------------------
+
+/// The user's own answer that one workflow may start one program that omp does
+/// not confine. Only [`Self::find`] makes one.
+#[derive(Debug)]
+pub struct ExternalAuthorization {
+	agent: ExternalProgram,
+}
+
+impl ExternalAuthorization {
+	/// The user's answer for `agent` in `text`, when the grant file under
+	/// `data_dir` holds it and the project cannot have written that file.
+	///
+	/// # Errors
+	///
+	/// [`GrantsFileError`] when the grant file exists and cannot be read.
+	pub fn find(
+		data_dir: &Path,
+		text: &WorkflowText,
+		agent: ExternalProgram,
+	) -> Result<Option<Self>, GrantsFileError> {
+		if !store_is_outside(data_dir, &text.workspace) {
+			return Ok(None);
+		}
+		let grants = GrantsFile::read(&grants_path(data_dir))?;
+		Ok(grants
+			.authorizes_external(text, &agent)
+			.then_some(Self { agent }))
 	}
 }
 
@@ -301,9 +373,9 @@ pub enum DelegatedHostError {
 	/// Writing to the session journal failed.
 	#[error("session journal error")]
 	Session(#[source] SessionError),
-	/// The executor declares the requested policy but OMP cannot verify that it
-	/// enforces it.
-	#[error("executor `{id}` does not enforce the requested policy itself")]
+	/// The executor declares the requested policy, OMP cannot verify that it
+	/// enforces it, and the user did not authorize it anyway.
+	#[error("executor `{id}` is not confined by omp, and the user did not authorize it")]
 	PolicyNotEnforced {
 		/// The executor that was refused.
 		id: ExecutorId,
@@ -487,11 +559,14 @@ fn current_assistant_node(dom: &omp_dom::Dom) -> Result<Handle, SessionError> {
 /// [`DelegatedHostError::CodexDigestMalformed`], or
 /// [`DelegatedHostError::Executor`] wrapping the launch refusal (for example
 /// `LaunchRefused { reason: DigestMismatch }` or `ExecutableMissing`), never
-/// `UnknownExecutor`. [`DelegatedHostError::Executor`] on executor/session
-/// failure. [`DelegatedHostError::Session`] on journal failure.
+/// `UnknownExecutor`. [`DelegatedHostError::PolicyNotEnforced`] for a
+/// registered executor whose program `authorization` does not name; nothing is
+/// started. [`DelegatedHostError::Executor`] on executor/session failure.
+/// [`DelegatedHostError::Session`] on journal failure.
 pub async fn run_delegated_turn<R: PermissionResolver>(
 	registry: &ExecutorRegistry,
 	executor_id: &ExecutorId,
+	authorization: Option<&ExternalAuthorization>,
 	request: &SessionRequest,
 	input: &TurnInput,
 	limits: TurnLimits,
@@ -500,6 +575,12 @@ pub async fn run_delegated_turn<R: PermissionResolver>(
 	events: &Sender<DelegatedEvent>,
 	session: &mut Session,
 ) -> Result<TurnReport, DelegatedHostError> {
+	if let Some(ExecutorKind::Codex(_) | ExecutorKind::Acp(_)) = registry.get(executor_id) {
+		let agent = registry.external_program(executor_id)?;
+		if authorization.is_none_or(|authorization| authorization.agent != agent) {
+			return Err(DelegatedHostError::PolicyNotEnforced { id: executor_id.clone() });
+		}
+	}
 	match registry.get(executor_id) {
 		Some(ExecutorKind::Native) => {
 			// Native executor (ADR 0052 D5): the production host in production.rs
@@ -511,8 +592,8 @@ pub async fn run_delegated_turn<R: PermissionResolver>(
 		Some(ExecutorKind::Codex(executor)) => {
 			run_turn_on(executor, request, input, limits, &mut resolver, cancel, events, session).await
 		},
-		Some(ExecutorKind::Acp(_)) => {
-			Err(DelegatedHostError::PolicyNotEnforced { id: executor_id.clone() })
+		Some(ExecutorKind::Acp(executor)) => {
+			run_turn_on(executor, request, input, limits, &mut resolver, cancel, events, session).await
 		},
 		None => Err(
 			registry
@@ -600,6 +681,7 @@ fn final_text(events: &[DelegatedEvent]) -> Str {
 pub async fn run_delegated_prompt<R: PermissionResolver>(
 	registry: &ExecutorRegistry,
 	executor_id: &ExecutorId,
+	authorization: Option<&ExternalAuthorization>,
 	workdir: &Path,
 	text: &Str,
 	resolver: R,
@@ -611,6 +693,7 @@ pub async fn run_delegated_prompt<R: PermissionResolver>(
 	let outcome = run_delegated_turn(
 		registry,
 		executor_id,
+		authorization,
 		&request,
 		&input,
 		limits,
@@ -635,7 +718,7 @@ fn finish_prompt(
 }
 
 #[cfg(test)]
-async fn prompt_on<E: DelegatedExecutor, R: PermissionResolver>(
+pub(crate) async fn prompt_on<E: DelegatedExecutor, R: PermissionResolver>(
 	executor: &E,
 	workdir: &Path,
 	text: &Str,
@@ -1160,7 +1243,8 @@ mod tests {
 	#[tokio::test]
 	async fn an_acp_executor_is_refused_because_its_policy_is_declared_not_enforced() {
 		let ctx = Ctx::new();
-		ctx.exec("sv_delegated_devin_program /bin/true", Source::Console)
+		// A program that exists on Linux and on macOS, which has no `/bin/true`.
+		ctx.exec("sv_delegated_devin_program /usr/bin/true", Source::Console)
 			.unwrap();
 		let registry = ExecutorRegistry::from_ctx(&ctx);
 		let acp = registry
@@ -1175,6 +1259,7 @@ mod tests {
 		let result = run_delegated_prompt(
 			&registry,
 			&acp,
+			None,
 			&workdir(),
 			&Str::new_static("x"),
 			DenyAll,
@@ -1199,6 +1284,7 @@ mod tests {
 		let result = run_delegated_prompt(
 			&registry,
 			&CodexExecutor::executor_id(),
+			None,
 			&workdir(),
 			&Str::new_static("x"),
 			DenyAll,
@@ -1232,6 +1318,7 @@ mod tests {
 		let result = run_delegated_prompt(
 			&registry,
 			&CodexExecutor::executor_id(),
+			None,
 			&workdir(),
 			&Str::new_static("x"),
 			DenyAll,
@@ -1282,6 +1369,7 @@ mod tests {
 			let err = run_delegated_prompt(
 				&registry,
 				&CodexExecutor::executor_id(),
+				None,
 				&workdir(),
 				&Str::new_static("x"),
 				DenyAll,
@@ -1323,6 +1411,7 @@ mod tests {
 				let err = run_delegated_prompt(
 					&registry,
 					&CodexExecutor::executor_id(),
+					None,
 					&workdir(),
 					&Str::new_static("x"),
 					DenyAll,
@@ -1362,6 +1451,7 @@ mod tests {
 			let err = run_delegated_prompt(
 				&registry,
 				&CodexExecutor::executor_id(),
+				None,
 				&workdir(),
 				&Str::new_static("x"),
 				DenyAll,
@@ -1438,6 +1528,7 @@ mod tests {
 			let err = run_delegated_prompt(
 				&registry,
 				&CodexExecutor::executor_id(),
+				None,
 				&workdir(),
 				&Str::new_static("x"),
 				DenyAll,
@@ -1481,6 +1572,7 @@ mod tests {
 		let result = run_delegated_prompt(
 			&registry,
 			&ExecutorId::new_static("does-not-exist"),
+			None,
 			&workdir(),
 			&Str::new_static("x"),
 			DenyAll,

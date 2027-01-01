@@ -1,7 +1,4 @@
 //! GNU-compatible numeric and symbolic file-mode parsing.
-#[cfg(unix)]
-use rustix::fs;
-
 use crate::support::fault::fault;
 
 /// Applies an octal mode expression to `current_mode`.
@@ -157,21 +154,6 @@ pub(crate) fn parse_chmod(
 		};
 	}
 	Ok(mode)
-}
-
-/// Reads the process umask by atomically restoring it immediately after
-/// inspection.
-pub(crate) fn get_umask() -> u32 {
-	#[cfg(unix)]
-	{
-		let mask = rustix::process::umask(fs::Mode::empty());
-		let _ = rustix::process::umask(mask);
-		mask.bits().into()
-	}
-	#[cfg(not(unix))]
-	{
-		0o022
-	}
 }
 
 #[cfg(test)]

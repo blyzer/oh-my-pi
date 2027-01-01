@@ -21,8 +21,9 @@ use crate::{
 	answer::{Artifact, ArtifactBody, GenerationEvent, GenerationSummary, ImageArtifact},
 	body::BodySource,
 	call::{
-		Background, ChatRequest, Dimensions, FREEFORM_INPUT_PROPERTY, ImageFormat, ImageQuality,
-		ImageRequest, MediaInput, OpaqueJson, OperationCall, Setting, ToolInputConstraint,
+		Background, CacheLimit, ChatRequest, Dimensions, FREEFORM_INPUT_PROPERTY, ImageFormat,
+		ImageQuality, ImageRequest, MediaInput, OpaqueJson, OperationCall, Setting,
+		ToolInputConstraint,
 	},
 	catalog::{
 		ModalityBits, OperationKind, ProviderId, ReasoningEffort, RouteId, ThinkingEffort,
@@ -34,7 +35,7 @@ use crate::{
 	error::{Error, ErrorKind, RetryAction},
 	event::{BlockKind, ChatEvent, FinishReason, ToolCall, UsageUpdate},
 	id::{RequestId, ToolCallId},
-	receipt::{Adjustment, Cost, FeatureId, ReasonId, Usage, UsageSource},
+	receipt::{Adjustment, Cost, FeatureId, PromptCacheReport, ReasonId, Usage, UsageSource},
 	session::StoredProviderStateEvent,
 	transport::{Frame, FramingProtocol},
 };
@@ -816,6 +817,15 @@ pub enum ResponsesAdjustment {
 		field:  Str,
 		/// Typed capability or representation reason.
 		reason: Str,
+	},
+	/// A requested value was sent as another value.
+	Substituted {
+		/// Wire field whose value changed.
+		field: Str,
+		/// Requested value.
+		from:  Str,
+		/// Sent value.
+		to:    Str,
 	},
 }
 
@@ -2430,8 +2440,8 @@ impl OpenAiResponsesCodec {
 		request: &ChatRequest,
 	) -> Result<EncodedResponses, ResponsesEncodeError> {
 		use crate::call::{
-			CacheRetention, ContentPart, HostedTool, ReasoningVisibility, Role, Setting,
-			StructuredOutput, TextVerbosity, ToolChoice,
+			CacheRetention, CacheTtlLiteral, ContentPart, HostedTool, ReasoningVisibility, Role,
+			Setting, StructuredOutput, TextVerbosity, ToolChoice,
 		};
 
 		let target = context
@@ -2741,6 +2751,11 @@ impl OpenAiResponsesCodec {
 						});
 					},
 					ContentPart::CachePoint(retention) => {
+						if request.cache_limit == CacheLimit::Off
+							|| context.route.capability_limits.disable_prompt_caching
+						{
+							continue;
+						}
 						if context.policy.cache.supports_breakpoints == Some(true) {
 							let breakpoint = ResponsesPromptCacheBreakpoint { mode: sf!("explicit") };
 							if let Some(last) = content.last_mut() {
@@ -3169,7 +3184,13 @@ impl OpenAiResponsesCodec {
 			(verbosity.is_some() || format.is_some())
 				.then_some(ResponsesTextOptions { verbosity, format })
 		};
-		let prompt_cache_retention =
+		// ADR 0084 R2 and M3: under Off no automatic cache field is sent, and
+		// explicit breakpoints and cache controls are omitted too.
+		let cache_off = request.cache_limit == CacheLimit::Off
+			|| context.route.capability_limits.disable_prompt_caching;
+		let prompt_cache_retention = if cache_off {
+			None
+		} else {
 			self
 				.options
 				.prompt_cache_retention
@@ -3181,7 +3202,29 @@ impl OpenAiResponsesCodec {
 						Some(sf!("24h"))
 					},
 					Setting::Unset | Setting::Require(_) | Setting::Prefer(_) => None,
-				});
+				})
+		};
+		// ADR 0084 R3: Responses accepts the `in_memory` and `24h` literals. Any
+		// other literal sends its class value (`24h`, or the omitted field and
+		// its `in_memory` default), recorded. Adapter retention replaces the
+		// class value, so it records nothing.
+		if !cache_off
+			&& self.options.prompt_cache_retention.is_none()
+			&& let Some(Adjustment::Substituted { from, to, .. }) = super::ttl_literal_substitution(
+				request,
+				&[CacheTtlLiteral::InMemory, CacheTtlLiteral::TwentyFourHours],
+				if prompt_cache_retention.is_some() {
+					"24h"
+				} else {
+					"in_memory"
+				},
+			) {
+			adjustments.push(ResponsesAdjustment::Substituted {
+				field: sf!("prompt_cache_retention"),
+				from,
+				to,
+			});
+		}
 		let prompt_cache_options = has_prompt_cache_breakpoint.then(|| {
 			let ttl = context
 				.policy
@@ -3192,9 +3235,10 @@ impl OpenAiResponsesCodec {
 		});
 		let cache_control = (context.policy.cache.control_format
 			== Some(CacheControlFormat::Anthropic)
+			&& !cache_off
 			&& !matches!(request.cache_retention, Setting::Unset))
 		.then(|| ResponsesCacheControl { kind: sf!("ephemeral") });
-		let prompt_cache_key = if context.route.capability_limits.disable_prompt_caching {
+		let prompt_cache_key = if cache_off {
 			None
 		} else {
 			context
@@ -4076,11 +4120,79 @@ pub(super) fn hosted_image_decoder(
 	})
 }
 
+/// The record for long retention the request asked for and did not get (ADR
+/// 0084 R5, R8), on a codec without adapter retention.
+///
+/// `request` is the caller's request, `limited` the copy
+/// [`limit_prompt_cache`](super::limit_prompt_cache) returned for it and
+/// `encoded` its encoding. Under a short ceiling, preferred long retention is
+/// sent as the omitted field and its `in_memory` default: a substitution.
+/// Otherwise long retention on a model without long-retention support is
+/// omitted: a `LongRetentionUnsupported` omission. Off sends no retention and
+/// records nothing, and a TTL literal [`OpenAiResponsesCodec::encode_chat`]
+/// recorded as substituted is not recorded a second time.
+fn long_retention_adjustment(
+	request: &ChatRequest,
+	limited: &ChatRequest,
+	encoded: &EncodedResponses,
+) -> Option<Adjustment> {
+	if limited.cache_limit == CacheLimit::Off {
+		return None;
+	}
+	if let Some(substituted) =
+		super::retention_ceiling_substitution(request, limited, "24h", "in_memory")
+	{
+		return Some(substituted);
+	}
+	let unsupported = matches!(
+		limited.cache_retention,
+		Setting::Require(crate::call::CacheRetention::Long)
+			| Setting::Prefer(crate::call::CacheRetention::Long)
+	) && encoded.request.prompt_cache_retention.is_none()
+		&& !encoded.adjustments.iter().any(|adjustment| {
+			matches!(
+				adjustment,
+				ResponsesAdjustment::Substituted { field, .. } if field == "prompt_cache_retention"
+			)
+		});
+	unsupported.then(|| super::cache_omission(super::CACHE_LONG_RETENTION_UNSUPPORTED))
+}
+
+/// What the request carries for prompt caching (ADR 0084 R7): the key, the
+/// retention, the breakpoint options, a request-level or per-item cache
+/// control, or the affinity key in the route's prompt-cache session header.
+/// A part breakpoint always comes with the breakpoint options.
+pub(super) fn cache_report(request: &ResponsesRequest, session_header: bool) -> PromptCacheReport {
+	let key_sent = request.prompt_cache_key.is_some() || session_header;
+	PromptCacheReport {
+		sent: key_sent
+			|| request.prompt_cache_retention.is_some()
+			|| request.prompt_cache_options.is_some()
+			|| request.cache_control.is_some()
+			|| request
+				.input
+				.iter()
+				.any(|item| item.cache_control.is_some()),
+		key_sent,
+	}
+}
+
 fn canonical_responses_adjustments(
 	adjustments: &[ResponsesAdjustment],
 ) -> Result<Vec<Adjustment>, Error> {
 	let mut canonical = Vec::new();
 	for adjustment in adjustments {
+		if let ResponsesAdjustment::Substituted { field, from, to } = adjustment {
+			if field.as_str() != "prompt_cache_retention" {
+				return Err(encoding_error("responses_substituted_adjustment_field"));
+			}
+			canonical.push(Adjustment::Substituted {
+				feature: FeatureId::new_static("chat.prompt_cache"),
+				from:    from.clone(),
+				to:      to.clone(),
+			});
+			continue;
+		}
 		let ResponsesAdjustment::StrictFallback { field, reason } = adjustment else {
 			return Err(encoding_error("responses_adjustment_requires_planning"));
 		};
@@ -4105,30 +4217,32 @@ impl Codec for OpenAiResponsesCodec {
 				.target
 				.ok_or_else(|| encoding_error("missing_responses_image_wire_target"))?;
 			return Ok(EncodedRequest {
-				operation:   OperationKind::GenerateImage,
-				method:      RequestMethod::Post,
-				uri:         responses_uri(target.endpoint.base_url.as_str()),
-				headers:     vec![
+				operation:    OperationKind::GenerateImage,
+				method:       RequestMethod::Post,
+				uri:          responses_uri(target.endpoint.base_url.as_str()),
+				headers:      vec![
 					super::RequestHeader { name: sf!("content-type"), value: sf!("application/json") },
 					super::RequestHeader { name: sf!("accept"), value: sf!("text/event-stream") },
 				]
 				.into_boxed_slice(),
-				body:        BodySource::Bytes(hosted_image_body(context, request)?),
-				framing:     FramingProtocol::Sse,
-				bounds:      SizeBounds {
+				body:         BodySource::Bytes(hosted_image_body(context, request)?),
+				framing:      FramingProtocol::Sse,
+				bounds:       SizeBounds {
 					request_body: 64 * 1024 * 1024,
 					frame:        16 * 1024 * 1024,
 					response:     256 * 1024 * 1024,
 				},
-				sealed_body: None,
-				adjustments: Vec::new(),
+				sealed_body:  None,
+				adjustments:  Vec::new(),
+				prompt_cache: None,
 			});
 		}
 		let OperationCall::Chat(request) = operation else {
 			return Err(encoding_error("responses_operation_unsupported"));
 		};
-		let encoded = self
-			.encode_chat(context, request)
+		let limited = super::limit_prompt_cache(request, context.route)?;
+		let mut encoded = self
+			.encode_chat(context, &limited)
 			.map_err(|error| match error {
 				ResponsesEncodeError::MismatchedProviderProof => {
 					encoding_error("mismatched_responses_provider_proof")
@@ -4167,7 +4281,29 @@ impl Codec for OpenAiResponsesCodec {
 					encoding_error("mismatched_responses_server_state")
 				},
 			})?;
-		let adjustments = canonical_responses_adjustments(&encoded.adjustments)?;
+		let mut adjustments = canonical_responses_adjustments(&encoded.adjustments)?;
+		if limited.cache_limit == CacheLimit::Off {
+			adjustments.extend(std::iter::repeat_n(
+				super::cache_omission(super::CACHE_POLICY_DISABLED),
+				super::explicit_cache_points(&limited),
+			));
+		}
+		if self.options.prompt_cache_retention.is_none() {
+			adjustments.extend(long_retention_adjustment(request, &limited, &encoded));
+		} else if let Some(substituted) =
+			encoded
+				.request
+				.prompt_cache_retention
+				.as_deref()
+				.and_then(|retention| {
+					super::adapter_retention_ceiling_substitution(&limited, retention, "in_memory")
+				}) {
+			// ADR 0084 R5: the short ceiling blocks a long TTL from adapter
+			// options too. The field is left out, so the provider default
+			// `in_memory` applies, and the substitution is recorded.
+			encoded.request.prompt_cache_retention = None;
+			adjustments.push(substituted);
+		}
 		let body = serde_json::to_vec(&encoded.request)
 			.map(Bytes::from)
 			.map_err(|_| encoding_error("responses_request_serialization"))?;
@@ -4175,12 +4311,18 @@ impl Codec for OpenAiResponsesCodec {
 			super::RequestHeader { name: sf!("content-type"), value: sf!("application/json") },
 			super::RequestHeader { name: sf!("accept"), value: sf!("text/event-stream") },
 		];
-		if let Some(header) = prompt_cache_session_header(
-			context.policy.headers.prompt_cache_session,
-			context.affinity.prompt_cache.clone(),
-		) {
-			headers.push(header);
-		}
+		// ADR 0084 R2, R6: the session header carries the affinity key, so Off
+		// leaves it out, from the setting and from the route flag alike.
+		let session_header = (limited.cache_limit != CacheLimit::Off)
+			.then(|| {
+				prompt_cache_session_header(
+					context.policy.headers.prompt_cache_session,
+					context.affinity.prompt_cache.clone(),
+				)
+			})
+			.flatten();
+		let prompt_cache = cache_report(&encoded.request, session_header.is_some());
+		headers.extend(session_header);
 		Ok(EncodedRequest {
 			operation: OperationKind::Chat,
 			method: RequestMethod::Post,
@@ -4202,6 +4344,7 @@ impl Codec for OpenAiResponsesCodec {
 			},
 			sealed_body: None,
 			adjustments,
+			prompt_cache: Some(prompt_cache),
 		})
 	}
 
@@ -4226,11 +4369,11 @@ mod tests {
 	use omp_core::{Str, sf};
 
 	use super::{
-		EncodedResponses, HostedImageDecoder, OpenAiResponsesCodec, OpenAiResponsesDecoder,
-		OpenAiResponsesOptions, ResponsesContinuationFailure, ResponsesDecoderAdapter,
-		ResponsesEncodeError, ResponsesErrorEvidence, ResponsesImageDetail, ResponsesInputItem,
-		ResponsesInputItemKind, ResponsesProjection, ResponsesProviderProof, ResponsesRole,
-		ResponsesToolOutput, ResponsesToolOutputPart, classify_continuation_error,
+		CacheLimit, EncodedResponses, HostedImageDecoder, OpenAiResponsesCodec,
+		OpenAiResponsesDecoder, OpenAiResponsesOptions, ResponsesContinuationFailure,
+		ResponsesDecoderAdapter, ResponsesEncodeError, ResponsesErrorEvidence, ResponsesImageDetail,
+		ResponsesInputItem, ResponsesInputItemKind, ResponsesProjection, ResponsesProviderProof,
+		ResponsesRole, ResponsesToolOutput, ResponsesToolOutputPart, classify_continuation_error,
 		encode_provider_proof, hoist_interleaved_tool_batch_messages,
 	};
 	use crate::{
@@ -4278,6 +4421,8 @@ mod tests {
 			reasoning:         Setting::Unset,
 			verbosity:         Setting::Unset,
 			cache_retention:   Setting::Unset,
+			cache_limit:       Default::default(),
+			cache_scope:       Default::default(),
 			service_tier:      Setting::Unset,
 			sampling:          Sampling::default(),
 			max_output_tokens: None,
@@ -4414,6 +4559,552 @@ mod tests {
 			.expect("cache request encodes")
 			.request
 			.prompt_cache_key
+	}
+
+	/// Runs `encode` on the embedded Responses route with every automatic cache
+	/// source present: an affinity key, an adapter key and retention, long
+	/// retention support and the Anthropic `cache_control` format.
+	fn with_every_cache_source<T>(
+		encode: impl FnOnce(&OpenAiResponsesCodec, &EncodeContext<'_>) -> T,
+	) -> T {
+		let catalog = Catalog::embedded();
+		let (model, route, target) = embedded_openai_responses_fixture(catalog);
+		let mut wire = catalog
+			.wire_policy(&model.wire_policy)
+			.expect("embedded Responses wire policy")
+			.clone();
+		wire.cache.control_format = Some(policy::CacheControlFormat::Anthropic);
+		wire.cache.supports_long_retention = Some(true);
+		let affinity =
+			CallAffinity { prompt_cache: Some(sf!("invocation-cache")), ..CallAffinity::none() };
+		let request_id = RequestId::new("responses-cache-limit");
+		let context = EncodeContext {
+			request_id: &request_id,
+			route: &route,
+			target: Some(&target),
+			policy: &wire,
+			affinity: &affinity,
+			..EncodeContext::default()
+		};
+		let codec = OpenAiResponsesCodec::new(OpenAiResponsesOptions {
+			prompt_cache_key: Some(sf!("adapter-key")),
+			prompt_cache_retention: Some(sf!("24h")),
+			..OpenAiResponsesOptions::default()
+		});
+		encode(&codec, &context)
+	}
+
+	/// ADR 0084 R2: under `CacheLimit::Off` Responses sends no key (affinity or
+	/// adapter), no retention (adapter or intent), no options and no
+	/// request-level `cache_control`.
+	#[test]
+	fn responses_cache_off_sends_no_cache_field() {
+		let request = |limit| {
+			let mut request = empty_chat_request();
+			request.cache_retention = Setting::Prefer(crate::call::CacheRetention::Long);
+			request.cache_limit = limit;
+			request
+		};
+		let open = with_every_cache_source(|codec, context| {
+			codec
+				.encode_chat(context, &request(CacheLimit::Unlimited))
+				.expect("open request encodes")
+		});
+		assert_eq!(open.request.prompt_cache_key.as_deref(), Some("invocation-cache"));
+		assert_eq!(open.request.prompt_cache_retention.as_deref(), Some("24h"));
+		assert!(open.request.cache_control.is_some());
+
+		let off = with_every_cache_source(|codec, context| {
+			codec
+				.encode_chat(context, &request(CacheLimit::Off))
+				.expect("off request encodes")
+		});
+		assert_eq!(off.request.prompt_cache_key, None);
+		assert_eq!(off.request.prompt_cache_retention, None);
+		assert_eq!(off.request.prompt_cache_options, None);
+		assert_eq!(off.request.cache_control, None);
+	}
+
+	/// ADR 0084 M3: Off, including the route flag, does not send an explicit
+	/// breakpoint or cache control. Each marker records
+	/// `prompt_cache.policy_disabled` on the receipt.
+	#[test]
+	fn responses_off_strips_explicit_cache_points() {
+		use crate::{
+			body::BodySource,
+			call::CacheRetention,
+			codec::EncodedRequest,
+			receipt::{Adjustment, FeatureId, ReasonId},
+		};
+
+		let encode = |limit: CacheLimit, disable_prompt_caching: bool| {
+			let catalog = Catalog::embedded();
+			let (model, mut route, target) = embedded_openai_responses_fixture(catalog);
+			route.capability_limits.disable_prompt_caching = disable_prompt_caching;
+			let wire = catalog
+				.wire_policy(&model.wire_policy)
+				.expect("embedded Responses wire policy");
+			let request_id = RequestId::new("responses-explicit-off");
+			let context = EncodeContext {
+				request_id: &request_id,
+				route: &route,
+				target: Some(&target),
+				policy: wire,
+				..EncodeContext::default()
+			};
+			let mut request = empty_chat_request();
+			request.cache_limit = limit;
+			request.messages = Arc::from([
+				Message {
+					role:    Role::User,
+					content: Arc::from([
+						ContentPart::Text { text: sf!("one"), proof: None },
+						ContentPart::CachePoint(CacheRetention::Short),
+					]),
+					name:    None,
+				},
+				Message {
+					role:    Role::User,
+					content: Arc::from([
+						ContentPart::Text { text: sf!("two"), proof: None },
+						ContentPart::CachePoint(CacheRetention::Short),
+					]),
+					name:    None,
+				},
+			]);
+			OpenAiResponsesCodec::default()
+				.encode(&context, &OperationCall::Chat(Arc::new(request)))
+				.expect("request encodes")
+		};
+		let policy_disabled = Adjustment::Dropped {
+			feature: FeatureId::new_static("chat.prompt_cache"),
+			reason:  ReasonId::new_static("prompt_cache.policy_disabled"),
+		};
+		let body_of = |encoded: &EncodedRequest| match &encoded.body {
+			BodySource::Bytes(body) => String::from_utf8(body.to_vec()).expect("utf-8 body"),
+			_ => panic!("Responses body must be bytes"),
+		};
+		let off = encode(CacheLimit::Off, false);
+		let off_body = body_of(&off);
+		assert!(!off_body.contains("cache_control"), "{off_body}");
+		assert!(!off_body.contains("prompt_cache_breakpoint"), "{off_body}");
+		assert_eq!(off.adjustments, vec![policy_disabled.clone(); 2]);
+
+		let flagged = encode(CacheLimit::Unlimited, true);
+		let flagged_body = body_of(&flagged);
+		assert!(!flagged_body.contains("cache_control"));
+		assert_eq!(flagged.adjustments, vec![policy_disabled; 2]);
+
+		let short = encode(CacheLimit::Short, false);
+		assert!(body_of(&short).contains("cache_control"));
+	}
+
+	/// ADR 0084 R3: Responses accepts the `in_memory` and `24h` literals. Any
+	/// other literal sends its class value and records the substitution, which
+	/// reaches the receipt as a canonical `Substituted` adjustment. Off sends no
+	/// retention and records nothing.
+	#[test]
+	fn responses_ttl_literal_outside_route_set_is_substituted() {
+		use crate::call::{CacheRetention, CacheTtlLiteral};
+
+		let mut long = policy::WirePolicy::baseline();
+		long.cache.supports_long_retention = Some(true);
+		let encode = |literal: Option<CacheTtlLiteral>, class: CacheRetention, limit: CacheLimit| {
+			encode_with_policy(&long, |_, _| {
+				let mut request = empty_chat_request();
+				request.cache_retention = Setting::Prefer(class);
+				request.cache_scope.ttl = literal;
+				request.cache_limit = limit;
+				request
+			})
+		};
+		for (literal, sent, retention) in [
+			(CacheTtlLiteral::FiveMinutes, "in_memory", None),
+			(CacheTtlLiteral::ThirtyMinutes, "in_memory", None),
+			(CacheTtlLiteral::OneHour, "24h", Some("24h")),
+			(CacheTtlLiteral::TwelveHours, "24h", Some("24h")),
+		] {
+			let encoded = encode(Some(literal), literal.class(), CacheLimit::Unlimited);
+			assert_eq!(encoded.request.prompt_cache_retention.as_deref(), retention, "{literal:?}");
+			assert_eq!(
+				encoded.request.prompt_cache_retention,
+				encode(None, literal.class(), CacheLimit::Unlimited)
+					.request
+					.prompt_cache_retention,
+				"{literal:?} sends its class value"
+			);
+			assert!(
+				matches!(
+					encoded.adjustments.as_slice(),
+					[super::ResponsesAdjustment::Substituted { field, from, to }]
+						if field == "prompt_cache_retention" && from == literal.as_str() && to == sent
+				),
+				"{literal:?}: {:?}",
+				encoded.adjustments
+			);
+			assert_eq!(
+				super::canonical_responses_adjustments(&encoded.adjustments)
+					.expect("canonical adjustments"),
+				[crate::receipt::Adjustment::Substituted {
+					feature: crate::receipt::FeatureId::new_static("chat.prompt_cache"),
+					from:    omp_core::Str::new_static(literal.as_str()),
+					to:      omp_core::Str::new_static(sent),
+				}]
+			);
+			let off = encode(Some(literal), literal.class(), CacheLimit::Off);
+			assert_eq!(off.request.prompt_cache_retention, None);
+			assert!(off.adjustments.is_empty(), "{literal:?} under Off");
+		}
+		for literal in [CacheTtlLiteral::InMemory, CacheTtlLiteral::TwentyFourHours] {
+			let accepted = encode(Some(literal), literal.class(), CacheLimit::Unlimited);
+			assert!(accepted.adjustments.is_empty(), "{literal:?} is accepted");
+		}
+	}
+
+	/// ADR 0084 R10 row 9 and the owner answer on Responses `Long` retention:
+	/// long retention on a model without long-retention support is still
+	/// omitted, and is now recorded as one `LongRetentionUnsupported` omission
+	/// in the encoded request's adjustments. A model with support sends `24h`
+	/// and records nothing. Under a short ceiling (R5) preferred long retention
+	/// is omitted and recorded as the ceiling's substitution instead.
+	#[test]
+	fn responses_long_unsupported_is_recorded() {
+		use crate::{
+			body::BodySource,
+			call::{CacheRetention, CacheTtlLiteral},
+			receipt::{Adjustment, FeatureId, ReasonId},
+		};
+
+		// The sent `prompt_cache_retention` and the recorded adjustments.
+		let encode = |supports: Option<bool>, adapter: Option<Str>, request: ChatRequest| {
+			let catalog = Catalog::embedded();
+			let (model, route, target) = embedded_openai_responses_fixture(catalog);
+			let mut wire = catalog
+				.wire_policy(&model.wire_policy)
+				.expect("embedded Responses wire policy")
+				.clone();
+			wire.cache.supports_long_retention = supports;
+			let request_id = RequestId::new("responses-long-retention");
+			let context = EncodeContext {
+				request_id: &request_id,
+				route: &route,
+				target: Some(&target),
+				policy: &wire,
+				..EncodeContext::default()
+			};
+			let encoded = OpenAiResponsesCodec::new(OpenAiResponsesOptions {
+				prompt_cache_retention: adapter,
+				..OpenAiResponsesOptions::default()
+			})
+			.encode(&context, &OperationCall::Chat(Arc::new(request)))
+			.expect("request encodes");
+			let BodySource::Bytes(body) = &encoded.body else {
+				panic!("Responses body must be bytes");
+			};
+			let body: serde_json::Value = serde_json::from_slice(body).expect("body is JSON");
+			let sent = body
+				.get("prompt_cache_retention")
+				.map(|value| value.as_str().expect("retention is a string").to_owned());
+			(sent, encoded.adjustments)
+		};
+		let request =
+			|retention: Setting<CacheRetention>, ttl: Option<CacheTtlLiteral>, limit: CacheLimit| {
+				let mut request = empty_chat_request();
+				request.cache_retention = retention;
+				request.cache_scope.ttl = ttl;
+				request.cache_limit = limit;
+				request
+			};
+		let feature = || FeatureId::new_static("chat.prompt_cache");
+		let unsupported = Adjustment::Dropped {
+			feature: feature(),
+			reason:  ReasonId::new_static("prompt_cache.long_retention_unsupported"),
+		};
+		let substituted = |from: &'static str| Adjustment::Substituted {
+			feature: feature(),
+			from:    Str::new_static(from),
+			to:      sf!("in_memory"),
+		};
+		let long = || Setting::Prefer(CacheRetention::Long);
+
+		for supports in [None, Some(false)] {
+			for retention in [long(), Setting::Require(CacheRetention::Long)] {
+				let (sent, records) =
+					encode(supports, None, request(retention, None, CacheLimit::Unlimited));
+				assert_eq!(sent, None, "{supports:?}");
+				assert_eq!(records, std::slice::from_ref(&unsupported), "{supports:?}");
+			}
+			let accepted_literal = Some(CacheTtlLiteral::TwentyFourHours);
+			let (sent, records) =
+				encode(supports, None, request(long(), accepted_literal, CacheLimit::Unlimited));
+			assert_eq!(sent, None);
+			assert_eq!(records, std::slice::from_ref(&unsupported));
+			// A literal outside the route's set keeps its one substitution record.
+			let (sent, records) = encode(
+				supports,
+				None,
+				request(long(), Some(CacheTtlLiteral::TwelveHours), CacheLimit::Unlimited),
+			);
+			assert_eq!(sent, None);
+			assert_eq!(records, [substituted("12h")]);
+
+			let short = Setting::Prefer(CacheRetention::Short);
+			let (sent, records) = encode(supports, None, request(short, None, CacheLimit::Unlimited));
+			assert_eq!(sent, None);
+			assert!(records.is_empty(), "short retention omits nothing");
+			let (sent, records) =
+				encode(supports, Some(sf!("24h")), request(long(), None, CacheLimit::Unlimited));
+			assert_eq!(sent.as_deref(), Some("24h"), "adapter retention replaces the class value");
+			assert!(records.is_empty());
+			let (sent, records) = encode(supports, None, request(long(), None, CacheLimit::Off));
+			assert_eq!(sent, None);
+			assert!(records.is_empty(), "Off was asked for, so nothing is recorded");
+		}
+
+		let (sent, records) = encode(Some(true), None, request(long(), None, CacheLimit::Unlimited));
+		assert_eq!(sent.as_deref(), Some("24h"));
+		assert!(records.is_empty());
+
+		for supports in [Some(true), Some(false)] {
+			for (ttl, from) in [(None, "24h"), (Some(CacheTtlLiteral::TwelveHours), "12h")] {
+				let (sent, records) = encode(supports, None, request(long(), ttl, CacheLimit::Short));
+				assert_eq!(sent, None, "{supports:?} {ttl:?}");
+				assert_eq!(records, [substituted(from)], "{supports:?} {ttl:?}");
+			}
+		}
+	}
+
+	/// ADR 0084 R2 and R5: a caller requirement for cross-request retention is
+	/// rejected before sending under `Off`; `Prefer` is sent.
+	#[test]
+	fn responses_require_session_under_off_rejects_before_send() {
+		for retention in [
+			crate::call::CacheRetention::Session,
+			crate::call::CacheRetention::Short,
+			crate::call::CacheRetention::Long,
+		] {
+			let mut request = empty_chat_request();
+			request.cache_retention = Setting::Require(retention);
+			request.cache_limit = CacheLimit::Off;
+			let Err(error) = with_every_cache_source(|codec, context| {
+				codec.encode(context, &OperationCall::Chat(Arc::new(request)))
+			}) else {
+				panic!("{retention:?} is rejected before sending");
+			};
+			assert_eq!(error.kind, crate::error::ErrorKind::CapabilityMismatch, "{retention:?}");
+		}
+		let mut request = empty_chat_request();
+		request.cache_retention = Setting::Prefer(crate::call::CacheRetention::Session);
+		request.cache_limit = CacheLimit::Off;
+		with_every_cache_source(|codec, context| {
+			codec
+				.encode(context, &OperationCall::Chat(Arc::new(request)))
+				.expect("Prefer is sent under Off")
+		});
+	}
+
+	/// ADR 0084 R2, R6: the route's prompt-cache session header carries the
+	/// affinity key, so Off leaves it out, whether Off comes from the setting
+	/// or from the route flag `disable_prompt_caching`. The report (R7) then
+	/// says no key was sent. With any other limit the header is sent.
+	#[test]
+	fn responses_cache_off_sends_no_session_header() {
+		use crate::receipt::PromptCacheReport;
+
+		// The `x-grok-conv-id` values among the encoded headers, and the report.
+		let encode = |limit: CacheLimit, disable_prompt_caching: bool| {
+			let catalog = Catalog::embedded();
+			let (model, mut route, target) = embedded_openai_responses_fixture(catalog);
+			route.capability_limits.disable_prompt_caching = disable_prompt_caching;
+			let mut wire = catalog
+				.wire_policy(&model.wire_policy)
+				.expect("embedded Responses wire policy")
+				.clone();
+			wire.headers.prompt_cache_session =
+				Some(policy::PromptCacheSessionHeader::XGrokConversationId);
+			let affinity =
+				CallAffinity { prompt_cache: Some(sf!("invocation-cache")), ..CallAffinity::none() };
+			let request_id = RequestId::new("responses-session-header");
+			let context = EncodeContext {
+				request_id: &request_id,
+				route: &route,
+				target: Some(&target),
+				policy: &wire,
+				affinity: &affinity,
+				..EncodeContext::default()
+			};
+			let mut request = empty_chat_request();
+			request.cache_limit = limit;
+			let encoded = OpenAiResponsesCodec::default()
+				.encode(&context, &OperationCall::Chat(Arc::new(request)))
+				.expect("request encodes");
+			let sent = encoded
+				.headers
+				.iter()
+				.filter(|header| header.name.as_str() == "x-grok-conv-id")
+				.map(|header| header.value.as_str().to_owned())
+				.collect::<Vec<_>>();
+			(
+				sent,
+				encoded
+					.prompt_cache
+					.expect("Responses reports its cache fields"),
+			)
+		};
+
+		for limit in [CacheLimit::Unlimited, CacheLimit::Short] {
+			let (sent, report) = encode(limit, false);
+			assert_eq!(sent, ["invocation-cache"], "{limit:?}");
+			assert_eq!(report, PromptCacheReport { sent: true, key_sent: true }, "{limit:?}");
+		}
+		let off = PromptCacheReport { sent: false, key_sent: false };
+		assert_eq!(encode(CacheLimit::Off, false), (Vec::new(), off), "Off from the setting");
+		for limit in [CacheLimit::Unlimited, CacheLimit::Short, CacheLimit::Off] {
+			assert_eq!(encode(limit, true), (Vec::new(), off), "Off from the route flag, {limit:?}");
+		}
+	}
+
+	/// ADR 0084 R5: a short ceiling blocks long TTLs, and adapter options are
+	/// no way around it. Adapter retention `24h` is left out, so the provider
+	/// default `in_memory` applies, and it is recorded as the ceiling's
+	/// substitution, with request retention unset or preferred long. Without a
+	/// ceiling the adapter value is sent unchanged and nothing is recorded.
+	#[test]
+	fn responses_short_ceiling_lowers_adapter_retention() {
+		use crate::{
+			body::BodySource,
+			call::CacheRetention,
+			receipt::{Adjustment, FeatureId},
+		};
+
+		// The sent `prompt_cache_retention`, the recorded adjustments and whether
+		// the report says a cache field was sent.
+		let encode = |adapter: &'static str, prefer_long: bool, limit: CacheLimit| {
+			let catalog = Catalog::embedded();
+			let (model, route, target) = embedded_openai_responses_fixture(catalog);
+			let mut wire = catalog
+				.wire_policy(&model.wire_policy)
+				.expect("embedded Responses wire policy")
+				.clone();
+			wire.cache.supports_long_retention = Some(true);
+			let request_id = RequestId::new("responses-adapter-retention");
+			let context = EncodeContext {
+				request_id: &request_id,
+				route: &route,
+				target: Some(&target),
+				policy: &wire,
+				..EncodeContext::default()
+			};
+			let mut request = empty_chat_request();
+			if prefer_long {
+				request.cache_retention = Setting::Prefer(CacheRetention::Long);
+			}
+			request.cache_limit = limit;
+			let encoded = OpenAiResponsesCodec::new(OpenAiResponsesOptions {
+				prompt_cache_retention: Some(Str::new_static(adapter)),
+				..OpenAiResponsesOptions::default()
+			})
+			.encode(&context, &OperationCall::Chat(Arc::new(request)))
+			.expect("request encodes");
+			let BodySource::Bytes(body) = &encoded.body else {
+				panic!("Responses body must be bytes");
+			};
+			let body: serde_json::Value = serde_json::from_slice(body).expect("body is JSON");
+			let sent = body
+				.get("prompt_cache_retention")
+				.map(|value| value.as_str().expect("retention is a string").to_owned());
+			let report = encoded
+				.prompt_cache
+				.expect("Responses reports its cache fields");
+			(sent, encoded.adjustments, report.sent)
+		};
+		let lowered = Adjustment::Substituted {
+			feature: FeatureId::new_static("chat.prompt_cache"),
+			from:    sf!("24h"),
+			to:      sf!("in_memory"),
+		};
+
+		for prefer_long in [false, true] {
+			let (sent, records, cache_sent) = encode("24h", prefer_long, CacheLimit::Short);
+			assert_eq!(sent, None, "long retention: {prefer_long}");
+			assert_eq!(records, std::slice::from_ref(&lowered), "long retention: {prefer_long}");
+			assert_eq!(
+				records
+					.iter()
+					.filter_map(crate::codec::prompt_cache_omission_reason)
+					.map(|reason| reason.0.as_str().to_owned())
+					.collect::<Vec<_>>(),
+				["prompt_cache.retention_ceiling"]
+			);
+			assert!(!cache_sent, "the lowered request carries no cache field");
+
+			let (sent, records, cache_sent) = encode("24h", prefer_long, CacheLimit::Unlimited);
+			assert_eq!(sent.as_deref(), Some("24h"), "long retention: {prefer_long}");
+			assert!(records.is_empty(), "no ceiling, nothing lowered: {records:?}");
+			assert!(cache_sent);
+		}
+
+		// A short adapter value is within the ceiling.
+		let (sent, records, _) = encode("in_memory", false, CacheLimit::Short);
+		assert_eq!(sent.as_deref(), Some("in_memory"));
+		assert!(records.is_empty(), "{records:?}");
+	}
+
+	/// ADR 0084 R6, R7: the codec reports that a key was sent exactly when the
+	/// encoded request carries one, from the call affinity or from the adapter
+	/// options. The report holds a flag, never the key value.
+	#[test]
+	fn responses_cache_report_key_sent_follows_the_key() {
+		use crate::{body::BodySource, receipt::PromptCacheReport};
+
+		// The `prompt_cache_key` in the encoded body, and the report.
+		let encode = |affinity_key: Option<Str>, adapter_key: Option<Str>| {
+			let catalog = Catalog::embedded();
+			let (model, route, target) = embedded_openai_responses_fixture(catalog);
+			let wire = catalog
+				.wire_policy(&model.wire_policy)
+				.expect("embedded Responses wire policy");
+			let affinity = CallAffinity { prompt_cache: affinity_key, ..CallAffinity::none() };
+			let request_id = RequestId::new("responses-cache-key-report");
+			let context = EncodeContext {
+				request_id: &request_id,
+				route: &route,
+				target: Some(&target),
+				policy: wire,
+				affinity: &affinity,
+				..EncodeContext::default()
+			};
+			let encoded = OpenAiResponsesCodec::new(OpenAiResponsesOptions {
+				prompt_cache_key: adapter_key,
+				..OpenAiResponsesOptions::default()
+			})
+			.encode(&context, &OperationCall::Chat(Arc::new(empty_chat_request())))
+			.expect("request encodes");
+			let BodySource::Bytes(body) = &encoded.body else {
+				panic!("Responses body must be bytes");
+			};
+			let body: serde_json::Value = serde_json::from_slice(body).expect("body is JSON");
+			let key = body
+				.get("prompt_cache_key")
+				.map(|key| key.as_str().expect("key is a string").to_owned());
+			(
+				key,
+				encoded
+					.prompt_cache
+					.expect("Responses reports its cache fields"),
+			)
+		};
+		let keyed = PromptCacheReport { sent: true, key_sent: true };
+
+		assert_eq!(encode(Some(sf!("affinity-key")), None), (Some("affinity-key".to_owned()), keyed));
+		assert_eq!(encode(None, Some(sf!("adapter-key"))), (Some("adapter-key".to_owned()), keyed));
+		assert_eq!(encode(None, None), (None, PromptCacheReport { sent: false, key_sent: false }));
+
+		assert_eq!(
+			serde_json::to_string(&keyed).expect("report serializes"),
+			r#"{"sent":true,"key_sent":true}"#,
+			"the report has no field for the key value"
+		);
 	}
 
 	fn image_request() -> ImageRequest {
@@ -5284,6 +5975,8 @@ mod tests {
 			}),
 			verbosity:         Setting::Unset,
 			cache_retention:   Setting::Unset,
+			cache_limit:       Default::default(),
+			cache_scope:       Default::default(),
 			service_tier:      Setting::Unset,
 			sampling:          Sampling {
 				presence_penalty: Some(0.5),
@@ -6047,6 +6740,8 @@ mod tests {
 			reasoning:         Setting::Unset,
 			verbosity:         Setting::Unset,
 			cache_retention:   Setting::Unset,
+			cache_limit:       Default::default(),
+			cache_scope:       Default::default(),
 			service_tier:      Setting::Unset,
 			sampling:          Sampling::default(),
 			max_output_tokens: None,

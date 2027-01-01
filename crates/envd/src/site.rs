@@ -133,8 +133,8 @@ pub fn validate_trusted_module(path: &Path) -> Result<TrustedModule, SiteError> 
 		.filter(|value| python_identifier(value))
 		.map(Str::new)
 		.ok_or_else(|| trusted_load_error(path, "module filename is not a Python identifier"))?;
-	let bytes =
-		fs::read(&canonical).map_err(|_| trusted_load_error(path, "module cannot be read"))?;
+	let bytes = omp_core::process_files::read(&canonical)
+		.map_err(|_| trusted_load_error(path, "module cannot be read"))?;
 	let mut digest = Hash32::hasher();
 	digest.update(b"omp/trusted-extension-module/v1");
 	digest.update(&(bytes.len() as u64).to_le_bytes());

@@ -12,7 +12,7 @@ use std::{
 
 use bytes::Bytes;
 use globset::Glob;
-use omp_core::{Str, sf};
+use omp_core::{Str, process_files::names_process, sf};
 use omp_exec::ExecEvent;
 use omp_proto::{
 	document::v1::{
@@ -162,6 +162,7 @@ fn document_error_detail(error: DocumentError) -> Str {
 		},
 		DocumentError::MalformedResponse(message) => Str::from(message.to_string()),
 		DocumentError::WriteScope(denied) => Str::from(denied.to_string()),
+		DocumentError::ProtectedMove(denied) => Str::from(denied.to_string()),
 	}
 }
 
@@ -274,7 +275,8 @@ fn resolve_diagnostic_targets(
 				if !matches!(
 					path.file_name().and_then(|name| name.to_str()),
 					Some(".git" | "node_modules")
-				) {
+				) && !names_process(&path)
+				{
 					directories.push(path);
 				}
 			} else if file_type.is_file() {
@@ -317,7 +319,9 @@ fn enumerate_directory_rename_pairs(
 			}
 			let path = entry.path();
 			if file_type.is_dir() {
-				directories.push(path);
+				if !names_process(&path) {
+					directories.push(path);
+				}
 				continue;
 			}
 			if !file_type.is_file() {
@@ -587,7 +591,7 @@ impl DocumentLspControl {
 				return Err(Fault::WorkspaceEdit);
 			}
 			let canonical = fs::canonicalize(&source_path).map_err(|_| Fault::WorkspaceEdit)?;
-			if !canonical.starts_with(&workspace) {
+			if !canonical.starts_with(&workspace) || names_process(&canonical) {
 				return Err(Fault::WorkspaceEdit);
 			}
 			enumerate_directory_rename_pairs(&canonical, &destination_path, Some(&scan_cancel))

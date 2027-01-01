@@ -1,7 +1,8 @@
 //! Environment-daemon process and persistent shell-session host.
 
 use std::{
-	collections::{BTreeMap, BTreeSet, HashMap, HashSet},
+	borrow::Cow,
+	collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque},
 	env,
 	ffi::{OsStr, OsString},
 	fs, future,
@@ -21,11 +22,21 @@ use std::{
 use bytes::{Buf as _, Bytes, BytesMut};
 use flume::Receiver;
 use futures::future::try_join_all;
-use nix::errno::Errno;
+use nix::{
+	errno::Errno,
+	fcntl::{FcntlArg, OFlag, fcntl},
+	poll::{PollFd, PollFlags, PollTimeout, poll},
+	sys::signal::{self, Signal},
+	unistd::Pid,
+};
+use omp_adw::{NetworkScope, WriteScope};
 use omp_cache::forge_cache::ForgeCache;
 use omp_contract::{ApprovalRoute, ApprovalScope, ApprovalSpec, TicketState};
-use omp_core::{Hash32, Str, sf};
-use omp_exec::{ExecError, ExecEvent, IdentityError, LeaseError, ReadinessFault};
+use omp_core::{Hash32, Str, encoding::hex, sf};
+use omp_exec::{
+	Enforcer, ExecError, ExecEvent, HostConfinement, IdentityError, LeaseError, MissingCapability,
+	NetworkRule, NoSandbox, ReadinessFault, Refusal,
+};
 use omp_journal::blob::{BlobStage, BlobStore};
 use omp_proto::{
 	bounds::{FRAME_MAX_BYTES, FrameBoundsError, validate_worker_frame},
@@ -46,8 +57,8 @@ use omp_proto::{
 	toolhost::v1::{HostFrame, Ping, WorkerFrame, host_frame, worker_frame},
 };
 use omp_shell::{
-	ExecutionParameters, PathAccess, ProcessScope, Shell, ShellValue, ShellVariable, SourceInfo,
-	SpawnObserver, SpawnWrapper,
+	ExecutionParameters, OpenError, OpenRequest, PathAccess, PathDenied, PathPolicy, ProcessScope,
+	Shell, ShellValue, ShellVariable, SourceInfo, SpawnObserver, SpawnWrapper,
 	env::EnvironmentScope,
 	openfiles::{OpenFile, OpenFiles},
 	processes::{ProcessSignal, signal_process_group},
@@ -56,7 +67,12 @@ use omp_shell::{
 use parking_lot::Mutex;
 use prost::Message as _;
 use regex::bytes::Regex;
-use tokio::{net::TcpStream, runtime, task, time};
+use tokio::{
+	net::{TcpStream, unix::pipe},
+	runtime,
+	sync::Notify,
+	task, time,
+};
 use tokio_util::sync::CancellationToken;
 use url::Url;
 
@@ -71,7 +87,10 @@ use super::{
 		find_marker, network_diag,
 	},
 	exec_sandbox,
-	exec_sandbox::{ApprovedPathScope, ExecSandbox, SandboxConsumer, SandboxDenialFact},
+	exec_sandbox::{
+		ApprovedPathScope, ExecSandbox, ExecSandboxAttempt, SandboxConsumer, SandboxDenialFact,
+		printable,
+	},
 	exec_settings::{ExecSandboxMode, NetworkConfinement, SandboxSettings, ShellSettings},
 	process_identity::ProcessIdentity,
 	process_log,
@@ -90,6 +109,9 @@ const LIVE_OUTPUT_BYTES: usize = 64 * 1024;
 const LIVE_OUTPUT_FRAMES: usize = 64;
 const COMPLETE_OUTPUT_BYTES: usize = 8 * 1024 * 1024;
 const COMPLETE_OUTPUT_FRAMES: usize = COMPLETE_OUTPUT_BYTES / OUTPUT_CHUNK_BYTES;
+/// How long output is collected before it is shown, once a run has shown as
+/// many frames as it may at any speed.
+const HELD_OUTPUT_PAUSE: Duration = Duration::from_millis(100);
 const RESTART_HEALTHY_UPTIME: Duration = Duration::from_secs(30);
 const RESTART_MAX_DELAY: Duration = Duration::from_secs(30);
 const RESTART_BASE_DELAY: Duration = Duration::from_secs(1);
@@ -128,8 +150,53 @@ pub enum ProcessEvent {
 #[must_use]
 pub struct ExecRun {
 	id:      Bytes,
-	events:  Arc<Receiver<ExecEvent>>,
+	events:  Arc<RunEvents>,
 	control: Arc<RunControl>,
+}
+
+/// What a run reports, in order: first what is queued, then the output held
+/// back while the queue was full.
+struct RunEvents {
+	queue:   Receiver<ExecEvent>,
+	output:  Arc<Mutex<OutputCapture>>,
+	/// Tells that output is held back.
+	holding: Arc<Notify>,
+}
+
+impl RunEvents {
+	/// May be dropped and called again: nothing is taken before it is returned.
+	async fn next(&self) -> Option<ExecEvent> {
+		loop {
+			if let Ok(event) = self.queue.try_recv() {
+				return Some(event);
+			}
+			let due = {
+				let mut output = self.output.lock();
+				// Again, under the lock: something may have been queued before
+				// anything was held back.
+				match self.queue.try_recv() {
+					Ok(event) => return Some(event),
+					Err(flume::TryRecvError::Disconnected) => return None,
+					Err(flume::TryRecvError::Empty) => {},
+				}
+				let due = output.held_until();
+				if due.is_some_and(|due| due <= time::Instant::now()) {
+					return output.next_held().map(ExecEvent::Output);
+				}
+				due
+			};
+			let held = async {
+				match due {
+					Some(due) => time::sleep_until(due).await,
+					None => self.holding.notified().await,
+				}
+			};
+			tokio::select! {
+				event = self.queue.recv_async() => return event.ok(),
+				() = held => {},
+			}
+		}
+	}
 }
 
 impl ExecRun {
@@ -140,7 +207,7 @@ impl ExecRun {
 
 	/// Waits for the next output or terminal event.
 	pub async fn next_event(&self) -> Option<ExecEvent> {
-		self.events.recv_async().await.ok()
+		self.events.next().await
 	}
 
 	/// Requests cancellation without dropping the event stream.
@@ -170,7 +237,7 @@ impl omp_exec::ExecRun for ExecRun {
 	}
 
 	fn next_event(&self) -> impl std::future::Future<Output = Option<ExecEvent>> + Send {
-		async move { self.events.recv_async().await.ok() }
+		self.events.next()
 	}
 
 	fn cancel(&self) {
@@ -180,6 +247,50 @@ impl omp_exec::ExecRun for ExecRun {
 
 impl omp_exec::ExecHost for ExecHost {
 	type Run = ExecRun;
+
+	fn command_refusal(&self) -> Option<Refusal> {
+		let cause = match self.sandbox_state() {
+			admission::SandboxState::Active => return None,
+			admission::SandboxState::Off if self.inner.sandbox_off_by_user.load(Ordering::Acquire) => {
+				return None;
+			},
+			admission::SandboxState::Off => NoSandbox::NotConfigured,
+			admission::SandboxState::Unavailable { cause } => match cause {
+				admission::SandboxUnavailable::UnsupportedHost => NoSandbox::UnsupportedHost,
+				admission::SandboxUnavailable::BackendUnavailable => NoSandbox::BackendUnavailable,
+				admission::SandboxUnavailable::PolicyRejected => NoSandbox::PolicyRejected,
+			},
+		};
+		Some(Refusal {
+			missing:     MissingCapability::Sandbox { cause },
+			enforced_by: Enforcer::Host,
+		})
+	}
+
+	fn confinement(&self) -> HostConfinement {
+		let settings = self
+			.inner
+			.sandbox
+			.lock()
+			.as_ref()
+			.map(|config| config.settings.clone());
+		// A probe takes the same path as a session, but starts no egress broker.
+		match (settings, self.compiled_sandbox(true, SandboxConsumer::Probe)) {
+			(Some(settings), Ok(Some(_))) => HostConfinement {
+				write:   match settings.mode {
+					ExecSandboxMode::ReadOnly => WriteScope::ReadOnly,
+					ExecSandboxMode::WorkspaceWrite => WriteScope::WorkspaceWrite,
+					ExecSandboxMode::Off => WriteScope::Unconfined,
+				},
+				network: match settings.network_confinement() {
+					NetworkConfinement::Unconfined => NetworkScope::Unrestricted,
+					NetworkConfinement::Disabled => NetworkScope::Disabled,
+					NetworkConfinement::Scoped => NetworkScope::Scoped,
+				},
+			},
+			_ => HostConfinement::NONE,
+		}
+	}
 
 	fn open_session(
 		&self,
@@ -255,9 +366,17 @@ struct HostInner {
 	devices:                Mutex<Option<Arc<crate::devices_host::DynHost>>>,
 	tool_device_gate:       Mutex<Option<SessionDeviceGate>>,
 	output_store:           Mutex<Option<BlobStore>>,
+	#[cfg(any(test, feature = "test-support"))]
+	input_gate:             InputGate,
 	persistence:            Mutex<Option<ProcessPersistence>>,
 	next_order:             AtomicU64,
 	sandbox:                Mutex<Option<SandboxConfig>>,
+	/// The user's own settings turned the sandbox off. A project cannot: its
+	/// configuration may only set project-scoped convars, and no sandbox convar
+	/// is one.
+	sandbox_off_by_user:    AtomicBool,
+	/// What the document server may not check, for the session note.
+	document_note:          Mutex<Option<Str>>,
 	/// Opt-in utility builtins (`sv_shell_builtins_extra`) that shells and
 	/// detached scripts built from now on register; empty unless the user
 	/// listed a name.
@@ -287,9 +406,13 @@ struct SessionHandle {
 	command_prefix:    Str,
 	sandbox:           Option<Arc<ExecSandbox>>,
 	process_scope:     Arc<SpawnBook>,
+	/// Ends the runs of this session when its last handle is dropped.
+	runs:              Arc<SessionRuns>,
 	/// The opt-in builtin set this session's shell was built with.
 	extra_builtins:    Arc<[Str]>,
 	sandbox_announced: Arc<AtomicBool>,
+	/// What was already said in this session about names of denied files.
+	names_announced:   Arc<Mutex<Vec<Str>>>,
 	/// The network diags already shown in this session.
 	network_announced: Arc<NetworkAnnouncements>,
 }
@@ -330,7 +453,7 @@ pub struct ShutdownSummary {
 struct ProcessStreamState {
 	info:        ProcessInfo,
 	history:     Vec<ProcessOutput>,
-	subscribers: Vec<flume::Sender<ProcessEvent>>,
+	subscribers: Vec<Subscriber>,
 }
 
 #[must_use]
@@ -418,9 +541,10 @@ struct RunControl {
 	cancel_tx:        flume::Sender<CancelRequest>,
 	input:            Mutex<Option<InputSink>>,
 	spawns:           Arc<SpawnBook>,
+	end:              Arc<RunEnd>,
 	finished:         AtomicBool,
 	retained:         Mutex<Option<Weak<NamedProcess>>>,
-	events:           Weak<Receiver<ExecEvent>>,
+	events:           Weak<RunEvents>,
 	cancel_requested: AtomicBool,
 }
 
@@ -437,10 +561,367 @@ enum InputSink {
 	Pty(fs::File),
 }
 
+/// The other end of an [`InputSink`], for the programs of the run.
+enum InputSource {
+	Pipe(io::PipeReader),
+	Pty {
+		/// What the programs write to the terminal.
+		output:   fd::OwnedFd,
+		terminal: fs::File,
+	},
+}
+
+/// Lets a test act at a point that is otherwise too short to hit.
+#[cfg(any(test, feature = "test-support"))]
+#[derive(Default)]
+struct InputGate {
+	hold_next:   AtomicBool,
+	refuse_next: AtomicBool,
+	/// The input has ended, or was refused.
+	settled:     Notify,
+}
+
 struct SpawnBook {
 	groups:  Mutex<Vec<i32>>,
 	pids:    Mutex<Vec<i32>>,
 	session: Option<Arc<SpawnBook>>,
+}
+
+/// Where a run is in its life.
+#[derive(Clone, Copy, Debug)]
+enum RunPhase {
+	/// Its script runs.
+	Running,
+	/// Its script came to its end. Its `&` jobs may go on.
+	Settled,
+	/// It was cancelled, timed out, or its session is gone. Nothing of it may
+	/// act any more, and its programs get `grace` to clean up.
+	Ended { grace: Duration },
+	/// Its programs have been asked to stop, and `grace` runs.
+	Asked { grace: Duration },
+	/// Its grace is over, and its programs are killed.
+	Over,
+}
+
+/// Ends a run for everything that acts for it.
+///
+/// A stage of a pipeline and a `&` job have a thread or a task of their own,
+/// so dropping the script does not stop them. They reach files and programs
+/// only through the run's parameters, which all ask this value: once the run
+/// has ended its token is cancelled, its [`RunPolicy`] and its [`RunWrapper`]
+/// refuse, and a program that starts all the same is killed as it is reported.
+struct RunEnd {
+	phase:  Mutex<RunPhase>,
+	token:  CancellationToken,
+	spawns: Arc<SpawnBook>,
+	/// Programs a builtin started itself, which have no process group of their
+	/// own: the process identifier and its start generation, which tells the
+	/// program from a later one that got the same identifier.
+	loose:  Mutex<Vec<(u32, u64)>>,
+}
+
+impl RunEnd {
+	fn new(spawns: Arc<SpawnBook>) -> Self {
+		Self {
+			phase: Mutex::new(RunPhase::Running),
+			token: CancellationToken::new(),
+			spawns,
+			loose: Mutex::new(Vec::new()),
+		}
+	}
+
+	fn ended(&self) -> bool {
+		!matches!(*self.phase.lock(), RunPhase::Running | RunPhase::Settled)
+	}
+
+	/// Ends the run if its script still runs, and returns whether it did. The
+	/// jobs of a script that came to its end are left alone.
+	fn stop(&self, grace: Duration) -> bool {
+		{
+			let mut phase = self.phase.lock();
+			if !matches!(*phase, RunPhase::Running) {
+				return false;
+			}
+			*phase = RunPhase::Ended { grace };
+		}
+		self.token.cancel();
+		true
+	}
+
+	/// Records that the script came to its end.
+	fn settle(&self) {
+		let mut phase = self.phase.lock();
+		if matches!(*phase, RunPhase::Running) {
+			*phase = RunPhase::Settled;
+		}
+	}
+
+	/// Ends what a script left running, with the session that owns it.
+	fn close(&self) {
+		{
+			let mut phase = self.phase.lock();
+			if matches!(*phase, RunPhase::Running | RunPhase::Settled) {
+				*phase = RunPhase::Over;
+			}
+		}
+		self.token.cancel();
+	}
+
+	/// Kills every program of the run, and from now on any that is reported.
+	fn kill(&self) {
+		let mut phase = self.phase.lock();
+		*phase = RunPhase::Over;
+		self.signal(ProcessSignal::Kill);
+	}
+
+	/// Whether no program of the run has been reported.
+	fn idle(&self) -> bool {
+		self.spawns.groups.lock().is_empty() && self.loose.lock().is_empty()
+	}
+
+	fn signal(&self, signal: ProcessSignal) {
+		let _ = self.spawns.signal(signal);
+		let number = match signal {
+			ProcessSignal::Terminate => Signal::SIGTERM,
+			_ => Signal::SIGKILL,
+		};
+		for &(pid, start_generation) in self.loose.lock().iter() {
+			if ProcessIdentity::capture(pid)
+				.is_ok_and(|identity| identity.start_generation == start_generation)
+			{
+				let _ = signal::kill(Pid::from_raw(pid as i32), number);
+			}
+		}
+	}
+
+	/// Asks every program of an ended run to stop, and kills after its grace
+	/// what is left. Does nothing for a run that has not ended, and nothing the
+	/// second time.
+	///
+	/// `script` is over once the run starts no more programs. A program runs for
+	/// a moment before it is reported, so without any in the books this waits
+	/// for `script`, but no longer than [`CANCEL_GRACE`]: a builtin may be
+	/// stuck.
+	async fn terminate(&self, script: impl Future) {
+		let (grace, asked) = {
+			let mut phase = self.phase.lock();
+			let RunPhase::Ended { grace } = *phase else {
+				return;
+			};
+			*phase = RunPhase::Asked { grace };
+			self.signal(ProcessSignal::Terminate);
+			(grace, time::Instant::now())
+		};
+		if !grace.is_zero() {
+			if self.idle() {
+				let _ = time::timeout(grace.min(CANCEL_GRACE), script).await;
+			}
+			if !self.idle() {
+				time::sleep_until(asked + grace).await;
+			}
+		}
+		self.kill();
+	}
+}
+
+impl SpawnObserver for RunEnd {
+	fn on_spawn(&self, pid: i32, pgid: Option<i32>) {
+		// Held to the end, so that the run is asked to stop either before this
+		// program is in the books or after.
+		let phase = self.phase.lock();
+		self.spawns.on_spawn(pid, pgid);
+		if pgid.is_none()
+			&& let Ok(pid) = u32::try_from(pid)
+			&& let Ok(identity) = ProcessIdentity::capture(pid)
+		{
+			self.loose.lock().push((pid, identity.start_generation));
+		}
+		let kill = match *phase {
+			RunPhase::Running | RunPhase::Settled => return,
+			RunPhase::Ended { grace } | RunPhase::Asked { grace } if grace.is_zero() => true,
+			// It is asked to stop with the others.
+			RunPhase::Ended { .. } => return,
+			RunPhase::Asked { .. } => false,
+			RunPhase::Over => true,
+		};
+		match (pgid, kill) {
+			(Some(pgid), false) => {
+				let _ = signal_process_group(pgid, ProcessSignal::Terminate);
+			},
+			(None, false) => {
+				let _ = signal::kill(Pid::from_raw(pid), Signal::SIGTERM);
+			},
+			(pgid, true) => {
+				if let Some(pgid) = pgid {
+					let _ = signal_process_group(pgid, ProcessSignal::Kill);
+				}
+				let _ = signal::kill(Pid::from_raw(pid), Signal::SIGKILL);
+			},
+		}
+	}
+
+	/// Zero until the run has ended: a builtin such as `timeout` cancels its own
+	/// command, whose programs nobody ends here.
+	fn cancel_grace(&self) -> Duration {
+		match *self.phase.lock() {
+			RunPhase::Ended { grace } | RunPhase::Asked { grace } => grace,
+			RunPhase::Running | RunPhase::Settled | RunPhase::Over => Duration::ZERO,
+		}
+	}
+}
+
+/// The path policy of one attempt, for as long as its run lasts. An approval
+/// the attempt was given therefore ends when the run is ended.
+struct RunPolicy {
+	end:     Arc<RunEnd>,
+	attempt: Arc<ExecSandboxAttempt>,
+}
+
+impl RunPolicy {
+	/// Refuses `path` once the run has ended. This is no denial of the sandbox,
+	/// so the attempt records none.
+	fn admit(&self, path: &Path, access: PathAccess) -> Result<(), PathDenied> {
+		if self.end.ended() {
+			return Err(PathDenied { path: path.to_path_buf(), access });
+		}
+		Ok(())
+	}
+}
+
+impl PathPolicy for RunPolicy {
+	fn check_read(&self, path: &Path) -> Result<(), PathDenied> {
+		self.admit(path, PathAccess::Read)?;
+		self.attempt.check_read(path)
+	}
+
+	fn check_write(&self, path: &Path) -> Result<(), PathDenied> {
+		self.admit(path, PathAccess::Write)?;
+		self.attempt.check_write(path)
+	}
+
+	fn check_move(&self, path: &Path) -> Result<(), PathDenied> {
+		self.admit(path, PathAccess::Write)?;
+		self.attempt.check_move(path)
+	}
+
+	fn check_remove(&self, path: &Path) -> Result<(), PathDenied> {
+		self.admit(path, PathAccess::Write)?;
+		self.attempt.check_remove(path)
+	}
+
+	fn admits_write(&self, path: &Path) -> bool {
+		!self.end.ended() && self.attempt.admits_write(path)
+	}
+
+	fn open(&self, path: &Path, request: OpenRequest) -> Result<fs::File, OpenError> {
+		self.admit(path, request.access)?;
+		self.attempt.open(path, request)
+	}
+
+	fn open_without_waiting(
+		&self,
+		path: &Path,
+		request: OpenRequest,
+	) -> Result<fs::File, OpenError> {
+		self.admit(path, request.access)?;
+		self.attempt.open_without_waiting(path, request)
+	}
+}
+
+/// The spawn wrapper of one attempt, for as long as its run lasts. A run
+/// without a sandbox has one too, which changes nothing until the run ends.
+struct RunWrapper {
+	end:     Arc<RunEnd>,
+	attempt: Option<Arc<ExecSandboxAttempt>>,
+}
+
+impl SpawnWrapper for RunWrapper {
+	/// A wrapper cannot refuse a launch, so an ended run gets a launcher that
+	/// cannot be executed.
+	fn launcher(&self) -> Option<(&OsStr, &[OsString])> {
+		if self.end.ended() {
+			return Some((OsStr::new("/dev/null"), &[]));
+		}
+		self.attempt.as_ref()?.launcher()
+	}
+
+	fn confines(&self) -> bool {
+		self.end.ended()
+			|| self
+				.attempt
+				.as_ref()
+				.is_some_and(|attempt| attempt.confines())
+	}
+
+	fn env_allowed(&self, key: &str) -> bool {
+		self
+			.attempt
+			.as_ref()
+			.is_none_or(|attempt| attempt.env_allowed(key))
+	}
+
+	fn resolve_env(&self, environment: &mut Vec<(OsString, OsString)>) {
+		if let Some(attempt) = &self.attempt {
+			attempt.resolve_env(environment);
+		}
+	}
+
+	fn observe_launch<'p>(
+		&self,
+		program: &dyn Fn() -> Option<Cow<'p, Path>>,
+		args: &mut dyn Iterator<Item = &OsStr>,
+	) {
+		if let Some(attempt) = &self.attempt {
+			attempt.observe_launch(program, args);
+		}
+	}
+}
+
+/// Ends a run whose task is dropped before the run came to an end, as when the
+/// runtime shuts down.
+struct UnfinishedRun(Arc<RunControl>);
+
+impl Drop for UnfinishedRun {
+	fn drop(&mut self) {
+		if !self.0.finished.load(Ordering::Acquire) {
+			self.0.end.stop(Duration::ZERO);
+			self.0.end.kill();
+		}
+	}
+}
+
+/// The runs of a session that may still act. They end with it.
+#[derive(Default)]
+struct SessionRuns(Mutex<Vec<(Weak<RunControl>, Arc<RunEnd>)>>);
+
+impl SessionRuns {
+	fn add(&self, control: &Arc<RunControl>) {
+		let mut runs = self.0.lock();
+		// Nobody else holds the end of a run that is over and left no job.
+		runs.retain(|(_, end)| Arc::strong_count(end) > 1);
+		runs.push((Arc::downgrade(control), control.end.clone()));
+	}
+}
+
+impl Drop for SessionRuns {
+	fn drop(&mut self) {
+		for (control, end) in self.0.get_mut().drain(..) {
+			let running = control
+				.upgrade()
+				.filter(|control| !control.finished.load(Ordering::Acquire));
+			match running {
+				Some(control)
+					if control
+						.retained
+						.lock()
+						.as_ref()
+						.and_then(Weak::upgrade)
+						.is_some() => {},
+				Some(control) => control.cancel(CANCEL_GRACE),
+				None => end.close(),
+			}
+		}
+	}
 }
 
 #[derive(Clone)]
@@ -451,6 +932,8 @@ struct SessionCommand {
 	environment: Option<EnvironmentDelta>,
 	timeout: Option<Duration>,
 	pty: Option<PtySpec>,
+	/// Taken by the first attempt. A rerun opens an input of its own.
+	input: Arc<Mutex<Option<InputSource>>>,
 	control: Arc<RunControl>,
 	cancel_rx: Receiver<CancelRequest>,
 	events: flume::Sender<ExecEvent>,
@@ -458,6 +941,7 @@ struct SessionCommand {
 	github_targets: Vec<GithubMutationTarget>,
 	sandbox: Option<Arc<ExecSandbox>>,
 	sandbox_announced: Arc<AtomicBool>,
+	names_announced: Arc<Mutex<Vec<Str>>>,
 	network_announced: Arc<NetworkAnnouncements>,
 	diags: Arc<Mutex<Vec<omp_tool::Diag>>>,
 	sequence: Arc<AtomicU64>,
@@ -487,22 +971,26 @@ impl ExecHost {
 	pub fn new() -> Self {
 		Self {
 			inner: Arc::new(HostInner {
-				next_id:                AtomicU64::new(1),
-				next_revision:          AtomicU64::new(1),
-				sessions:               Mutex::new(HashMap::new()),
-				runs:                   Mutex::new(HashMap::new()),
-				final_cwds:             Mutex::new(HashMap::new()),
-				processes:              Mutex::new(HashMap::new()),
-				starting:               Mutex::new(HashMap::new()),
-				environment:            Mutex::new(read_workspace_environment()),
-				forge_cache:            Mutex::new(None),
-				devices:                Mutex::new(None),
-				tool_device_gate:       Mutex::new(None),
-				output_store:           Mutex::new(None),
-				persistence:            Mutex::new(None),
-				next_order:             AtomicU64::new(1),
-				sandbox:                Mutex::new(None),
-				extra_builtins:         Mutex::new(Arc::from([])),
+				next_id: AtomicU64::new(1),
+				next_revision: AtomicU64::new(1),
+				sessions: Mutex::new(HashMap::new()),
+				runs: Mutex::new(HashMap::new()),
+				final_cwds: Mutex::new(HashMap::new()),
+				processes: Mutex::new(HashMap::new()),
+				starting: Mutex::new(HashMap::new()),
+				environment: Mutex::new(read_workspace_environment()),
+				forge_cache: Mutex::new(None),
+				devices: Mutex::new(None),
+				tool_device_gate: Mutex::new(None),
+				output_store: Mutex::new(None),
+				#[cfg(any(test, feature = "test-support"))]
+				input_gate: InputGate::default(),
+				persistence: Mutex::new(None),
+				next_order: AtomicU64::new(1),
+				sandbox: Mutex::new(None),
+				sandbox_off_by_user: AtomicBool::new(false),
+				document_note: Mutex::new(None),
+				extra_builtins: Mutex::new(Arc::from([])),
 				sandbox_approval_route: Mutex::new(None),
 			}),
 		}
@@ -562,6 +1050,15 @@ impl ExecHost {
 			state:          OnceLock::new(),
 		});
 		*self.inner.sandbox.lock() = config;
+		self
+			.inner
+			.sandbox_off_by_user
+			.store(settings.off_by_user, Ordering::Release);
+	}
+
+	/// Sets what sandboxed sessions hear about the document server they share.
+	pub(crate) fn set_document_note(&self, note: Option<Str>) {
+		*self.inner.document_note.lock() = note;
 	}
 
 	/// Reports whether a constructed sandbox confines commands of this host.
@@ -621,6 +1118,7 @@ impl ExecHost {
 				Ok(None)
 			},
 			Err(source) => {
+				tracing::warn!(error = %omp_sandbox::ErrorChain(&source), "sandbox cannot start");
 				Err(ExecError::Sandbox { mode: settings.mode.into(), cause: Box::new(source) })
 			},
 		}
@@ -979,8 +1477,10 @@ impl ExecHost {
 				command_prefix,
 				sandbox,
 				process_scope,
+				runs: Arc::default(),
 				extra_builtins,
 				sandbox_announced: Arc::new(AtomicBool::new(false)),
+				names_announced: Arc::default(),
 				network_announced: Arc::new(NetworkAnnouncements::default()),
 			});
 
@@ -1105,7 +1605,7 @@ impl ExecHost {
 		timeout: Option<Duration>,
 	) -> Result<(ExecStarted, ExecRun), ExecError> {
 		self
-			.exec_controlled(request, timeout, CommandIssuer::default(), None)
+			.exec_controlled(request, timeout, CommandIssuer::default(), None, OutputReader::Caller)
 			.await
 	}
 
@@ -1128,6 +1628,7 @@ impl ExecHost {
 				timeout,
 				CommandIssuer { owner, approvals, reflection },
 				admitted_builtins,
+				OutputReader::Caller,
 			)
 			.await
 	}
@@ -1155,6 +1656,7 @@ impl ExecHost {
 		timeout: Option<Duration>,
 		issuer: CommandIssuer,
 		admitted_builtins: Option<Arc<[Str]>>,
+		reader: OutputReader,
 	) -> Result<(ExecStarted, ExecRun), ExecError> {
 		let session = self
 			.inner
@@ -1189,30 +1691,38 @@ impl ExecHost {
 			sf!("{} {}", session.command_prefix, source.text)
 		};
 		let exec = self.new_id();
-		// A bounded host-owned channel backpressures the pipe readers before
-		// untrusted output can accumulate in memory. OutputCapture separately
+		// A run goes on when nobody reads its events. What does not fit into the
+		// queue is held back in OutputCapture, which bounds it and separately
 		// streams the complete byte sequence to the artifact store.
-		let (events_tx, events) = flume::bounded(OUTPUT_EVENT_CAPACITY);
-		let events = Arc::new(events);
+		let (events_tx, queue) = flume::bounded(OUTPUT_EVENT_CAPACITY);
 		let output_request = match v1::OutputRequest::try_from(request.output_request) {
 			Ok(v1::OutputRequest::Complete) => omp_tool::OutputRequest::Complete,
 			Ok(v1::OutputRequest::Bounded | v1::OutputRequest::Unspecified) | Err(_) => {
 				omp_tool::OutputRequest::Bounded
 			},
 		};
-		let output = Arc::new(Mutex::new(OutputCapture::new_with_request(
-			self.inner.output_store.lock().as_ref(),
-			output_request,
-		)?));
+		let mut output =
+			OutputCapture::new_with_request(self.inner.output_store.lock().as_ref(), output_request)?;
+		if matches!(reader, OutputReader::Log) {
+			output.follow();
+		}
+		let holding = output.holding.clone();
+		let output = Arc::new(Mutex::new(output));
+		let events = Arc::new(RunEvents { queue, output: output.clone(), holding });
 		let (cancel_tx, cancel_rx) = flume::bounded(1);
+		let spawns = Arc::new(SpawnBook {
+			groups:  Mutex::new(Vec::new()),
+			pids:    Mutex::new(Vec::new()),
+			session: Some(session.process_scope.clone()),
+		});
+		// The caller may send input as soon as it knows the run, which is before
+		// the session gets to it.
+		let (sink, input) = open_input(session.pty.as_ref())?;
 		let control = Arc::new(RunControl {
 			cancel_tx,
-			input: Mutex::new(None),
-			spawns: Arc::new(SpawnBook {
-				groups:  Mutex::new(Vec::new()),
-				pids:    Mutex::new(Vec::new()),
-				session: Some(session.process_scope.clone()),
-			}),
+			input: Mutex::new(Some(sink)),
+			end: Arc::new(RunEnd::new(spawns.clone())),
+			spawns,
 			finished: AtomicBool::new(false),
 			retained: Mutex::new(None),
 			events: Arc::downgrade(&events),
@@ -1225,6 +1735,7 @@ impl ExecHost {
 			environment,
 			timeout,
 			pty: session.pty,
+			input: Arc::new(Mutex::new(Some(input))),
 			control: control.clone(),
 			cancel_rx,
 			events: events_tx,
@@ -1232,6 +1743,7 @@ impl ExecHost {
 			github_targets,
 			sandbox: session.sandbox,
 			sandbox_announced: session.sandbox_announced,
+			names_announced: session.names_announced,
 			network_announced: session.network_announced,
 			diags: Arc::new(Mutex::new(Vec::new())),
 			sequence: Arc::new(AtomicU64::new(1)),
@@ -1241,6 +1753,7 @@ impl ExecHost {
 			approvals: issuer.approvals,
 			reflection: issuer.reflection,
 		};
+		session.runs.add(&control);
 		session
 			.tx
 			.send(command)
@@ -1263,7 +1776,42 @@ impl ExecHost {
 	/// Writes input or closes stdin for a running command.
 	pub fn stdin(&self, exec: &[u8], data: Option<&[u8]>) -> Result<(), ExecError> {
 		let control = self.run(exec)?;
-		write_input(&control, data)
+		#[cfg(any(test, feature = "test-support"))]
+		if self
+			.inner
+			.input_gate
+			.refuse_next
+			.swap(false, Ordering::AcqRel)
+		{
+			return Err(ExecError::Io(io::Error::other("refused by a test")));
+		}
+		let written = write_input(&control, data);
+		#[cfg(any(test, feature = "test-support"))]
+		if data.is_none() || written.is_err() {
+			self.inner.input_gate.settled.notify_one();
+		}
+		written
+	}
+
+	/// Holds the next run just before it starts, until its input has ended or
+	/// was refused.
+	#[cfg(any(test, feature = "test-support"))]
+	pub fn start_next_run_after_its_input(&self) {
+		self
+			.inner
+			.input_gate
+			.hold_next
+			.store(true, Ordering::Release);
+	}
+
+	/// Makes the next input fail, as if the host could not write it.
+	#[cfg(any(test, feature = "test-support"))]
+	pub fn refuse_next_input(&self) {
+		self
+			.inner
+			.input_gate
+			.refuse_next
+			.store(true, Ordering::Release);
 	}
 
 	/// Sends a named signal to all process groups owned by a command.
@@ -1414,6 +1962,7 @@ impl ExecHost {
 				timeout,
 				CommandIssuer::default(),
 				admitted_builtins,
+				OutputReader::Log,
 			)
 			.await;
 		let (started, run) = match executed {
@@ -1559,6 +2108,14 @@ impl ExecHost {
 			.clone();
 		let cwd = cwd_from_uri(&spec.cwd_uri)?.map_or_else(env::current_dir, Ok)?;
 		let sandbox = self.detached_sandbox()?;
+		// Its log is where the user looks, as it has no session note. A recovered
+		// process has said it before.
+		if let Some(note) = sandbox.as_ref().and_then(|sandbox| sandbox.pipe_gap_note())
+			&& recovered.is_none()
+		{
+			tracing::warn!(process = %name, "{note}");
+			writeln!(&output, "{note}")?;
+		}
 		// The script runs under the set its admission analysed (no admission:
 		// the host's set at spawn).
 		let builtins = self.admitted_or_host_builtins(admitted_builtins)?;
@@ -1617,14 +2174,16 @@ impl ExecHost {
 			},
 		};
 		let (cancel_tx, cancel_rx) = flume::bounded(1);
+		let spawns = Arc::new(SpawnBook {
+			groups:  Mutex::new(vec![pid as i32]),
+			pids:    Mutex::new(Vec::new()),
+			session: None,
+		});
 		let control = Arc::new(RunControl {
 			cancel_tx,
 			input: Mutex::new(None),
-			spawns: Arc::new(SpawnBook {
-				groups:  Mutex::new(vec![pid as i32]),
-				pids:    Mutex::new(Vec::new()),
-				session: None,
-			}),
+			end: Arc::new(RunEnd::new(spawns.clone())),
+			spawns,
 			finished: AtomicBool::new(false),
 			retained: Mutex::new(None),
 			events: Weak::new(),
@@ -1859,14 +2418,16 @@ impl ExecHost {
 				record.log_rotations,
 			)?;
 			let (cancel_tx, cancel_rx) = flume::bounded(1);
+			let spawns = Arc::new(SpawnBook {
+				groups:  Mutex::new(vec![record.identity.pid as i32]),
+				pids:    Mutex::new(Vec::new()),
+				session: None,
+			});
 			let control = Arc::new(RunControl {
 				cancel_tx,
 				input: Mutex::new(None),
-				spawns: Arc::new(SpawnBook {
-					groups:  Mutex::new(vec![record.identity.pid as i32]),
-					pids:    Mutex::new(Vec::new()),
-					session: None,
-				}),
+				end: Arc::new(RunEnd::new(spawns.clone())),
+				spawns,
 				finished: AtomicBool::new(false),
 				retained: Mutex::new(None),
 				events: Weak::new(),
@@ -2117,6 +2678,7 @@ impl ExecHost {
 		}
 		*retained = Some(Arc::downgrade(&process));
 		drop(retained);
+		events.output.lock().follow();
 		tokio::spawn(forward_named_process(
 			process.clone(),
 			ExecRun { id: Bytes::copy_from_slice(exec), events, control },
@@ -2295,7 +2857,7 @@ impl ExecHost {
 				props: Default::default(),
 			}]
 		};
-		stream.subscribers.push(tx);
+		stream.subscribers.push(Subscriber::new(tx));
 		let state = stream.info.clone();
 		drop(stream);
 		Ok(ProcessAttachment {
@@ -2557,7 +3119,9 @@ impl Drop for ProcessReservation {
 impl RunControl {
 	fn cancel(&self, grace: Duration) {
 		self.cancel_requested.store(true, Ordering::Release);
+		// The request goes first: once the run stops, its waiter finds it.
 		let _ = self.cancel_tx.try_send(CancelRequest { grace });
+		self.end.stop(grace);
 	}
 
 	fn close_input(&self) {
@@ -2613,21 +3177,12 @@ impl SpawnBook {
 	}
 
 	fn signal(&self, signal: ProcessSignal) -> Result<(), io::Error> {
+		let mut result = Ok(());
+		// One group that cannot be signalled does not spare the others.
 		for pgid in self.groups.lock().iter().copied() {
-			signal_process_group(pgid, signal)?;
+			result = result.and(signal_process_group(pgid, signal));
 		}
-		Ok(())
-	}
-
-	async fn terminate(&self, grace: Duration) {
-		if self.groups.lock().is_empty() {
-			return;
-		}
-		let _ = self.signal(ProcessSignal::Terminate);
-		if !grace.is_zero() {
-			time::sleep(grace).await;
-		}
-		let _ = self.signal(ProcessSignal::Kill);
+		result
 	}
 }
 
@@ -2694,20 +3249,47 @@ async fn run_session_command(
 		},
 		Err(flume::TryRecvError::Empty) => {},
 	}
+	let _unfinished = UnfinishedRun(command.control.clone());
 	let cancel_rx = command.cancel_rx.clone();
 	let sandbox_active = command.sandbox.is_some();
 	let network = command.sandbox.as_deref().and_then(NetworkInForce::of);
-	let setup = setup_io(
-		command.pty.as_ref(),
-		command.control.clone(),
-		command.exec.clone(),
-		command.events.clone(),
-		command.output.clone(),
-		command.sequence.clone(),
-		sandbox_active,
-		network.is_some(),
+	// What the sandbox refuses to programs that build one of their own. Never
+	// both: mounts are out of reach without a user namespace.
+	let refusal = command.sandbox.as_ref().and_then(|sandbox| {
+		let namespace = sandbox
+			.namespace_note()
+			.map(|note| (note, NetworkMarkerScan::for_namespaces()));
+		namespace.or_else(|| Some((sandbox.mount_note()?, NetworkMarkerScan::for_mounts())))
+	});
+	let (refusal_note, refusal_scan) = refusal.unzip();
+	#[cfg(any(test, feature = "test-support"))]
+	if let Some(host) = command.host.upgrade()
+		&& host.input_gate.hold_next.swap(false, Ordering::AcqRel)
+	{
+		host.input_gate.settled.notified().await;
+	}
+	let input = command.input.lock().take();
+	let input = input.map_or_else(
+		|| {
+			let (sink, input) = open_input(command.pty.as_ref())?;
+			*command.control.input.lock() = Some(sink);
+			Ok(input)
+		},
+		Ok,
 	);
-	let Ok((mut params, readers, sequencer)) = setup else {
+	let setup = input.and_then(|input| {
+		setup_io(
+			input,
+			command.exec.clone(),
+			command.events.clone(),
+			command.output.clone(),
+			command.sequence.clone(),
+			sandbox_active,
+			network.is_some(),
+			refusal_scan,
+		)
+	});
+	let Ok((mut params, mut readers, sequencer)) = setup else {
 		finish_session_command(
 			&command,
 			RunTerminal::Failed,
@@ -2774,22 +3356,26 @@ async fn run_session_command(
 		.events
 		.send(ExecEvent::Started { exec_id: command.exec.clone() });
 	params.process_group_policy = omp_shell::ProcessGroupPolicy::NewProcessGroup;
-	params.set_spawn_observer(command.control.spawns.clone());
+	let end = &command.control.end;
+	params.set_cancel_token(end.token.clone());
+	params.set_spawn_observer(end.clone());
 	params.set_process_scope(command.control.spawns.clone());
 	params.set_protect_host_process(true);
 	if let Some(attempt) = attempt.as_ref() {
-		params.set_path_policy(attempt.clone());
-		params.set_spawn_wrapper(attempt.clone());
+		params
+			.set_path_policy(Arc::new(RunPolicy { end: end.clone(), attempt: attempt.clone() }));
 	}
+	params
+		.set_spawn_wrapper(Arc::new(RunWrapper { end: end.clone(), attempt: attempt.clone() }));
 	let source_info = SourceInfo::from("env/v1 exec");
+	let timeout = async {
+		match command.timeout {
+			Some(timeout) => time::sleep(timeout).await,
+			None => future::pending().await,
+		}
+	};
+	tokio::pin!(timeout);
 	let result = {
-		let timeout = async {
-			match command.timeout {
-				Some(timeout) => time::sleep(timeout).await,
-				None => future::pending().await,
-			}
-		};
-		tokio::pin!(timeout);
 		// Every `dyn` call of this attempt answers to the command's issuer.
 		let _issued = issuer.enter(CommandIssuer {
 			owner:      command.owner.clone(),
@@ -2811,26 +3397,59 @@ async fn run_session_command(
 			  },
 			  request = cancel_rx.recv_async() => {
 					 let request = request.unwrap_or(CancelRequest { grace: CANCEL_GRACE });
-					 command.control.spawns.terminate(request.grace).await;
+					 end.stop(request.grace);
+					 end.terminate(&mut execution).await;
 					 (RunTerminal::Cancelled, None)
 			  },
 			  () = &mut timeout => {
-					 command.control.spawns.terminate(CANCEL_GRACE).await;
+					 end.stop(CANCEL_GRACE);
+					 end.terminate(&mut execution).await;
 					 (RunTerminal::Timeout, None)
 			  },
 		}
 	};
-	let (result, shell_error) = result;
-	if let Some(error) = shell_error.as_ref()
+	let (mut result, mut shell_error) = result;
+	if !end.ended()
+		&& let Some(error) = shell_error.as_ref()
 		&& sandbox_active
 	{
 		let mut stderr = params.stderr(shell);
 		let _ = shell.display_error(&mut stderr, error);
 	}
+	// The readers below end only when every write end of the run's pipes is
+	// closed, and a bare `exec` leaves copies in the session shell.
+	shell.release_run_files(&params);
 	drop(params);
 	command.control.close_input();
-	for reader in readers {
-		let _ = reader.await;
+	// A `&` job that kept the output open holds the run here after its script,
+	// so the run can still be cancelled and time out.
+	if !end.ended() {
+		tokio::select! {
+			() = readers.closed() => {},
+			request = cancel_rx.recv_async() => {
+				end.stop(request.map_or(CANCEL_GRACE, |request| request.grace));
+			},
+			() = &mut timeout => {
+				if end.stop(CANCEL_GRACE) {
+					result = RunTerminal::Timeout;
+				}
+			},
+		}
+	}
+	if end.ended() {
+		// The cancel may have stopped the script before anything here saw the
+		// request, so its programs may still be there.
+		end.terminate(readers.closed()).await;
+		if result != RunTerminal::Timeout {
+			result = RunTerminal::Cancelled;
+		}
+		// What the script met is no longer worth a question to the user.
+		shell_error = None;
+		// Only a program that left the run on purpose, as `nohup` and `setsid`
+		// make it, can still hold the output.
+		if time::timeout(CANCEL_GRACE, readers.closed()).await.is_err() {
+			readers.leave().await;
+		}
 	}
 	let facts = attempt
 		.as_ref()
@@ -2847,7 +3466,12 @@ async fn run_session_command(
 	} else {
 		result
 	};
-	let (denial, network_marker) = {
+	// What the program printed is no record: it may only be a hint.
+	let recorded = facts.denial.is_some()
+		|| shell_error
+			.as_ref()
+			.is_some_and(|error| matches!(error.kind(), omp_shell::ErrorKind::PathDenied(_)));
+	let (denial, reported, network_marker, refusal_marker) = {
 		let sequencer = sequencer.lock();
 		let denial = classify_sandbox_denial(
 			sandbox_active,
@@ -2860,8 +3484,29 @@ async fn run_session_command(
 			.network_scan
 			.as_ref()
 			.is_some_and(NetworkMarkerScan::found);
-		(denial, marker)
+		let refused = sequencer
+			.refusal_scan
+			.as_ref()
+			.is_some_and(NetworkMarkerScan::found);
+		let reported = denial
+			.as_ref()
+			.filter(|_| !recorded)
+			.and(command.sandbox.as_deref())
+			.and_then(|sandbox| {
+				let diagnostic = sequencer.sandbox_diagnostic.as_deref().unwrap_or_default();
+				sandbox.reported_refusal(diagnostic, shell.working_dir())
+			});
+		(denial, reported, marker, refused)
 	};
+	// A command that succeeds may only have printed such a text.
+	let refusal_failed = refusal_marker && matches!(result.command_end(), CommandEnd::Failed);
+	if let Some(note) = refusal_note.filter(|_| refusal_failed) {
+		let mut diags = command.diags.lock();
+		// A rerun of the same command says it once.
+		if !diags.iter().any(|diag| diag.text == note) {
+			diags.push(omp_tool::Diag::warn(omp_tool::DiagKind::Sandbox, note));
+		}
+	}
 	let network_trouble = network.map(|network| NetworkTrouble {
 		network,
 		refusal: facts.refusal,
@@ -2884,6 +3529,8 @@ async fn run_session_command(
 			if command.reruns.admits(&denial.fact, covered, bound)
 				&& let Some(amendment) = approved_amendment(sandbox, &denial.fact)
 			{
+				// A rerun has another sandbox, which does not know what this one says.
+				announce_names(&command);
 				let scope = amendment.scope_label();
 				let granted = if covered {
 					Some(AmendmentGrant::Session)
@@ -2961,7 +3608,12 @@ async fn run_session_command(
 		push_network_diag(&command, network_trouble, CommandEnd::Failed);
 		finish_session_command(
 			&command,
-			RunTerminal::Denied { exit_code: denial.exit_code, fact: denial.fact },
+			RunTerminal::Denied {
+				exit_code: denial.exit_code,
+				refusal: recorded.then(|| fact_refusal(&denial.fact, command.sandbox.as_deref())),
+				fact: denial.fact,
+				reported,
+			},
 			started_at.elapsed(),
 			shell.working_dir(),
 		)
@@ -3004,6 +3656,28 @@ fn push_network_diag(command: &SessionCommand, trouble: Option<NetworkTrouble>, 
 	}
 }
 
+/// Tells the session, once for each change, which other names of denied files
+/// external programs can still use, and what the document server may not check.
+fn announce_names(command: &SessionCommand) {
+	let Some(sandbox) = &command.sandbox else {
+		return;
+	};
+	let documents = command
+		.host
+		.upgrade()
+		.and_then(|inner| inner.document_note.lock().clone());
+	for note in sandbox.names_notes().into_iter().chain(documents) {
+		let mut announced = command.names_announced.lock();
+		if !announced.contains(&note) {
+			announced.push(note.clone());
+			command
+				.diags
+				.lock()
+				.push(omp_tool::Diag::warn(omp_tool::DiagKind::Sandbox, note));
+		}
+	}
+}
+
 async fn finish_session_command(
 	command: &SessionCommand,
 	mut result: RunTerminal,
@@ -3015,6 +3689,11 @@ async fn finish_session_command(
 	{
 		result = RunTerminal::Cancelled;
 	}
+	announce_names(command);
+	// On every way out: a script that came to its end leaves its `&` jobs alone,
+	// and one that was ended, also at an approval prompt, takes them with it.
+	command.control.end.settle();
+	command.control.end.terminate(future::ready(())).await;
 	command.control.finished.store(true, Ordering::Release);
 	let finished = command.output.lock().finish_with_projection();
 	let (spilled_output, projection) = match finished {
@@ -3047,11 +3726,20 @@ async fn finish_session_command(
 				_ => (spilled, Some(projection)),
 			}
 		},
-		Err(_) => {
+		Err(error) => {
 			result = RunTerminal::Failed;
+			tracing::warn!(%error, "the output of a run is not stored");
+			command.diags.lock().push(omp_tool::Diag::warn(
+				omp_tool::DiagKind::OutputBounded,
+				"the complete output could not be stored",
+			));
 			(None, None)
 		},
 	};
+	command
+		.diags
+		.lock()
+		.extend(projection.as_ref().and_then(left_out_note));
 	let (final_cwd_uri, final_cwd_revision) = command.host.upgrade().map_or_else(
 		|| (String::new(), 0),
 		|host| {
@@ -3100,7 +3788,37 @@ async fn finish_session_command(
 	// that the only consumer needs in order to drain. On a current-thread
 	// runtime that is an outright deadlock, and on a multi-thread one it wedges
 	// a worker and stalls the session actor.
-	let _ = command.events.send_async(event).await;
+	let held = command.output.lock().take_held();
+	for event in held.map(ExecEvent::Output).chain([event]) {
+		if command.events.send_async(event).await.is_err() {
+			break;
+		}
+	}
+}
+
+/// Says how much of the output a run did not show, and where it is.
+fn left_out_note(projection: &v1::OutputProjection) -> Option<omp_tool::Diag> {
+	if !projection.omitted || projection.model_text.is_some() {
+		return None;
+	}
+	let left_out = projection
+		.source_bytes
+		.saturating_sub(projection.inline_bytes);
+	let diag = omp_tool::Diag::warn(
+		omp_tool::DiagKind::OutputBounded,
+		sf!(
+			"only the first {} of {} bytes of output are shown",
+			projection.inline_bytes,
+			projection.source_bytes
+		),
+	)
+	.omitted(left_out, omp_tool::Unit::Bytes);
+	Some(match &projection.artifact {
+		Some(artifact) => {
+			diag.artifact(sf!("artifact://sha256/{}", hex::encode(&artifact.hash).into_string()))
+		},
+		None => diag,
+	})
 }
 
 /// Whether `command` is one plain `cargo` invocation, the only shape envd
@@ -3146,7 +3864,15 @@ enum RunTerminal {
 	Failed,
 	Timeout,
 	Cancelled,
-	Denied { exit_code: Option<i32>, fact: SandboxDenialFact },
+	Denied {
+		exit_code: Option<i32>,
+		fact:      SandboxDenialFact,
+		/// The denial as its enforcer recorded it. Absent when only the
+		/// program's output speaks of one.
+		refusal:   Option<Refusal>,
+		/// The path such an output names, ready to print.
+		reported:  Option<Str>,
+	},
 }
 
 fn wire_blob(reference: &omp_journal::blob::BlobRef) -> WireBlob {
@@ -3207,11 +3933,23 @@ impl RunTerminal {
 		projection: Option<v1::OutputProjection>,
 	) -> ExecStatusMsg {
 		let props = match &self {
-			Self::Denied { fact, .. } => Some(WireValueMap {
-				fields: BTreeMap::from([(SANDBOX_DENIED_PATH_PROP.to_owned(), WireValue {
-					kind: Some(wire_value::Kind::String(sandbox_fact_label(fact).to_string())),
-				})]),
-			}),
+			Self::Denied { fact, refusal, reported, .. } => {
+				let text = |text: String| WireValue { kind: Some(wire_value::Kind::String(text)) };
+				let mut fields = BTreeMap::from([(
+					SANDBOX_DENIED_PATH_PROP.to_owned(),
+					text(sandbox_fact_label(fact).to_string()),
+				)]);
+				if let Some(refusal) = refusal
+					&& let Ok(refusal) = serde_json::to_string(refusal)
+				{
+					fields.insert(omp_exec::REFUSAL_PROP.to_owned(), text(refusal));
+				}
+				if let Some(reported) = reported {
+					fields
+						.insert(omp_exec::REPORTED_REFUSAL_PROP.to_owned(), text(reported.to_string()));
+				}
+				Some(WireValueMap { fields })
+			},
 			_ => None,
 		};
 		let (outcome, exit_code, signal, aborted) = match self {
@@ -3240,10 +3978,35 @@ struct SandboxDenial {
 	exit_code: Option<i32>,
 	fact:      SandboxDenialFact,
 }
+/// The fact as the typed refusal that a run's caller records.
+fn fact_refusal(fact: &SandboxDenialFact, sandbox: Option<&ExecSandbox>) -> Refusal {
+	let shown = |path: &Path| printable(&path.to_string_lossy(), usize::MAX);
+	let (missing, enforced_by) = match fact {
+		SandboxDenialFact::ReadPath(path) => {
+			(MissingCapability::Read { path: shown(path) }, Enforcer::Sandbox)
+		},
+		SandboxDenialFact::WritePath(path) => {
+			(MissingCapability::Write { path: shown(path) }, Enforcer::Sandbox)
+		},
+		SandboxDenialFact::RemoveEntry(path) => {
+			(MissingCapability::Remove { path: shown(path) }, Enforcer::Sandbox)
+		},
+		SandboxDenialFact::Network { host, port } => {
+			let rule =
+				sandbox.map_or(NetworkRule::HostAndPort, |sandbox| sandbox.network_rule(host, *port));
+			let host = printable(host, usize::MAX);
+			(MissingCapability::Network { host, port: *port, rule }, Enforcer::EgressBroker)
+		},
+		SandboxDenialFact::Unknown => (MissingCapability::Unidentified, Enforcer::Sandbox),
+	};
+	Refusal { missing, enforced_by }
+}
+
 fn sandbox_fact_label(fact: &SandboxDenialFact) -> Str {
 	match fact {
 		SandboxDenialFact::ReadPath(path) => sf!("read {}", path.display()),
 		SandboxDenialFact::WritePath(path) => sf!("write {}", path.display()),
+		SandboxDenialFact::RemoveEntry(path) => sf!("remove {}", path.display()),
 		SandboxDenialFact::Network { host, port } => sf!("network {host}:{port}"),
 		SandboxDenialFact::Unknown => sf!("unknown sandbox denial"),
 	}
@@ -3327,7 +4090,9 @@ fn approved_amendment(
 	fact: &SandboxDenialFact,
 ) -> Option<ApprovedSandboxAmendment> {
 	match fact {
-		SandboxDenialFact::ReadPath(_) | SandboxDenialFact::WritePath(_) => sandbox
+		SandboxDenialFact::ReadPath(_)
+		| SandboxDenialFact::WritePath(_)
+		| SandboxDenialFact::RemoveEntry(_) => sandbox
 			.freeze_amendment(fact)
 			.map(ApprovedSandboxAmendment::Path),
 		SandboxDenialFact::Network { host, port } => {
@@ -3432,18 +4197,53 @@ fn write_input(control: &RunControl, data: Option<&[u8]>) -> Result<(), ExecErro
 	Ok(())
 }
 
+/// Writes into a closed pipe or terminal surface as `EPIPE` instead of raising
+/// `SIGPIPE`. The in-process shell writes builtin output on host threads; a
+/// capped/cancelled reader must never kill the daemon.
+#[cfg(target_os = "macos")]
+fn without_sigpipe(file: &impl fd::AsRawFd) {
+	// SAFETY: fcntl on an open descriptor with no memory arguments. 73 is
+	// `F_SETNOSIGPIPE`, absent from `libc`.
+	unsafe {
+		libc::fcntl(file.as_raw_fd(), 73, 1);
+	}
+}
+
+/// Opens the input of a run, which holds what is written until it is read.
+fn open_input(pty: Option<&PtySpec>) -> Result<(InputSink, InputSource), ExecError> {
+	let Some(pty) = pty else {
+		let (read, write) = io::pipe()?;
+		#[cfg(target_os = "macos")]
+		without_sigpipe(&write);
+		return Ok((InputSink::Pipe(write), InputSource::Pipe(read)));
+	};
+	let winsize = nix::pty::Winsize {
+		ws_row:    clamp_u16(pty.rows),
+		ws_col:    clamp_u16(pty.columns),
+		ws_xpixel: 0,
+		ws_ypixel: 0,
+	};
+	let opened = nix::pty::openpty(Some(&winsize), None).map_err(errno_io)?;
+	#[cfg(target_os = "macos")]
+	without_sigpipe(&opened.master);
+	let output = opened.master.as_fd().try_clone_to_owned()?;
+	let source = InputSource::Pty { output, terminal: fs::File::from(opened.slave) };
+	Ok((InputSink::Pty(fs::File::from(opened.master)), source))
+}
+
 fn setup_io(
-	pty: Option<&PtySpec>,
-	control: Arc<RunControl>,
+	input: InputSource,
 	exec: Bytes,
 	events: flume::Sender<ExecEvent>,
 	output: Arc<Mutex<OutputCapture>>,
 	sequence: Arc<AtomicU64>,
 	capture_sandbox_diagnostic: bool,
 	scan_network_markers: bool,
-) -> Result<(ExecutionParameters, Vec<task::JoinHandle<()>>, Arc<Mutex<OutputSequencer>>), ExecError>
-{
+	refusal_scan: Option<NetworkMarkerScan>,
+) -> Result<(ExecutionParameters, OutputReaders, Arc<Mutex<OutputSequencer>>), ExecError> {
 	let mut params = ExecutionParameters::default();
+	let (stopped, stop) = io::pipe()?;
+	let stopped = Arc::new(stopped);
 	let sequencer = Arc::new(Mutex::new(OutputSequencer {
 		next: sequence.load(Ordering::Acquire),
 		sequence,
@@ -3451,61 +4251,71 @@ fn setup_io(
 		output,
 		sandbox_diagnostic: capture_sandbox_diagnostic.then(Vec::new),
 		network_scan: scan_network_markers.then(NetworkMarkerScan::new),
+		refusal_scan,
 	}));
-	if let Some(pty) = pty {
-		let winsize = nix::pty::Winsize {
-			ws_row:    clamp_u16(pty.rows),
-			ws_col:    clamp_u16(pty.columns),
-			ws_xpixel: 0,
-			ws_ypixel: 0,
-		};
-		let opened = nix::pty::openpty(Some(&winsize), None).map_err(errno_io)?;
-		#[cfg(target_os = "macos")]
-		// SAFETY: fcntl on an owned, open descriptor with no memory arguments.
-		unsafe {
-			libc::fcntl(fd::AsRawFd::as_raw_fd(&opened.master), 73, 1);
-		}
-		let master_read = opened.master.as_fd().try_clone_to_owned()?;
-		let master_write = fs::File::from(opened.master);
-		let slave = fs::File::from(opened.slave);
-		params.set_fd(OpenFiles::STDIN_FD, OpenFile::from(slave.try_clone()?));
-		params.set_fd(OpenFiles::STDOUT_FD, OpenFile::from(slave.try_clone()?));
-		params.set_fd(OpenFiles::STDERR_FD, OpenFile::from(slave));
-		*control.input.lock() = Some(InputSink::Pty(master_write));
-		let reader =
-			spawn_reader(fs::File::from(master_read), OutputChannel::Pty, exec, sequencer.clone());
-		Ok((params, vec![reader], sequencer))
-	} else {
-		let (stdin_read, stdin_write) = io::pipe()?;
-		let (stdout_read, stdout_write) = io::pipe()?;
-		let (stderr_read, stderr_write) = io::pipe()?;
-		#[cfg(target_os = "macos")]
-		for fd in [
-			fd::AsRawFd::as_raw_fd(&stdin_write),
-			fd::AsRawFd::as_raw_fd(&stdout_write),
-			fd::AsRawFd::as_raw_fd(&stderr_write),
-		] {
-			// `F_SETNOSIGPIPE` (73, absent from `libc`): writes into a closed pipe
-			// surface as `EPIPE` instead of raising `SIGPIPE`. The in-process shell
-			// writes builtin output on host threads; a capped/cancelled reader must
-			// never kill the daemon.
-			// SAFETY: fcntl on an owned, open descriptor with no memory arguments.
-			unsafe {
-				libc::fcntl(fd, 73, 1);
+	match input {
+		InputSource::Pty { output, terminal } => {
+			params.set_fd(OpenFiles::STDIN_FD, OpenFile::from(terminal.try_clone()?));
+			params.set_fd(OpenFiles::STDOUT_FD, OpenFile::from(terminal.try_clone()?));
+			params.set_fd(OpenFiles::STDERR_FD, OpenFile::from(terminal));
+			let reader = spawn_reader(output, stopped, OutputChannel::Pty, exec, sequencer.clone());
+			Ok((params, OutputReaders { tasks: vec![reader], stop }, sequencer))
+		},
+		InputSource::Pipe(stdin_read) => {
+			let (stdout_read, stdout_write) = io::pipe()?;
+			let (stderr_read, stderr_write) = io::pipe()?;
+			#[cfg(target_os = "macos")]
+			for writer in [&stdout_write, &stderr_write] {
+				without_sigpipe(writer);
 			}
-		}
-		params.set_fd(OpenFiles::STDIN_FD, stdin_read.into());
-		params.set_fd(OpenFiles::STDOUT_FD, stdout_write.into());
-		params.set_fd(OpenFiles::STDERR_FD, stderr_write.into());
-		*control.input.lock() = Some(InputSink::Pipe(stdin_write));
-		Ok((
-			params,
-			vec![
-				spawn_reader(stdout_read, OutputChannel::Stdout, exec.clone(), sequencer.clone()),
-				spawn_reader(stderr_read, OutputChannel::Stderr, exec, sequencer.clone()),
-			],
-			sequencer,
-		))
+			params.set_fd(OpenFiles::STDIN_FD, stdin_read.into());
+			params.set_fd(OpenFiles::STDOUT_FD, stdout_write.into());
+			params.set_fd(OpenFiles::STDERR_FD, stderr_write.into());
+			Ok((
+				params,
+				OutputReaders {
+					tasks: vec![
+						spawn_reader(
+							stdout_read.into(),
+							stopped.clone(),
+							OutputChannel::Stdout,
+							exec.clone(),
+							sequencer.clone(),
+						),
+						spawn_reader(
+							stderr_read.into(),
+							stopped,
+							OutputChannel::Stderr,
+							exec,
+							sequencer.clone(),
+						),
+					],
+					stop,
+				},
+				sequencer,
+			))
+		},
+	}
+}
+
+/// Who reads the output of a run.
+#[derive(Clone, Copy)]
+enum OutputReader {
+	/// A caller, who sees as much as an [`omp_tool::OutputRequest`] allows.
+	Caller,
+	/// The log of a named process, which bounds itself and takes everything.
+	Log,
+}
+
+/// Output that waits for room in the queue. The data of `frame` is empty.
+struct HeldOutput {
+	frame: OutputFrame,
+	data:  Vec<u8>,
+}
+
+impl HeldOutput {
+	fn into_frame(self) -> OutputFrame {
+		OutputFrame { data: Bytes::from(self.data), ..self.frame }
 	}
 }
 
@@ -3513,10 +4323,17 @@ struct OutputCapture {
 	stage:             Option<BlobStage>,
 	request:           omp_tool::OutputRequest,
 	inline_limit:      usize,
-	frame_limit:       usize,
+	/// Frames that may still be shown without a pause.
+	live_frames:       usize,
+	/// Follows everything in the queue, oldest first.
+	held:              VecDeque<HeldOutput>,
+	held_bytes:        usize,
+	held_since:        time::Instant,
+	/// Tells the reader of the events that `held` is no longer empty.
+	holding:           Arc<Notify>,
+	reader:            OutputReader,
 	source_bytes:      u64,
 	projected_bytes:   usize,
-	projected_frames:  usize,
 	projection_closed: bool,
 	spilled:           bool,
 	error:             Option<io::Error>,
@@ -3527,7 +4344,7 @@ impl OutputCapture {
 		store: Option<&BlobStore>,
 		request: omp_tool::OutputRequest,
 	) -> Result<Self, ExecError> {
-		let (inline_limit, frame_limit) = match request {
+		let (inline_limit, live_frames) = match request {
 			omp_tool::OutputRequest::Bounded => (LIVE_OUTPUT_BYTES, LIVE_OUTPUT_FRAMES),
 			omp_tool::OutputRequest::Complete => (COMPLETE_OUTPUT_BYTES, COMPLETE_OUTPUT_FRAMES),
 		};
@@ -3538,10 +4355,14 @@ impl OutputCapture {
 				.map_err(|source| ExecError::OutputStore(Box::new(source)))?,
 			request,
 			inline_limit,
-			frame_limit,
+			live_frames,
+			held: VecDeque::new(),
+			held_bytes: 0,
+			held_since: time::Instant::now(),
+			holding: Arc::new(Notify::new()),
+			reader: OutputReader::Caller,
 			source_bytes: 0,
 			projected_bytes: 0,
-			projected_frames: 0,
 			projection_closed: false,
 			spilled: false,
 			error: None,
@@ -3557,25 +4378,81 @@ impl OutputCapture {
 		{
 			self.error = Some(error);
 		}
+		// Only a caller who asked for all of it and does not read can get here,
+		// with a program that keeps changing between its two outputs.
+		self.projection_closed |= self.held.len() > LIVE_OUTPUT_BYTES;
 		if self.projection_closed {
 			self.spilled = true;
 			return None;
 		}
 		let remaining = self.inline_limit.saturating_sub(self.projected_bytes);
-		let projected = if self.projected_frames < self.frame_limit {
-			remaining.min(data.len())
-		} else {
-			0
-		};
-		self.projected_bytes += projected;
-		self.projected_frames += usize::from(projected != 0);
+		let projected = remaining.min(data.len());
+		self.projected_bytes = self.projected_bytes.saturating_add(projected);
 		self.spilled |= projected < data.len();
 		(projected != 0).then(|| Bytes::copy_from_slice(&data[..projected]))
 	}
 
-	fn close_projection(&mut self) {
-		self.projection_closed = true;
-		self.spilled = true;
+	/// From now on the output goes to the log of a named process.
+	const fn follow(&mut self) {
+		self.reader = OutputReader::Log;
+		self.inline_limit = usize::MAX;
+		self.projection_closed = false;
+	}
+
+	/// Queues `frame`, or holds it back while the queue is full or the run has
+	/// shown many frames already. What is held back becomes few frames.
+	fn deliver(&mut self, frame: OutputFrame, queue: &flume::Sender<ExecEvent>) {
+		// Nothing else is sent while a run has output.
+		if self.held.is_empty() && self.live_frames > 0 && !queue.is_full() {
+			self.live_frames -= 1;
+			// Fails only when nobody can read the events any more.
+			let _ = queue.try_send(ExecEvent::Output(frame));
+			return;
+		}
+		if self.held.is_empty() {
+			self.held_since = time::Instant::now();
+		}
+		self.held_bytes += frame.data.len();
+		match self.held.back_mut() {
+			Some(last)
+				if last.frame.channel == frame.channel
+					&& last.data.len() + frame.data.len() <= OUTPUT_CHUNK_BYTES =>
+			{
+				last.data.extend_from_slice(&frame.data);
+				last.frame.sequence = frame.sequence;
+			},
+			_ => {
+				let data = frame.data.to_vec();
+				self
+					.held
+					.push_back(HeldOutput { frame: OutputFrame { data: Bytes::new(), ..frame }, data });
+			},
+		}
+		self.holding.notify_one();
+	}
+
+	/// When output held back may be shown, if there is any.
+	fn held_until(&self) -> Option<time::Instant> {
+		let pause = if self.live_frames > 0 {
+			Duration::ZERO
+		} else {
+			HELD_OUTPUT_PAUSE
+		};
+		(!self.held.is_empty()).then(|| self.held_since + pause)
+	}
+
+	fn next_held(&mut self) -> Option<OutputFrame> {
+		let held = self.held.pop_front()?;
+		self.held_bytes -= held.data.len();
+		self.live_frames = self.live_frames.saturating_sub(1);
+		Some(held.into_frame())
+	}
+
+	fn take_held(&mut self) -> impl Iterator<Item = OutputFrame> + use<> {
+		self.held_bytes = 0;
+		mem::take(&mut self.held)
+			.into_iter()
+			.map(HeldOutput::into_frame)
 	}
 
 	fn finish_with_projection(
@@ -3612,10 +4489,15 @@ struct OutputSequencer {
 	/// failures in each chunk as it arrives, independently of the capture
 	/// above, which stops growing at a denial marker.
 	network_scan:       Option<NetworkMarkerScan>,
+	/// Present while the sandbox refuses user namespaces, or mounts in them.
+	refusal_scan:       Option<NetworkMarkerScan>,
 }
 impl OutputSequencer {
 	fn capture_sandbox_diagnostic(&mut self, data: &[u8]) {
 		if let Some(scan) = self.network_scan.as_mut() {
+			scan.feed(data);
+		}
+		if let Some(scan) = self.refusal_scan.as_mut() {
 			scan.feed(data);
 		}
 		let Some(diagnostic) = self.sandbox_diagnostic.as_mut() else {
@@ -3636,41 +4518,115 @@ impl OutputSequencer {
 	}
 }
 
-fn spawn_reader<R: Read + Send + 'static>(
-	mut reader: R,
+/// The threads that read the output of a run.
+struct OutputReaders {
+	tasks: Vec<task::JoinHandle<Option<fd::OwnedFd>>>,
+	/// Stops the threads when it is dropped.
+	stop:  io::PipeWriter,
+}
+
+impl OutputReaders {
+	/// Waits until every program has closed the output. May be dropped and
+	/// called again.
+	async fn closed(&mut self) {
+		while let Some(task) = self.tasks.last_mut() {
+			let _ = task.await;
+			self.tasks.pop();
+		}
+	}
+
+	/// Stops reading for the run. A program that still holds the output lives on
+	/// and may go on writing, but nobody sees that any more.
+	async fn leave(self) {
+		drop(self.stop);
+		for task in self.tasks {
+			if let Ok(Some(output)) = task.await
+				&& let Err(error) = discard_output(output)
+			{
+				tracing::warn!(%error, "the output of a detached program is closed");
+			}
+		}
+	}
+}
+
+/// Reads `output` to its end on a thread of its own, or until `stopped` has no
+/// writer any more. Then the thread returns `output`.
+fn spawn_reader(
+	output: fd::OwnedFd,
+	stopped: Arc<io::PipeReader>,
 	channel: OutputChannel,
 	exec: Bytes,
 	sequencer: Arc<Mutex<OutputSequencer>>,
-) -> task::JoinHandle<()> {
+) -> task::JoinHandle<Option<fd::OwnedFd>> {
 	task::spawn_blocking(move || {
+		let mut reader = fs::File::from(output);
 		let mut buffer = vec![0_u8; OUTPUT_CHUNK_BYTES];
 		loop {
+			if !output_ready(reader.as_fd(), stopped.as_fd()) {
+				return Some(reader.into());
+			}
 			let read = match read_chunk(&mut reader, &mut buffer) {
-				Ok(0) | Err(_) => break,
+				Ok(0) | Err(_) => return None,
 				Ok(read) => read,
 			};
 			let mut sequencer = sequencer.lock();
 			if matches!(channel, OutputChannel::Stderr | OutputChannel::Pty) {
 				sequencer.capture_sandbox_diagnostic(&buffer[..read]);
 			}
-			let projected = sequencer.output.lock().project(&buffer[..read]);
+			let output = sequencer.output.clone();
+			let mut output = output.lock();
+			let projected = output.project(&buffer[..read]);
 			let sequence = sequencer.next;
 			sequencer.next += 1;
 			sequencer.sequence.store(sequencer.next, Ordering::Release);
 			if let Some(data) = projected {
-				let event = ExecEvent::Output(OutputFrame {
+				let frame = OutputFrame {
 					exec: exec.clone(),
 					channel: channel as i32,
 					data,
 					sequence,
 					props: Default::default(),
-				});
-				if sequencer.events.try_send(event).is_err() {
-					sequencer.output.lock().close_projection();
+				};
+				output.deliver(frame, &sequencer.events);
+				// The log of a named process takes everything, and is always read, so
+				// the program waits for it here.
+				if matches!(output.reader, OutputReader::Log) && output.held_bytes >= LIVE_OUTPUT_BYTES
+				{
+					let held = output.take_held();
+					drop(output);
+					for frame in held {
+						let _ = sequencer.events.send(ExecEvent::Output(frame));
+					}
 				}
 			}
 		}
 	})
+}
+
+/// Waits until `output` can be read or has ended, and returns false once
+/// `stopped` has no writer any more.
+fn output_ready(output: fd::BorrowedFd<'_>, stopped: fd::BorrowedFd<'_>) -> bool {
+	let mut waited = [output, stopped].map(|fd| PollFd::new(fd, PollFlags::POLLIN));
+	loop {
+		match poll(&mut waited, PollTimeout::NONE) {
+			Err(Errno::EINTR) => {},
+			// The read that follows blocks, or tells what is wrong.
+			Err(_) => return true,
+			Ok(_) => return !waited[1].any().unwrap_or(true),
+		}
+	}
+}
+
+/// Reads `output` to its end and drops what it reads, without a thread. The
+/// program that writes it would get `SIGPIPE` if nobody held the other end, and
+/// would block if nobody read it.
+fn discard_output(output: fd::OwnedFd) -> io::Result<()> {
+	// Reading a pipe or a terminal is all this end does by now, so nobody else
+	// notices that it no longer blocks.
+	fcntl(&output, FcntlArg::F_SETFL(OFlag::O_NONBLOCK))?;
+	let mut output = pipe::Receiver::from_file_unchecked(fs::File::from(output))?;
+	tokio::spawn(async move { tokio::io::copy(&mut output, &mut tokio::io::sink()).await });
+	Ok(())
 }
 
 fn read_chunk(reader: &mut impl Read, buffer: &mut [u8]) -> io::Result<usize> {
@@ -4231,7 +5187,7 @@ fn readiness_events(process: &NamedProcess) -> (Vec<ProcessOutput>, Receiver<Pro
 	let (sender, receiver) = flume::unbounded();
 	let mut stream = process.stream.lock();
 	let backlog = stream.history.clone();
-	stream.subscribers.push(sender);
+	stream.subscribers.push(Subscriber::new(sender));
 	(backlog, receiver)
 }
 
@@ -4362,7 +5318,46 @@ impl ProcessStreamState {
 	fn broadcast(&mut self, event: ProcessEvent) {
 		self
 			.subscribers
-			.retain(|subscriber| subscriber.send(event.clone()).is_ok());
+			.retain_mut(|subscriber| subscriber.send(event.clone()));
+	}
+}
+
+/// One reader of a named process's events.
+struct Subscriber {
+	events:       flume::Sender<ProcessEvent>,
+	/// The size of each event that may still be queued, oldest first.
+	queued:       VecDeque<usize>,
+	queued_bytes: usize,
+	/// Output was left out since the last event that was queued.
+	behind:       bool,
+}
+
+impl Subscriber {
+	const fn new(events: flume::Sender<ProcessEvent>) -> Self {
+		Self { events, queued: VecDeque::new(), queued_bytes: 0, behind: false }
+	}
+
+	/// Queues `event` and returns whether anybody can still read it. A reader
+	/// that stopped misses output instead of keeping all of it in memory. The
+	/// next output says `truncated`, and the log still has what is missing.
+	fn send(&mut self, mut event: ProcessEvent) -> bool {
+		while self.queued.len() > self.events.len() {
+			self.queued_bytes -= self.queued.pop_front().unwrap_or_default();
+		}
+		let mut bytes = size_of::<ProcessEvent>();
+		if let ProcessEvent::Output(output) = &mut event {
+			bytes += output.data.len();
+			if !self.queued.is_empty()
+				&& self.queued_bytes + bytes > process_log::MAX_LOG_READ_BYTES as usize
+			{
+				self.behind = true;
+				return !self.events.is_disconnected();
+			}
+			output.truncated |= mem::take(&mut self.behind);
+		}
+		self.queued.push_back(bytes);
+		self.queued_bytes += bytes;
+		self.events.send(event).is_ok()
 	}
 }
 
@@ -4874,6 +5869,7 @@ mod tests {
 			)),
 			sandbox_diagnostic: Some(Vec::new()),
 			network_scan: Some(NetworkMarkerScan::new()),
+			refusal_scan: None,
 		};
 		sequencer.capture_sandbox_diagnostic(b"curl: (6) Could not resolve ");
 		sequencer.capture_sandbox_diagnostic(b"host: example.com\n");
@@ -5265,6 +6261,8 @@ mod tests {
 		let denied = RunTerminal::Denied {
 			exit_code: Some(1),
 			fact:      SandboxDenialFact::WritePath(PathBuf::from("/private/blocked")),
+			refusal:   None,
+			reported:  None,
 		}
 		.status(Duration::from_millis(5), None);
 		assert_eq!(denied.outcome, ExecOutcome::Denied as i32);
@@ -5407,6 +6405,41 @@ mod tests {
 				None => panic!("exec event stream closed before exit"),
 			}
 		}
+	}
+
+	/// `exec` without a program keeps redirections for the rest of the session.
+	/// The run that does so must still end: the session shell also kept that
+	/// run's output pipe, so its readers never saw end-of-file.
+	#[cfg(unix)]
+	#[tokio::test]
+	async fn a_run_that_keeps_redirections_with_exec_ends() {
+		let root = tempfile::tempdir().expect("workspace");
+		fs::write(root.path().join("note"), "kept\n").expect("note");
+		let host = ExecHost::new();
+		let opened = host
+			.open_session(OpenSessionRequest {
+				cwd_uri: Url::from_directory_path(root.path()).unwrap().to_string(),
+				..OpenSessionRequest::default()
+			})
+			.await
+			.expect("session opens");
+		for (script, expected) in [
+			("exec 4<note", ""),
+			// The descriptor the script opened outlives the run that opened it.
+			("read -r line <&4; echo \"$line\"", "kept\n"),
+			("exec 3>&1; echo copied >&3", "copied\n"),
+			("exec 5>&2 6<&0", ""),
+			("/bin/echo after", "after\n"),
+		] {
+			let output = time::timeout(
+				Duration::from_secs(20),
+				run_output(&host, script_request(&opened.session, script)),
+			)
+			.await
+			.unwrap_or_else(|_| panic!("the run never ended: {script}"));
+			assert_eq!(String::from_utf8_lossy(&output), expected, "{script}");
+		}
+		host.close_session(&opened.session).expect("session closes");
 	}
 
 	fn script_request(session: &Bytes, text: &str) -> ExecRequest {
@@ -5964,8 +6997,9 @@ mod tests {
 		std::fs::create_dir(&hidden).expect("hidden root");
 		let hidden_client = hidden.join("client");
 		let admitted_client = workspace.join("client");
-		for link in [&hidden_client, &admitted_client] {
-			std::fs::hard_link(&test_binary, link).expect("native client");
+		// Copies: a second name of the hidden file would be hidden too.
+		for client in [&hidden_client, &admitted_client] {
+			std::fs::copy(&test_binary, client).expect("native client");
 		}
 		let host = ExecHost::new();
 		host.configure_sandbox(
@@ -6394,25 +7428,37 @@ mod tests {
 	}
 
 	#[test]
-	fn tiny_output_frames_are_count_bounded_and_spilled_whole() {
+	fn tiny_output_frames_are_count_bounded_and_arrive_whole() {
 		let root = tempfile::tempdir().expect("temporary artifact root");
 		let store = BlobStore::open(root.path().join("artifacts")).expect("artifact store");
 		let mut capture =
 			OutputCapture::new_with_request(Some(&store), omp_tool::OutputRequest::Bounded)
 				.expect("output capture");
-		let mut projected = Vec::new();
-		for _ in 0..(LIVE_OUTPUT_FRAMES + 17) {
-			if let Some(frame) = capture.project(b"x") {
-				projected.extend_from_slice(&frame);
-			}
-		}
-		assert_eq!(projected, vec![b'x'; LIVE_OUTPUT_FRAMES]);
-		let reference = capture
-			.finish_with_projection()
-			.expect("capture finalizes")
-			.0
-			.expect("frame overflow spills");
 		let expected = vec![b'x'; LIVE_OUTPUT_FRAMES + 17];
+		let (queue, events) = flume::unbounded();
+		for sequence in 1..=expected.len() as u64 {
+			let data = capture.project(b"x").expect("within the byte limit");
+			capture.deliver(OutputFrame { data, sequence, ..Default::default() }, &queue);
+		}
+		assert_eq!(events.len(), LIVE_OUTPUT_FRAMES);
+		let held = capture.take_held().collect::<Vec<_>>();
+		assert_eq!(held.len(), 1, "the frames after the limit become one");
+		assert_eq!(held[0].sequence, expected.len() as u64);
+		let shown = events
+			.drain()
+			.map(|event| match event {
+				ExecEvent::Output(frame) => frame,
+				_ => panic!("only output is queued"),
+			})
+			.chain(held)
+			.flat_map(|frame| frame.data)
+			.collect::<Vec<_>>();
+		assert_eq!(shown, expected);
+		let (spilled, projection) = capture.finish_with_projection().expect("capture finalizes");
+		assert!(spilled.is_none() && !projection.omitted, "nothing is left out");
+		let artifact = projection.artifact.expect("complete output artifact");
+		let hash: [u8; 32] = artifact.hash.as_ref().try_into().expect("SHA-256 digest");
+		let reference = omp_journal::blob::BlobRef { hash: Hash32::new(hash), size: artifact.size };
 		assert_eq!(
 			store
 				.get(&reference)
@@ -6491,7 +7537,7 @@ mod tests {
 
 		time::sleep(Duration::from_millis(50)).await;
 		assert!(
-			run.events.len() <= OUTPUT_EVENT_CAPACITY,
+			run.events.queue.len() <= OUTPUT_EVENT_CAPACITY,
 			"the host queue must remain bounded before a consumer drains it"
 		);
 
@@ -7492,6 +8538,13 @@ mod tests {
 		));
 	}
 }
+
+#[cfg(all(test, unix))]
+mod input_tests;
+#[cfg(all(test, unix))]
+mod output_end_tests;
+#[cfg(all(test, unix))]
+mod run_end_tests;
 
 #[cfg(test)]
 mod sandbox_setup_failure_tests {

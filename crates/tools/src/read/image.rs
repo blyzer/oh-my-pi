@@ -2,10 +2,10 @@
 
 use std::{
 	collections::HashMap,
-	env,
+	env, fs,
 	io::{self, Cursor, Read as _},
 	path::Path,
-	sync::LazyLock,
+	sync::{Arc, LazyLock},
 };
 
 use bytes::Bytes;
@@ -44,6 +44,7 @@ const DATA_URL_HEADER_MAX_BYTES: usize = 1_024;
 const IMAGE_CACHE_MAX_BYTES: usize = 64 * 1024 * 1024;
 const IMAGE_CACHE_MAX_ENTRIES: usize = 128;
 const SVG_IMAGE_MAX_EDGE: u32 = 2_048;
+const GZIP_MAGIC: [u8; 2] = [0x1f, 0x8b];
 const COMFORTABLE_IMAGE_BYTES: usize = MAX_IMAGE_OUTPUT_BYTES / 4;
 const JPEG_QUALITY: u8 = 80;
 const QUALITY_STEPS: [u8; 4] = [70, 60, 50, 40];
@@ -283,6 +284,75 @@ pub fn is_supported_extension(path: &Path) -> bool {
 		})
 }
 
+/// Parsing options that load linked images through [`linked_image`], because
+/// `usvg` would open the path a document names without judging the file, and
+/// that decompress linked SVGZ here, because `usvg` would do so without a
+/// limit.
+fn svg_options() -> resvg::usvg::Options<'static> {
+	let load = resvg::usvg::ImageHrefResolver::default_data_resolver();
+	let mut options = resvg::usvg::Options::default();
+	options.image_href_resolver.resolve_data =
+		Box::new(move |media_type: &str, data: Arc<Vec<u8>>, options: &resvg::usvg::Options<'_>| {
+			let data = if data.starts_with(&GZIP_MAGIC) {
+				Arc::new(gunzip_svg(&data).ok()?)
+			} else {
+				data
+			};
+			load(media_type, data, options)
+		});
+	options.image_href_resolver.resolve_string =
+		Box::new(|href: &str, options: &resvg::usvg::Options<'_>| {
+			linked_image(&options.get_abs_path(Path::new(href)), options)
+		});
+	options
+}
+
+/// Loads the image an SVG links to, or nothing for a process's file, for more
+/// than [`MAX_IMAGE_INPUT_BYTES`], and for what `usvg` would not load either:
+/// it knows SVG by the extension and the other formats by their first bytes.
+fn linked_image(path: &Path, options: &resvg::usvg::Options<'_>) -> Option<resvg::usvg::ImageKind> {
+	let extension = path.extension()?.to_str()?;
+	// Opening a pipe would wait for its writer.
+	if !fs::metadata(path).ok()?.is_file() {
+		return None;
+	}
+	let mut data = Vec::new();
+	omp_walker::open_file(path)
+		.ok()?
+		.take((MAX_IMAGE_INPUT_BYTES + 1) as u64)
+		.read_to_end(&mut data)
+		.ok()?;
+	if data.len() > MAX_IMAGE_INPUT_BYTES {
+		return None;
+	}
+	let media_type = if ["svg", "svgz"]
+		.into_iter()
+		.any(|svg| extension.eq_ignore_ascii_case(svg))
+	{
+		"image/svg+xml"
+	} else {
+		sniff_metadata(&data)?.kind.media_type()
+	};
+	(options.image_href_resolver.resolve_data)(media_type, Arc::new(data), options)
+}
+
+/// Decompresses SVGZ bytes up to [`MAX_IMAGE_INPUT_BYTES`]. A second layer is
+/// refused, because `usvg` would decompress it without a limit.
+fn gunzip_svg(source: &[u8]) -> Result<Vec<u8>, SvgRasterFault> {
+	let mut decoded = Vec::new();
+	GzDecoder::new(source)
+		.take((MAX_IMAGE_INPUT_BYTES + 1) as u64)
+		.read_to_end(&mut decoded)
+		.map_err(SvgRasterFault::Decompression)?;
+	if decoded.len() > MAX_IMAGE_INPUT_BYTES {
+		return Err(SvgRasterFault::TooLarge);
+	}
+	if decoded.starts_with(&GZIP_MAGIC) {
+		return Err(SvgRasterFault::Parse(resvg::usvg::Error::NotAnUtf8Str));
+	}
+	Ok(decoded)
+}
+
 /// Rasterizes SVG or gzip-compressed SVGZ bytes to a bounded PNG.
 ///
 /// The source is rejected above the ordinary image input limit, including
@@ -292,21 +362,15 @@ pub fn rasterize_svg(source: &[u8], gzip: bool) -> Result<Bytes, SvgRasterFault>
 	if source.len() > MAX_IMAGE_INPUT_BYTES {
 		return Err(SvgRasterFault::TooLarge);
 	}
-	let mut decoded = Vec::new();
-	let source = if gzip {
-		let mut decoder = GzDecoder::new(source).take((MAX_IMAGE_INPUT_BYTES + 1) as u64);
-		decoder
-			.read_to_end(&mut decoded)
-			.map_err(SvgRasterFault::Decompression)?;
-		if decoded.len() > MAX_IMAGE_INPUT_BYTES {
-			return Err(SvgRasterFault::TooLarge);
-		}
+	let decoded;
+	let source = if gzip || source.starts_with(&GZIP_MAGIC) {
+		decoded = gunzip_svg(source)?;
 		decoded.as_slice()
 	} else {
 		source
 	};
-	let tree = resvg::usvg::Tree::from_data(source, &resvg::usvg::Options::default())
-		.map_err(SvgRasterFault::Parse)?;
+	let tree =
+		resvg::usvg::Tree::from_data(source, &svg_options()).map_err(SvgRasterFault::Parse)?;
 	let size = tree.size();
 	let scale = (SVG_IMAGE_MAX_EDGE as f32 / size.width().max(size.height())).min(1.0);
 	let width = (size.width() * scale)
@@ -1127,5 +1191,98 @@ mod tests {
 		assert!(encoded.was_animated);
 		assert!(!encoded.animation_preserved);
 		assert_reported_dimensions_match_bytes(&encoded);
+	}
+
+	#[test]
+	fn linked_svg_images_are_drawn_up_to_the_input_limit() {
+		let directory = tempfile::tempdir().expect("directory");
+		let is_drawn = |href: &str| {
+			let svg = format!(
+				r#"<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8">
+					<image width="8" height="8" href="{href}"/>
+				</svg>"#
+			);
+			let png = rasterize_svg(svg.as_bytes(), false).expect("document rasterizes");
+			let drawn = image::load_from_memory(&png).expect("output").to_rgba8();
+			drawn.get_pixel(4, 4).0 == [255, 0, 0, 255]
+		};
+		let gzip = |source: &[u8]| {
+			let mut encoder = GzEncoder::new(Vec::new(), Compression::fast());
+			encoder.write_all(source).expect("compress");
+			encoder.finish().expect("finish")
+		};
+		let red = image::RgbaImage::from_pixel(8, 8, image::Rgba([255, 0, 0, 255]));
+		let mut png = Cursor::new(Vec::new());
+		red.write_to(&mut png, ImageFormat::Png).expect("encode");
+		let png = png.into_inner();
+		let mut svg = br#"<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8">
+			<rect width="8" height="8" fill="red"/>
+		</svg>"#
+			.to_vec();
+		let write = |name: &str, bytes: &[u8]| {
+			fs::write(directory.path().join(name), bytes).expect("linked file");
+		};
+		let inline = |media_type: &str, bytes: &[u8]| {
+			format!("data:{media_type};base64,{}", base64::encode(bytes))
+		};
+		assert!(is_drawn(&inline("image/png", &png)));
+		for media_type in ["image/svg+xml", "text/plain"] {
+			assert!(is_drawn(&inline(media_type, &svg)), "{media_type}");
+			assert!(is_drawn(&inline(media_type, &gzip(&svg))), "{media_type}");
+			assert!(!is_drawn(&inline(media_type, &gzip(&gzip(&svg)))), "{media_type}");
+		}
+		write("image.png", &png);
+		write("image.svg", &svg);
+		write("image.svgz", &gzip(&svg));
+		write("twice.svgz", &gzip(&gzip(&svg)));
+		svg.resize(MAX_IMAGE_INPUT_BYTES + 1, b' ');
+		let expands = gzip(&svg);
+		for media_type in ["image/svg+xml", "text/plain"] {
+			assert!(!is_drawn(&inline(media_type, &expands)), "{media_type}");
+		}
+		assert!(matches!(rasterize_svg(&expands, false), Err(SvgRasterFault::TooLarge)));
+		write("expands.svgz", &expands);
+		write("large.png", &png);
+		fs::File::options()
+			.write(true)
+			.open(directory.path().join("large.png"))
+			.expect("large image")
+			.set_len(MAX_IMAGE_INPUT_BYTES as u64 + 1)
+			.expect("grow image");
+
+		let is_drawn =
+			|name: &str| is_drawn(directory.path().join(name).to_str().expect("UTF-8 path"));
+		for name in ["image.png", "image.svg", "image.svgz"] {
+			assert!(is_drawn(name), "{name}");
+		}
+		for name in ["large.png", "expands.svgz", "twice.svgz", "missing.png", "."] {
+			assert!(!is_drawn(name), "{name}");
+		}
+	}
+
+	#[cfg(target_os = "linux")]
+	#[test]
+	fn svg_images_linked_from_a_process_are_left_out() {
+		let process = crate::marked_process::MarkedProcess::spawn();
+		let command = process.directory().join("cmdline");
+		let directory = tempfile::tempdir().expect("directory");
+		let plain = directory.path().join("plain.gif");
+		std::fs::write(&plain, crate::marked_process::MARKED_COMMAND).expect("plain image");
+		// `usvg` loads no path without an extension, so a link has to supply one.
+		let linked = directory.path().join("linked.gif");
+		std::os::unix::fs::symlink(&command, &linked).expect("process link");
+
+		let options = svg_options();
+		let load = |path: &Path| {
+			(options.image_href_resolver.resolve_string)(path.to_str().expect("UTF-8"), &options)
+		};
+		assert!(load(&plain).is_some());
+		assert!(load(&command).is_none());
+		assert!(load(&linked).is_none());
+		let unguarded = resvg::usvg::ImageHrefResolver::default_string_resolver();
+		assert!(
+			unguarded(linked.to_str().expect("UTF-8"), &options).is_some(),
+			"the marker must pass for an image, or this test proves nothing"
+		);
 	}
 }

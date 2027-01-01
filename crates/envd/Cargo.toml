@@ -11,6 +11,9 @@ readme = "README.md"
 
 [features]
 default = []
+# Exposes switches on `ExecHost` that let another crate's tests act between the
+# start of a run and its input. Adds no dependencies.
+test-support = []
 # Kokoro inside `omp-ai`. The envd `tts` device still requires `cap-media`:
 # `local-tts` alone does not compile `media_tts` or link `omp-audio`.
 local-tts = ["omp-ai/local-tts"]
@@ -49,6 +52,7 @@ omp-catalog.workspace = true
 omp-con.workspace = true
 omp-core = { workspace = true, features = ["open", "schemars"] }
 omp-desktop = { workspace = true, optional = true }
+omp-adw.workspace = true
 omp-ci = { workspace = true, optional = true }
 omp-ci-delegated = { workspace = true, optional = true }
 omp-env.workspace = true
@@ -130,7 +134,6 @@ rustix.workspace = true
 [dev-dependencies]
 omp-review.workspace = true
 # Hermetic `git` fixtures: tests never read the developer's git configuration.
-omp-adw.workspace = true
 omp-exec.workspace = true
 omp-exec-local.workspace = true
 omp-vcs = { workspace = true, features = ["test-support"] }

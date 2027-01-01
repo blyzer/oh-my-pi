@@ -71,6 +71,11 @@ omp_con::var! {
 		default: AdwExecPolicy::LocalOnly,
 		flags: archive,
 	};
+	/// Whole days that omp keeps the stored texts of a new run, 1 to 30. Any
+	/// other value keeps none.
+	pub static SV_ADW_EVIDENCE_DAYS = sv_adw_evidence_days: u32 {
+		default: 30, flags: archive,
+	};
 	/// Allow local fallback for remote-preferred requests that fail before
 	/// acceptance (ADR 0040 Part C.3). Default off: automatic local rerun of
 	/// a heavy command on a swapping Mac brings back the load this removes.
@@ -216,6 +221,9 @@ impl ProductionAdwHost {
 						criteria:     None,
 						confidence:   None,
 						probability:  None,
+						refusal:      None,
+						facts:        Some(Box::new(super::failed_command("just", result.outcome))),
+						hint:         None,
 					});
 				},
 				Some(ExecutionEvent::Settled(Err(error))) => {

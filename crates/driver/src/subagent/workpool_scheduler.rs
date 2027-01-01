@@ -276,6 +276,8 @@ pub struct WorkerSpawn {
 	pub agent:      Str,
 	/// Optional pool-wide context.
 	pub context:    Option<Str>,
+	/// The item that the worker starts for. The agent guard judges it.
+	pub task:       Str,
 	/// Exact authenticated eval-tool roster installed for this worker.
 	pub eval_tools: Option<Arc<EvalToolRoster>>,
 }
@@ -451,6 +453,7 @@ pub struct Workpool {
 	owner:        Str,
 	name:         Str,
 	agent:        Str,
+	context:      Option<Str>,
 	policy:       Arc<dyn WorkpoolPolicy>,
 	fresh_agents: bool,
 	state:        Arc<Mutex<Snapshot>>,
@@ -462,6 +465,15 @@ pub struct Workpool {
 }
 
 impl Workpool {
+	/// What each agent of this pool starts with, besides its item.
+	#[must_use]
+	pub fn terms(&self) -> omp_contract::eval_bridge::WorkpoolTerms {
+		omp_contract::eval_bridge::WorkpoolTerms {
+			agent:   self.agent.clone(),
+			context: self.context.clone(),
+		}
+	}
+
 	/// Queues items and returns stable ids in input order.
 	pub async fn push(&self, items: Vec<Str>) -> Result<Vec<Str>, WorkpoolSchedulerError> {
 		if self.state.lock().closed {
@@ -696,7 +708,7 @@ impl SchedulerRegistry {
 			eval_owner: self.eval_owner.clone(),
 			name: name.clone(),
 			agent: request.agent.clone(),
-			context: request.context,
+			context: request.context.clone(),
 			eval_tools,
 			producer,
 			spill: self.spill.clone(),
@@ -715,6 +727,7 @@ impl SchedulerRegistry {
 			owner: self.owner.clone(),
 			name: name.clone(),
 			agent: request.agent,
+			context: request.context,
 			policy: Arc::clone(&self.policy),
 			fresh_agents,
 			state,
@@ -873,18 +886,69 @@ impl Drop for SchedulerRegistry {
 	}
 }
 
+/// Judges the tool calls that a session's `eval` cells make, through the same
+/// decision as the model's own calls
+/// ([`omp_contract::LifecycleHooks::authorize_call`]).
+#[derive(Clone)]
+pub struct NestedCallAuthority {
+	hooks:      omp_contract::LifecycleHooks,
+	registry:   Arc<omp_tool::Registry>,
+	session_id: Str,
+}
+
+impl NestedCallAuthority {
+	/// Judges for session `session_id` with its `hooks`.
+	#[must_use]
+	pub const fn new(
+		hooks: omp_contract::LifecycleHooks,
+		registry: Arc<omp_tool::Registry>,
+		session_id: Str,
+	) -> Self {
+		Self { hooks, registry, session_id }
+	}
+
+	async fn authorize(
+		&self,
+		identity: omp_tool::ToolIdentity,
+		args: Json,
+		rules: &omp_contract::eval_bridge::NestedRules<'_>,
+	) -> Result<(omp_tool::ToolIdentity, Json), omp_contract::eval_bridge::BridgeHostError> {
+		use omp_contract::{CallRefusal, eval_bridge::BridgeHostError};
+
+		let tool = identity.name.clone();
+		self
+			.hooks
+			.authorize_nested(
+				&self.registry,
+				self.session_id.as_str(),
+				omp_contract::TargetKind::Core,
+				identity,
+				args,
+				rules,
+			)
+			.await
+			.map_err(|refusal| match refusal {
+				CallRefusal::Rules { denial, .. } => denial,
+				CallRefusal::Hook(reason) => BridgeHostError::HookRefused { tool, reason },
+				CallRefusal::Arguments(reason) => BridgeHostError::message(reason),
+			})
+	}
+}
+
 /// Minimal parent capability owner used by production compositions whose
 /// completion/agent helpers are not installed. Workpool is layered over this
 /// host without granting a second session authority.
 pub struct WorkpoolSessionHost {
-	cwd: std::path::PathBuf,
+	cwd:       std::path::PathBuf,
+	authority: NestedCallAuthority,
 }
 
 impl WorkpoolSessionHost {
-	/// Captures the environment-authorized project directory.
+	/// Captures the environment-authorized project directory and what judges
+	/// the session's nested tool calls.
 	#[must_use]
-	pub fn new(cwd: std::path::PathBuf) -> Self {
-		Self { cwd }
+	pub const fn new(cwd: std::path::PathBuf, authority: NestedCallAuthority) -> Self {
+		Self { cwd, authority }
 	}
 }
 
@@ -900,6 +964,15 @@ impl omp_contract::eval_bridge::ParentSessionHost for WorkpoolSessionHost {
 			cwd:              self.cwd.clone(),
 			local_roots_json: None,
 		})
+	}
+
+	async fn authorize_call(
+		&self,
+		identity: omp_tool::ToolIdentity,
+		args: Json,
+		rules: &omp_contract::eval_bridge::NestedRules<'_>,
+	) -> Result<(omp_tool::ToolIdentity, Json), omp_contract::eval_bridge::BridgeHostError> {
+		self.authority.authorize(identity, args, rules).await
 	}
 
 	fn completion_available(&self) -> bool {
@@ -989,6 +1062,15 @@ where
 		self.inner.release_eval_owner();
 	}
 
+	async fn authorize_call(
+		&self,
+		identity: omp_tool::ToolIdentity,
+		args: Json,
+		rules: &omp_contract::eval_bridge::NestedRules<'_>,
+	) -> Result<(omp_tool::ToolIdentity, Json), omp_contract::eval_bridge::BridgeHostError> {
+		self.inner.authorize_call(identity, args, rules).await
+	}
+
 	fn completion_available(&self) -> bool {
 		self.inner.completion_available()
 	}
@@ -1015,6 +1097,10 @@ where
 
 	fn workpool_available(&self) -> bool {
 		true
+	}
+
+	fn workpool_terms(&self, name: &str) -> Option<omp_contract::eval_bridge::WorkpoolTerms> {
+		self.scheduler.get(name).map(|pool| pool.terms())
 	}
 
 	async fn workpool(
@@ -1283,9 +1369,8 @@ impl PoolActor {
 			}
 		}
 		if self.state.lock().workers.len() < limit {
-			match self.spawn_worker().await {
-				Ok(worker) => self.dispatch(worker, vec![item], false).await,
-				Err(_) => self.state.lock().items[item].state = ItemState::Failed,
+			if let Some(worker) = self.start_for(item).await {
+				self.dispatch(worker, vec![item], false).await;
 			}
 			return;
 		}
@@ -1330,7 +1415,26 @@ impl PoolActor {
 		}
 	}
 
-	async fn spawn_worker(&mut self) -> Result<usize, WorkpoolSchedulerError> {
+	/// Starts a worker for `item`. A failed start fails the item and says why.
+	async fn start_for(&mut self, item: usize) -> Option<usize> {
+		let task = self.state.lock().items[item].text.clone();
+		match self.spawn_worker(task).await {
+			Ok(worker) => Some(worker),
+			Err(error) => {
+				let failure = match std::error::Error::source(&error) {
+					Some(cause) => crate::fault_in(&error, cause),
+					None => crate::fault(&error),
+				};
+				tracing::warn!(pool = %self.name, error = %failure, "workpool worker did not start");
+				let mut state = self.state.lock();
+				state.items[item].state = ItemState::Failed;
+				state.items[item].output = Some(failure);
+				None
+			},
+		}
+	}
+
+	async fn spawn_worker(&mut self, task: Str) -> Result<usize, WorkpoolSchedulerError> {
 		let requested = {
 			let mut state = self.state.lock();
 			let id = sf!("{}-{}", self.name, state.next_worker);
@@ -1339,12 +1443,13 @@ impl PoolActor {
 		};
 		let spawn = self.launcher.spawn(
 			WorkerSpawn {
-				owner:      self.owner.clone(),
+				owner: self.owner.clone(),
 				eval_owner: self.eval_owner.clone(),
-				pool:       self.name.clone(),
-				id:         requested,
-				agent:      self.agent.clone(),
-				context:    self.context.clone(),
+				pool: self.name.clone(),
+				id: requested,
+				agent: self.agent.clone(),
+				context: self.context.clone(),
+				task,
 				eval_tools: self.eval_tools.clone(),
 			},
 			self.events.0.clone(),
@@ -1610,13 +1715,10 @@ impl PoolActor {
 			let Some(item) = next else {
 				break;
 			};
-			match self.spawn_worker().await {
-				Ok(worker) => self.dispatch(worker, vec![item], false).await,
-				Err(_) => {
-					self.state.lock().items[item].state = ItemState::Failed;
-					break;
-				},
-			}
+			let Some(worker) = self.start_for(item).await else {
+				break;
+			};
+			self.dispatch(worker, vec![item], false).await;
 		}
 	}
 

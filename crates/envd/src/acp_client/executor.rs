@@ -113,6 +113,16 @@ impl AcpExecutor {
 		self
 	}
 
+	/// The program that a launch would spawn, or why there is none. `None`
+	/// without a launch gate.
+	#[must_use]
+	pub fn launch(&self) -> Option<Result<&ApprovedProgram, LaunchFault>> {
+		self
+			.launch
+			.as_ref()
+			.map(|launch| launch.as_ref().map_err(|fault| *fault))
+	}
+
 	/// Names this executor, so a host that runs several ACP CLIs (dsh, Devin,
 	/// Grok) can tell their sessions and journal entries apart.
 	#[must_use]
@@ -144,7 +154,9 @@ impl AcpExecutor {
 		}
 	}
 
-	fn launch_error(&self, fault: LaunchFault) -> ExecutorError {
+	/// The typed error a launch fault becomes.
+	#[must_use]
+	pub fn launch_error(&self, fault: LaunchFault) -> ExecutorError {
 		match fault {
 			LaunchFault::Missing => {
 				ExecutorError::ExecutableMissing { executor: self.caps.executor.clone() }

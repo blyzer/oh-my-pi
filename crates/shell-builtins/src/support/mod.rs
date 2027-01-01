@@ -26,6 +26,9 @@ pub(crate) mod num;
 #[cfg(unix)]
 pub(crate) mod openfile;
 pub(crate) mod parse;
+#[cfg(test)]
+pub(crate) mod pause;
+pub(crate) mod place;
 pub(crate) mod posix;
 #[cfg(unix)]
 pub(crate) mod progress;

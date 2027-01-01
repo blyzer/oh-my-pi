@@ -1,0 +1,38 @@
+//! Files that a tool changes itself, and not through the document authority.
+//!
+//! Such a tool takes a [`DirectWrites`]. In a confined session that holds the
+//! tool to what omp's exec sandbox may write; everywhere else it has no limit
+//! and the tool writes with the user's own rights.
+
+use std::{fmt, fs, io, path::Path};
+
+use omp_tool::WriteScopeDenied;
+
+/// The limit on what a tool changes by itself, asked at each change.
+pub trait DirectWrites: fmt::Debug + Send + Sync {
+	/// The limit that holds now, or `None` where a tool may write as the user.
+	fn limit(&self) -> Option<&dyn LimitedWrites>;
+}
+
+/// The writers of a confined session. None of them follows a link that a
+/// command puts in the place of a directory.
+pub trait LimitedWrites {
+	/// Admits a change to the file `path` names.
+	fn admit(&self, path: &Path) -> Result<(), WriteScopeDenied>;
+
+	/// Replaces the file `path` names in one step and keeps its mode.
+	fn replace(&self, path: &Path, content: &[u8]) -> io::Result<()>;
+
+	/// Opens the file `path` names to add to its end, creating a missing one.
+	fn append(&self, path: &Path) -> io::Result<fs::File>;
+}
+
+/// No limit, for a host without confined sessions.
+#[derive(Clone, Copy, Debug)]
+pub struct Unlimited;
+
+impl DirectWrites for Unlimited {
+	fn limit(&self) -> Option<&dyn LimitedWrites> {
+		None
+	}
+}

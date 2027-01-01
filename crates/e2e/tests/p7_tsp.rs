@@ -292,6 +292,8 @@ impl FakeTern {
 			.env("OMP_CACHE_DIR", sandbox.home.join("cache"))
 			.env("OMP_TTY", &device)
 			.env("OMP_TUI_CHARSET", "unicode")
+			// Keeps `wchan` and `syscall` readable for the hang report.
+			.env("OMP_ALLOW_DEBUGGER", "1")
 			.env_remove("OMP_LOG")
 			.env_remove("TERM_PROGRAM")
 			.env_remove("TMUX")

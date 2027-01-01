@@ -82,7 +82,7 @@ use std::{
 
 use omp_catalog::{BUILTIN_ROLE_IDS, ReasoningEffort, parse_selector};
 use omp_con::Value;
-use omp_core::{Hash32, Str, sf};
+use omp_core::{Hash32, Str, process_files, sf};
 use serde::{Deserialize, Serialize, de::IgnoredAny};
 use thiserror::Error;
 
@@ -429,7 +429,7 @@ fn user_classes(v1: &V1Source) -> BTreeMap<Str, Written> {
 		};
 		let mut seen = BTreeSet::<Str>::new();
 		for file in files {
-			let Ok(text) = fs::read_to_string(&file) else {
+			let Ok(text) = process_files::read_to_string(&file) else {
 				continue;
 			};
 			let Ok(agent) = read_agent(&text) else {
@@ -613,7 +613,7 @@ fn import_file(
 	seen: &mut BTreeSet<Str>,
 	entries: &mut Vec<ImportEntry>,
 ) -> Result<(), AgentsImportError> {
-	let text = fs::read_to_string(file)
+	let text = process_files::read_to_string(file)
 		.map_err(|source| AgentsImportError::ReadAgent { path: file.to_owned(), source })?;
 	let file_name = file
 		.file_name()

@@ -123,6 +123,7 @@ async fn run_inner(args: PrintArgs, piped_input: Option<Str>) -> miette::Result<
 			.into_diagnostic()?;
 		stderr.flush().await.into_diagnostic()?;
 	}
+	launch.hook_migration_shown();
 	if let Some(lifecycle) = &lifecycle {
 		lifecycle
 			.session_start(&SessionStart::launch(&session, &launch.project))

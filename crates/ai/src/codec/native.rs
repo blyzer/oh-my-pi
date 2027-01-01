@@ -193,6 +193,7 @@ fn encode_native(
 		},
 		sealed_body: None,
 		adjustments: Vec::new(),
+		prompt_cache: None,
 	})
 }
 

@@ -21,7 +21,7 @@ use flume::Receiver;
 use nix::{sys::signal, unistd::Pid};
 use omp_core::Str;
 use omp_sandbox::{
-	Backend, DegradationPolicy, EnvironmentSource, NetworkMode, PreparedSandbox, Runner,
+	Backend, DegradationPolicy, EnvironmentSource, NetworkMode, PipeGuard, PreparedSandbox, Runner,
 	SandboxError, SandboxSpec, WriteMode,
 };
 use pyo3::{
@@ -696,6 +696,12 @@ pub async fn spawn(spec: SpawnSpec) -> Result<SpawnedHost, SpawnError> {
 			dial_transport = runner.backend().rejects_unix_socket_path_grants();
 			let sandbox = sandboxed_host_spec(&spec, &env_socket, runner.backend())?;
 			let plan = runner.compile(&sandbox)?;
+			// A restart has a higher generation, so this is said once.
+			if let Some(gap) = plan.pipe_guard().and_then(PipeGuard::gap)
+				&& spec.host_generation == 1
+			{
+				tracing::warn!(extension_id = %spec.key.extension(), "extension sandbox: {gap}");
+			}
 			Some(runner.prepare(plan, &sandbox)?)
 		},
 		"trusted" => None,
@@ -776,6 +782,13 @@ pub async fn spawn(spec: SpawnSpec) -> Result<SpawnedHost, SpawnError> {
 				}
 				place_inherited(fd, dial_fd)
 			});
+		}
+		// Last, after the descriptors are placed: a sandboxed host inherits
+		// CONTROL, the dial end when it has one, and nothing else above stdio.
+		if sandbox_launch.is_some() {
+			let mut declared = vec![CONTROL_FD];
+			declared.extend(dial_fd.map(|_| DIAL_FD));
+			omp_core::fd_seal::seal_undeclared(command.as_std_mut(), declared);
 		}
 	}
 	let mut child = command.spawn().map_err(SpawnError::Spawn)?;
@@ -1397,5 +1410,62 @@ print("ok visible=%s path_connect=%s" % (visible, outcome))
 			.expect("spawn the sandboxed host stand-in");
 		let seen = captured_environment(&spawned).await;
 		assert_host_environment_scrubbed(&seen, "sandboxed");
+	}
+
+	/// A sandboxed host inherits CONTROL and the dial end, and no other
+	/// descriptor, even one the driver left open without close-on-exec.
+	#[cfg(target_os = "linux")]
+	#[tokio::test]
+	async fn live_bubblewrap_host_inherits_only_declared_descriptors() {
+		use std::{
+			io::Read as _,
+			os::{
+				fd::{AsRawFd as _, FromRawFd as _, OwnedFd},
+				unix::net::UnixStream as StdStream,
+			},
+		};
+
+		if !live_bubblewrap_available() {
+			return;
+		}
+		let mut host = host_fixture(false);
+		let script = environment_printing_host(host.env_socket.parent().expect("temp root"));
+		// The marker is printed only when both declared descriptors are open. The
+		// host then stays alive on CONTROL, so its exit cannot pass for a seal.
+		fs::write(
+			&script,
+			format!(
+				"#!/bin/sh\n: <&{CONTROL_FD} || exit 1\n: <&{DIAL_FD} || exit 1\necho \
+				 {ENVIRONMENT_END}\nread line <&{CONTROL_FD}\n"
+			),
+		)
+		.expect("waiting host stand-in");
+		host.spawn_spec.executable = script;
+
+		let (mut peer, end) = StdStream::pair().expect("descriptor pair");
+		peer
+			.set_read_timeout(Some(Duration::from_secs(1)))
+			.expect("bounded read");
+		// Numbered above the targets of `place_inherited`, which would replace it.
+		// SAFETY: `F_DUPFD` only reads `end` and returns a new descriptor or -1.
+		let undeclared = unsafe { nix::libc::fcntl(end.as_raw_fd(), nix::libc::F_DUPFD, 20) };
+		assert!(undeclared >= 20, "duplicate without close-on-exec");
+		// SAFETY: the duplicate was just created and has no other owner.
+		let undeclared = unsafe { OwnedFd::from_raw_fd(undeclared) };
+
+		let mut spawned = spawn(host.spawn_spec.clone())
+			.await
+			.expect("spawn the sandboxed host stand-in");
+		drop((end, undeclared));
+		captured_environment(&spawned).await;
+		let read = peer.read(&mut [0_u8; 1]);
+		assert!(
+			matches!(read, Ok(0)),
+			"the sandboxed host still holds an undeclared descriptor: {read:?}"
+		);
+		assert!(
+			spawned.child.try_wait().expect("host status").is_none(),
+			"the host must outlive the check"
+		);
 	}
 }

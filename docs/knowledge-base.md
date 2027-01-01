@@ -322,6 +322,9 @@ main `omp` process. Project-scoped resources live in `omp envd`. Same binary re-
 - User config lives in `~/.o2` (override: `OMP_CONFIG_DIR`). Not `~/.omp`, not XDG.
 - Workspace env vars are `OMP_*` only — never `PI_*`. Notable: `OMP_TUI_DEBUG`, `OMP_TTY`,
   `OMP_PY_SITE`, `PYO3_CONFIG_FILE`.
+- `OMP_ALLOW_DEBUGGER=1` (Linux, set before omp starts) allows `gdb -p`, `strace -p`, `perf` and
+  core dumps, which omp otherwise refuses to protect the API keys in its memory
+  (`omp_core::self_protect`).
 
 Extensions lifecycle: [architecture/extensions.md](architecture/extensions.md).
 

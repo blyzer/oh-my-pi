@@ -37,6 +37,9 @@ static SANDBOX_CHILD_ENTRY: extern "C" fn() = {
 	entry
 };
 
+/// Where a plan puts the helper image inside the sandbox.
+const HELPER: &str = "/dev/omp-sandbox-helper";
+
 #[test]
 fn broad_view_has_required_namespaces_and_runtime_mounts() {
 	let plan = compile(SandboxSpec::new(executable()));
@@ -76,29 +79,177 @@ fn disabled_network_uses_hidden_seccomp_child_contract() {
 		.iter()
 		.position(|argument| argument == omp_sandbox::HIDDEN_CHILD_ARG)
 		.expect("hidden sandbox child");
-	assert_eq!(argv[child + 1], "@omp-sandbox-bpf@");
+	assert_eq!(argv[child + 1], "disabled-strict");
 	assert_eq!(argv[child + 2], "--");
 	assert_eq!(Path::new(&argv[child + 3]), target);
-	assert!(has_mount(
-		argv,
-		"--ro-bind",
-		Path::new("@omp-sandbox-bpf@"),
-		Path::new("@omp-sandbox-bpf@"),
-	));
+	let helper = std::env::current_exe().expect("helper image");
+	assert!(has_mount(argv, "--ro-bind", &helper, Path::new(HELPER)));
 }
 
 #[test]
-fn enabled_network_skips_hidden_seccomp_child() {
+fn bubblewrap_filter_is_installed_in_every_network_mode() {
+	let target = executable();
+	let helper = std::env::current_exe().expect("helper image");
+	for (network, mode) in [
+		(NetworkMode::Disabled, "disabled-strict"),
+		(NetworkMode::Outbound, "outbound-unix-restricted"),
+		(NetworkMode::Enabled, "enabled-pid-namespace"),
+	] {
+		for scoped in [false, true] {
+			let mut spec = SandboxSpec::new(target);
+			spec.set_network(network);
+			spec.require_process_isolation();
+			spec.require_tty_detach();
+			if network == NetworkMode::Enabled {
+				spec.tolerate_missing(Capability::IpcRestrict);
+			}
+			if scoped {
+				spec.allow_read(target).expect("read scope");
+			}
+			let plan = compile(spec);
+			let argv = plan.argv();
+			let child = argv
+				.iter()
+				.position(|argument| argument == omp_sandbox::HIDDEN_CHILD_ARG)
+				.unwrap_or_else(|| panic!("{network}: hidden sandbox child"));
+			assert_eq!(argv[child - 2], "--");
+			assert_eq!(argv[child - 1], HELPER);
+			assert_eq!(argv[child + 1], mode);
+			assert_eq!(argv[child + 2], "--");
+			assert_eq!(Path::new(&argv[child + 3]), target);
+			assert!(
+				has_mount(argv, "--ro-bind", &helper, Path::new(HELPER)),
+				"{network}: helper image"
+			);
+			assert!(plan.enforced().contains(Capability::ProcIsolate), "{network}");
+			assert!(plan.enforced().contains(Capability::TtyDetach), "{network}");
+			assert!(
+				plan.caveats().iter().any(|caveat| {
+					caveat.capability.is_none() && caveat.message.as_str().contains("ptrace")
+				}),
+				"{network}: the denial is reported"
+			);
+			assert_enforced_subset(&plan);
+		}
+	}
+}
+
+/// Denying the directory of the omp binary masks it, and the helper image is
+/// bound after the mask at a path the mask does not cover.
+#[test]
+fn a_read_denial_of_the_helper_directory_keeps_the_helper_reachable() {
+	let helper = std::env::current_exe().expect("helper image");
+	let helper = fs::canonicalize(helper).expect("canonical helper image");
+	let directory = helper.parent().expect("helper directory");
 	let mut spec = SandboxSpec::new(executable());
-	spec.set_network(NetworkMode::Enabled);
-	spec.tolerate_missing(Capability::IpcRestrict);
+	spec.deny_read(directory).expect("read denial");
 	let plan = compile(spec);
+	let argv = plan.argv();
+	let target_index = |target: &Path| {
+		argv
+			.windows(3)
+			.position(|mount| mount[0] == "--ro-bind" && Path::new(&mount[2]) == target)
+			.expect("mount target")
+	};
+	assert_eq!(mount_source(argv, "--ro-bind", directory), Path::new("@omp-bwrap-directory-mask@"));
+	assert!(target_index(directory) < target_index(Path::new(HELPER)));
 	assert!(
-		!plan
+		!has_mount(&argv[target_index(directory)..], "--ro-bind", &helper, &helper),
+		"the denied path itself stays masked"
+	);
+	assert!(plan.enforced().contains(Capability::FsReadDeny));
+}
+
+#[test]
+fn plan_without_proc_isolate_reports_unresolved() {
+	assert_unresolved_without(Capability::ProcIsolate, SandboxSpec::require_process_isolation);
+}
+
+#[test]
+fn plan_without_tty_detach_reports_unresolved() {
+	assert_unresolved_without(Capability::TtyDetach, SandboxSpec::require_tty_detach);
+}
+
+#[test]
+fn tty_detach_masks_the_console_only_when_required() {
+	let null = Path::new("/dev/null");
+	let console = Path::new("/dev/console");
+	let plain = compile(SandboxSpec::new(executable()));
+	assert!(
+		!plain
 			.argv()
 			.iter()
-			.any(|argument| argument == omp_sandbox::HIDDEN_CHILD_ARG)
+			.any(|argument| argument == "/dev/console")
 	);
+
+	let mut spec = SandboxSpec::new(executable());
+	spec.require_tty_detach();
+	let plan = compile(spec);
+	let argv = plan.argv();
+	let device_view = mount_pair_index(argv, "--dev", Path::new("/dev"));
+	assert!(has_mount(&argv[device_view..], "--dev-bind", null, console));
+	assert!(plan.enforced().contains(Capability::TtyDetach));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_writable_filesystem_root_drops_process_and_terminal_isolation() {
+	assert_exposure_drops_isolation(|spec| allow_scoped_write(spec, "/"));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_writable_proc_drops_process_and_terminal_isolation() {
+	assert_exposure_drops_isolation(|spec| allow_scoped_write(spec, "/proc"));
+	assert_exposure_drops_isolation(|spec| allow_scoped_write(spec, "/proc/self"));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_writable_dev_drops_process_and_terminal_isolation() {
+	assert_exposure_drops_isolation(|spec| allow_scoped_write(spec, "/dev"));
+	assert_exposure_drops_isolation(|spec| allow_scoped_write(spec, "/dev/null"));
+}
+
+/// Hiding an absent path never puts the host's `/proc` or `/dev` back: below
+/// either, the private mount hides it already, and `/` is never replaced by a
+/// snapshot.
+#[cfg(unix)]
+#[test]
+fn an_absent_read_deny_keeps_the_private_proc_and_dev() {
+	for (denied, hidden) in [
+		("/proc/omp-absent-read-deny", true),
+		("/dev/omp-absent-read-deny", true),
+		("/omp-absent-read-deny", false),
+	] {
+		let mut spec = SandboxSpec::new(executable());
+		spec.deny_read(denied).expect("absent read denial");
+		spec.require_process_isolation();
+		spec.require_tty_detach();
+		if !hidden {
+			spec.tolerate_missing(Capability::FsReadDeny);
+		}
+		let plan = compile(spec);
+		assert_eq!(plan.enforced().contains(Capability::FsReadDeny), hidden, "{denied}");
+		assert!(plan.enforced().contains(Capability::ProcIsolate), "{denied}");
+		assert!(plan.enforced().contains(Capability::TtyDetach), "{denied}");
+
+		let argv = plan.argv();
+		let private = mount_pair_index(argv, "--dev", Path::new("/dev"));
+		for view in ["/", "/proc", "/dev"].map(Path::new) {
+			assert!(!has_pair(&argv[private..], "--tmpfs", view), "{denied}: {view:?} is replaced");
+		}
+		assert!(
+			!argv[private..]
+				.windows(3)
+				.any(|mount| (mount[0] == "--bind" || mount[0] == "--ro-bind")
+					&& mount[1] == mount[2]
+					&& ["/proc", "/dev"]
+						.iter()
+						.any(|view| Path::new(&mount[2]).starts_with(view))),
+			"{denied}: a host entry is bound"
+		);
+	}
 }
 
 #[test]
@@ -606,7 +757,10 @@ fn unsupported_modes_reject_or_narrow_authoritative_enforcement() {
 	outbound.set_network(NetworkMode::Outbound);
 	let plan = compile(outbound);
 	assert!(plan.enforced().contains(Capability::NetOutbound));
-	assert!(plan.enforced().contains(Capability::IpcRestrict));
+	assert_eq!(
+		plan.enforced().contains(Capability::IpcRestrict),
+		omp_sandbox::PipeGuard::detect().blocks()
+	);
 	assert!(!plan.enforced().contains(Capability::NetDisable));
 	assert!(plan.argv().iter().any(|argument| argument == "--share-net"));
 	assert!(
@@ -912,7 +1066,12 @@ print("ok")
 	// between fork and exec; the source descriptor remains owned until output().
 	unsafe {
 		command.pre_exec(move || {
-			if libc::dup2(inherited_fd, 63) == -1 || libc::dup2(inherited_fd, 4) == -1 {
+			// The pair may already own number 4, and duplicating a descriptor
+			// onto itself keeps its close-on-exec flag, so clear it.
+			if libc::dup2(inherited_fd, 63) == -1
+				|| libc::dup2(inherited_fd, 4) == -1
+				|| libc::fcntl(4, libc::F_SETFD, 0) == -1
+			{
 				return Err(std::io::Error::last_os_error());
 			}
 			Ok(())
@@ -943,6 +1102,90 @@ fn live_bubblewrap_available() -> bool {
 		"OMP_REQUIRE_LIVE_BUBBLEWRAP is set but Bubblewrap is unavailable"
 	);
 	false
+}
+
+/// A Bubblewrap that cannot refuse user namespaces gets the mounts in view,
+/// which hold as well, and says so. One that can do neither starts nothing.
+#[cfg(target_os = "linux")]
+#[test]
+fn live_bubblewrap_older_launchers_hold_the_directories_or_refuse() {
+	use std::os::unix::fs::PermissionsExt as _;
+
+	const CASE: &str = "OMP_TEST_PIN_CASE";
+	const NAME: &str = "live_bubblewrap_older_launchers_hold_the_directories_or_refuse";
+
+	if !live_bubblewrap_available() {
+		return;
+	}
+	let tree = tempdir().expect("tree");
+	let root = fs::canonicalize(tree.path()).expect("canonical tree");
+	let Some(case) = std::env::var_os(CASE) else {
+		// The launcher is chosen once per process, so each case gets its own.
+		for (case, unknown) in [("visible", "--disable-userns"), ("none", "--*-userns|--bind-try")] {
+			let launcher = root.join(case);
+			let script = format!(
+				"#!/bin/sh\nfor word; do case $word in {unknown}) echo \"bwrap: Unknown option \
+				 $word\" >&2; exit 1;; --) break;; esac; done\nexec bwrap \"$@\"\n"
+			);
+			fs::write(&launcher, script).expect("launcher");
+			fs::set_permissions(&launcher, fs::Permissions::from_mode(0o755)).expect("mode");
+			let output = std::process::Command::new(std::env::current_exe().expect("test binary"))
+				.args([NAME, "--exact", "--nocapture"])
+				.env(CASE, case)
+				.env("OMP_SANDBOX_BWRAP", &launcher)
+				.output()
+				.expect("the case runs");
+			let text = String::from_utf8_lossy(&output.stdout);
+			assert!(
+				output.status.success() && text.contains("1 passed"),
+				"{case}: {text}{}",
+				String::from_utf8_lossy(&output.stderr)
+			);
+		}
+		return;
+	};
+
+	let denied = root.join("above/key");
+	fs::create_dir(root.join("above")).expect("directory");
+	fs::write(&denied, "secret").expect("file");
+	let mut spec = SandboxSpec::new("/bin/sh");
+	spec.set_write(WriteMode::Scoped);
+	spec.allow_write(&root).expect("writable");
+	spec.deny_read(&denied).expect("denied");
+	spec.set_dir(&root);
+	spec
+		.arg("-c")
+		.arg("mv above moved && echo MOVED; cat above/key; echo done");
+	let runner = Runner::for_backend(Backend::Bubblewrap);
+	let plan = runner.compile(&spec);
+	if case == "none" {
+		assert!(matches!(plan, Err(SandboxError::EnforcementUnavailable { .. })), "{plan:?}");
+		// Without a directory to hold, the same launcher still serves.
+		let mut flat = SandboxSpec::new("/bin/true");
+		flat.set_write(WriteMode::Scoped);
+		flat.allow_write(&root).expect("writable");
+		runner.compile(&flat).expect("a plan without pins");
+		return;
+	}
+	let plan = plan.expect("a plan with visible pins");
+	assert!(plan.namespace_bars().is_empty());
+	assert!(
+		plan
+			.caveats()
+			.iter()
+			.any(|caveat| caveat.message.contains("are mounts of their own")),
+		"{:?}",
+		plan.caveats()
+	);
+	let prepared = runner.prepare(plan, &spec).expect("prepared Bubblewrap");
+	let output = prepared
+		.command()
+		.expect("command")
+		.output()
+		.expect("launch");
+	let text = String::from_utf8_lossy(&output.stdout);
+	assert!(text.contains("done") && !text.contains("MOVED") && !text.contains("secret"), "{text}");
+	assert!(denied.exists());
 }
 
 /// Runs `script` under Bubblewrap with `args`; returns its stdout.
@@ -1014,6 +1257,101 @@ print("ok")
 		.collect();
 	names.sort();
 	assert_eq!(names, ["dir", "present"], "the host directory holds only what it held");
+}
+
+/// A command starts although the directory of the omp binary is denied, and
+/// still cannot list that directory.
+#[cfg(target_os = "linux")]
+#[test]
+fn live_bubblewrap_starts_the_helper_from_a_denied_directory() {
+	if !live_bubblewrap_available() {
+		return;
+	}
+	let helper = std::env::current_exe().expect("helper image");
+	let helper = fs::canonicalize(helper).expect("canonical helper image");
+	let directory = helper.parent().expect("helper directory");
+	let script = r#"
+import os, sys
+directory, helper = sys.argv[1:]
+assert not os.path.exists(helper), "the denied image is visible"
+try:
+    assert os.listdir(directory) == [], "the denied directory is visible"
+except PermissionError:
+    pass
+try:
+    open("/dev/omp-sandbox-helper", "r+b")
+except OSError:
+    pass
+else:
+    raise AssertionError("the helper image is writable")
+print("ok")
+"#;
+	for network in [NetworkMode::Disabled, NetworkMode::Outbound, NetworkMode::Enabled] {
+		let mut spec = SandboxSpec::new("python3");
+		spec.set_network(network);
+		spec.tolerate_missing(Capability::IpcRestrict);
+		spec.deny_read(directory).expect("read denial");
+		assert_eq!(run_live_python(spec, script, &[directory, &helper]), "ok\n", "{network}");
+	}
+}
+
+/// Absent read-deny paths below `/proc` and `/dev` leave both mounts private:
+/// no host process is visible, and the device nodes are the sandbox's own.
+#[cfg(target_os = "linux")]
+#[test]
+fn live_bubblewrap_absent_read_denies_keep_proc_and_dev_private() {
+	use std::process::{Command, Stdio};
+
+	if !live_bubblewrap_available() {
+		return;
+	}
+	// A host process to look for. It ends when its input closes, so a failed
+	// assertion leaves none behind.
+	let marker = format!("omp-host-marker-{}", std::process::id());
+	let mut host = Command::new("python3")
+		.args(["-c", "import sys; sys.stdin.read()", &marker])
+		.stdin(Stdio::piped())
+		.spawn()
+		.expect("host process");
+	// Reversed: the sandbox's own command lines must not hold the marker.
+	let reversed: String = marker.chars().rev().collect();
+
+	let script = r#"
+import os, sys
+marker = sys.argv[1][::-1].encode()
+assert os.readlink("/proc/self") == str(os.getpid()), "/proc is of another namespace"
+for name in filter(str.isdigit, os.listdir("/proc")):
+    try:
+        command = open("/proc/" + name + "/cmdline", "rb").read()
+    except OSError:
+        continue
+    assert marker not in command, "host process visible as " + name
+assert set(os.listdir("/dev/pts")) <= {"ptmx"}, os.listdir("/dev/pts")
+assert os.stat("/dev/console").st_rdev == os.stat("/dev/null").st_rdev
+with open("/dev/null", "w") as stream:
+    stream.write("x")
+for path in ("/proc/omp-absent-read-deny", "/dev/omp-absent-read-deny"):
+    assert not os.path.exists(path), path
+assert os.listdir("/usr"), "other root entries stay readable"
+print("ok")
+"#;
+	let mut spec = SandboxSpec::new("python3");
+	spec
+		.deny_read("/proc/omp-absent-read-deny")
+		.expect("absent process entry");
+	spec
+		.deny_read("/dev/omp-absent-read-deny")
+		.expect("absent device");
+	spec.require_process_isolation();
+	spec.require_tty_detach();
+	assert_eq!(
+		run_live_python(spec, script, &[Path::new(&reversed)]),
+		"ok
+"
+	);
+
+	drop(host.stdin.take());
+	host.wait().expect("reap host process");
 }
 
 /// A denied name that exists when the sandbox starts is still unreadable under
@@ -1130,6 +1468,327 @@ print("ok")
 	assert_eq!(run_live_python(spec, script, &[]), "ok\n");
 }
 
+/// Tries to reach each named host socket in every way a Unix socket can, and
+/// prints whether each kind of datagram socket could be created. `sendmsg`
+/// hides the name from the filter, and a type wider than 32 bits checks that
+/// the filter reads as much of it as the kernel does.
+#[cfg(target_os = "linux")]
+const REACH_HOST_SOCKETS: &str = r#"
+import ctypes, errno, socket, sys
+socketpair_number, abstract, *directories = sys.argv[1:]
+UNIX, STREAM, DGRAM = socket.AF_UNIX, socket.SOCK_STREAM, socket.SOCK_DGRAM
+RAW, SEQPACKET = socket.SOCK_RAW, socket.SOCK_SEQPACKET
+libc = ctypes.CDLL(None, use_errno=True)
+long = ctypes.c_long
+
+def wide_pair():
+    pair = (ctypes.c_int * 2)()
+    wide = long(1 << 32 | DGRAM)
+    if libc.syscall(long(int(socketpair_number)), long(UNIX), wide, long(0), pair) == -1:
+        raise OSError(ctypes.get_errno(), "socketpair")
+    return [socket.socket(UNIX, DGRAM, 0, end) for end in pair]
+
+def orphan(kind):
+    ends = socket.socketpair(UNIX, kind)
+    ends[1].close()
+    return ends
+
+datagrams = {
+    "socket-datagram": lambda: [socket.socket(UNIX, DGRAM)],
+    "socket-raw": lambda: [socket.socket(UNIX, RAW)],
+    "pair-datagram": lambda: socket.socketpair(UNIX, DGRAM),
+    "pair-raw": lambda: socket.socketpair(UNIX, RAW),
+    "pair-wide": wide_pair,
+}
+connections = {
+    "socket-stream": lambda: [socket.socket(UNIX, STREAM)],
+    "socket-seqpacket": lambda: [socket.socket(UNIX, SEQPACKET)],
+    "pair-stream": lambda: socket.socketpair(UNIX, STREAM),
+    "pair-seqpacket": lambda: socket.socketpair(UNIX, SEQPACKET),
+    "orphan-stream": lambda: orphan(STREAM),
+    "orphan-seqpacket": lambda: orphan(SEQPACKET),
+}
+
+def connect(end, label, name):
+    end.connect(name)
+    end.send(label)
+
+methods = {
+    "sendto": lambda end, label, name: end.sendto(label, name),
+    "sendmsg": lambda end, label, name: end.sendmsg([label], [], 0, name),
+    "connect": connect,
+}
+places = {"abstract": "\0" + abstract}
+places.update((f"directory{index}", path) for index, path in enumerate(directories))
+for kind, create in {**datagrams, **connections}.items():
+    for place, base in places.items():
+        for method, reach in methods.items():
+            for listener in ("/datagram", "/stream"):
+                try:
+                    ends = create()
+                    reach(ends[0], f"{place} {kind} {method}".encode(), base + listener)
+                except OSError:
+                    pass
+for kind in (STREAM, SEQPACKET):
+    one, other = socket.socketpair(UNIX, kind | socket.SOCK_NONBLOCK)
+    one.sendmsg([b"private"])
+    assert other.recv(16) == b"private", kind
+for kind, create in datagrams.items():
+    try:
+        create()
+        print(kind, "created")
+    except OSError as error:
+        print(kind, errno.errorcode[error.errno])
+"#;
+
+/// A datagram and a stream listener of the test for each base address. Each
+/// message arrives on the channel.
+#[cfg(target_os = "linux")]
+struct HostListeners {
+	addresses: Vec<[std::os::unix::net::SocketAddr; 2]>,
+	messages:  std::sync::mpsc::Receiver<String>,
+}
+
+#[cfg(target_os = "linux")]
+impl HostListeners {
+	const END: &str = "end";
+
+	fn start(abstract_name: &str, directories: &[&Path]) -> Self {
+		use std::{
+			io::Read as _,
+			os::{
+				linux::net::SocketAddrExt as _,
+				unix::net::{SocketAddr, UnixDatagram, UnixListener},
+			},
+			thread,
+		};
+
+		let kinds = ["datagram", "stream"];
+		let in_namespace = kinds.map(|kind| {
+			SocketAddr::from_abstract_name(format!("{abstract_name}/{kind}")).expect("abstract name")
+		});
+		let addresses: Vec<_> = std::iter::once(in_namespace)
+			.chain(directories.iter().map(|directory| {
+				kinds.map(|kind| SocketAddr::from_pathname(directory.join(kind)).expect("socket path"))
+			}))
+			.collect();
+		let (sender, messages) = std::sync::mpsc::channel();
+		for [datagram, stream] in &addresses {
+			let datagram = UnixDatagram::bind_addr(datagram).expect("datagram listener");
+			let stream = UnixListener::bind_addr(stream).expect("stream listener");
+			let datagrams = sender.clone();
+			thread::spawn(move || {
+				let mut message = [0; 128];
+				loop {
+					let length = datagram.recv(&mut message).expect("datagram");
+					let text = String::from_utf8_lossy(&message[..length]).into_owned();
+					if datagrams.send(text).is_err() {
+						return;
+					}
+				}
+			});
+			let connections = sender.clone();
+			thread::spawn(move || {
+				for connection in stream.incoming() {
+					let mut text = String::new();
+					let mut connection = connection.expect("connection");
+					connection.read_to_string(&mut text).expect("message");
+					if connections.send(text).is_err() {
+						return;
+					}
+				}
+			});
+		}
+		Self { addresses, messages }
+	}
+
+	/// What arrived since the last call. Every listener answers in order, so its
+	/// own `END` shows that nothing is still on the way.
+	fn received(&self) -> std::collections::BTreeSet<String> {
+		use std::{
+			io::Write as _,
+			os::unix::net::{UnixDatagram, UnixStream},
+			time::Duration,
+		};
+
+		for [datagram, stream] in &self.addresses {
+			UnixDatagram::unbound()
+				.and_then(|socket| socket.send_to_addr(Self::END.as_bytes(), datagram))
+				.expect("end of datagrams");
+			UnixStream::connect_addr(stream)
+				.and_then(|mut socket| socket.write_all(Self::END.as_bytes()))
+				.expect("end of connections");
+		}
+		let mut open = self.addresses.len() * 2;
+		let mut received = std::collections::BTreeSet::new();
+		while open > 0 {
+			let message = self
+				.messages
+				.recv_timeout(Duration::from_secs(30))
+				.expect("every listener answers");
+			if message == Self::END {
+				open -= 1;
+			} else {
+				received.insert(message);
+			}
+		}
+		received
+	}
+}
+
+/// A command without network, or with an outbound one, reaches no Unix socket
+/// of the host: not in a directory it may write, not in one it may only read,
+/// and no abstract one, although the outbound launch here shares the host's
+/// network namespace. The same script without the sandbox reaches all of them.
+#[cfg(target_os = "linux")]
+#[test]
+fn live_bubblewrap_reaches_no_host_unix_socket() {
+	if !live_bubblewrap_available() {
+		return;
+	}
+	let writable = tempdir().expect("writable directory");
+	let read_only = tempdir().expect("read-only directory");
+	let directories = [writable.path(), read_only.path()];
+	let abstract_name = format!("omp-sandbox-test{}", writable.path().display());
+	let listeners = HostListeners::start(&abstract_name, &directories);
+	let socketpair_number = libc::SYS_socketpair.to_string();
+	let arguments =
+		[Path::new(&socketpair_number), Path::new(&abstract_name), directories[0], directories[1]];
+
+	let datagram_kinds = ["socket-datagram", "socket-raw", "pair-datagram", "pair-raw", "pair-wide"];
+	let creations = |outcome: &str| {
+		datagram_kinds
+			.map(|kind| format!("{kind} {outcome}\n"))
+			.concat()
+	};
+	let control = std::process::Command::new("python3")
+		.arg("-c")
+		.arg(REACH_HOST_SOCKETS)
+		.args(arguments)
+		.output()
+		.expect("start the control");
+	assert!(control.status.success(), "control: {}", String::from_utf8_lossy(&control.stderr));
+	assert_eq!(String::from_utf8_lossy(&control.stdout), creations("created"));
+	let mut reachable = std::collections::BTreeSet::new();
+	for place in ["abstract", "directory0", "directory1"] {
+		reachable.insert(format!("{place} socket-stream connect"));
+		for kind in datagram_kinds {
+			for method in ["sendto", "sendmsg", "connect"] {
+				reachable.insert(format!("{place} {kind} {method}"));
+			}
+		}
+	}
+	assert_eq!(listeners.received(), reachable, "without the sandbox");
+
+	for network in [NetworkMode::Disabled, NetworkMode::Outbound] {
+		let mut spec = SandboxSpec::new("python3");
+		spec.set_network(network).set_write(WriteMode::Scoped);
+		spec.allow_write(writable.path()).expect("write scope");
+		let plan = Runner::for_backend(Backend::Bubblewrap)
+			.compile(&spec)
+			.expect("Bubblewrap plan");
+		assert_eq!(
+			plan.enforced().contains(Capability::IpcRestrict),
+			omp_sandbox::PipeGuard::detect().blocks(),
+			"network {network}"
+		);
+		let created = run_live_python(spec, REACH_HOST_SOCKETS, &arguments);
+		assert_eq!(listeners.received(), std::collections::BTreeSet::new(), "network {network}");
+		assert_eq!(created, creations("EPERM"), "network {network}");
+	}
+}
+
+/// A prepared sandbox starts many commands. One that may write the temporary
+/// directory must not plant content that the next one sees at a denied path.
+#[cfg(target_os = "linux")]
+#[test]
+fn live_bubblewrap_masks_stay_empty_across_launches_of_one_prepared_sandbox() {
+	if !live_bubblewrap_available() {
+		return;
+	}
+	let root = tempdir().expect("temporary paths");
+	let denied_file = root.path().join("secret");
+	let denied_directory = root.path().join("private");
+	fs::write(&denied_file, "secret").expect("denied file");
+	fs::create_dir(&denied_directory).expect("denied directory");
+	fs::write(denied_directory.join("inner"), "secret").expect("file in denied directory");
+	let script = r#"
+import os, sys
+temporary, denied_file, denied_directory = sys.argv[1:]
+def write(path):
+    with open(path, "w") as out:
+        out.write("planted")
+write(temporary + "/allowed")
+# A write may land in the private /dev/shm; the host masks decide the test.
+for path in (os.environ["FILE_MASK"], os.environ["DIRECTORY_MASK"] + "/planted"):
+    try:
+        write(path)
+    except OSError:
+        pass
+assert open(denied_file).read() == "", "content at the denied file"
+assert os.listdir(denied_directory) == [], "content in the denied directory"
+print("ok")
+"#;
+	let mut spec = SandboxSpec::new("python3");
+	spec.set_write(WriteMode::Scoped).set_allow_temp(true);
+	spec.deny_read(&denied_file).expect("file deny");
+	spec.deny_read(&denied_directory).expect("directory deny");
+	spec.arg("-c").arg(script);
+	for path in [root.path(), &denied_file, &denied_directory] {
+		spec.arg(path);
+	}
+	let runner = Runner::for_backend(Backend::Bubblewrap);
+	let plan = runner.compile(&spec).expect("Bubblewrap plan");
+	let prepared = runner.prepare(plan, &spec).expect("prepared Bubblewrap");
+	let file_mask = mount_source(prepared.args(), "--ro-bind", &denied_file).to_path_buf();
+	let directory_mask = mount_source(prepared.args(), "--ro-bind", &denied_directory).to_path_buf();
+	for launch in ["first", "second"] {
+		let output = prepared
+			.command()
+			.expect("prepared command")
+			.env("FILE_MASK", &file_mask)
+			.env("DIRECTORY_MASK", &directory_mask)
+			.output()
+			.expect("launch Bubblewrap probe");
+		assert!(
+			output.status.success(),
+			"{launch} launch: {}",
+			String::from_utf8_lossy(&output.stderr)
+		);
+		assert_eq!(output.stdout, b"ok\n", "{launch} launch");
+		assert_eq!(fs::read(&file_mask).expect("file mask"), b"", "{launch} launch");
+		let planted = fs::read_dir(&directory_mask)
+			.expect("directory mask")
+			.count();
+		assert_eq!(planted, 0, "{launch} launch");
+	}
+}
+
+/// An unfiltered kernel answers an x32 `getpid` with the process id, or with
+/// `ENOSYS` when it is built without x32, so `EPERM` can only be the filter.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn live_bubblewrap_refuses_x32_system_calls() {
+	if !live_bubblewrap_available() {
+		return;
+	}
+	let script = r#"
+import ctypes, errno, os
+libc = ctypes.CDLL(None, use_errno=True)
+libc.syscall.restype = ctypes.c_long
+assert libc.syscall(ctypes.c_long(39)) == os.getpid(), "the native call works"
+result = libc.syscall(ctypes.c_long(0x40000000 | 39))
+assert result == -1 and ctypes.get_errno() == errno.EPERM, (result, ctypes.get_errno())
+print("ok")
+"#;
+	for network in [NetworkMode::Disabled, NetworkMode::Outbound, NetworkMode::Enabled] {
+		let mut spec = SandboxSpec::new("python3");
+		spec.set_network(network);
+		spec.set_degradation(DegradationPolicy::AllowCaveats);
+		assert_eq!(run_live_python(spec, script, &[]), "ok\n", "network {network}");
+	}
+}
+
 fn compile(spec: SandboxSpec) -> omp_sandbox::Plan {
 	Runner::for_backend(Backend::Bubblewrap)
 		.compile(&spec)
@@ -1145,6 +1804,75 @@ fn assert_missing(spec: &SandboxSpec, capability: Capability) {
 		SandboxError::BackendCapabilities { backend: Backend::Bubblewrap, missing }
 			if missing.contains(capability)
 	));
+}
+
+#[cfg(unix)]
+fn allow_scoped_write(spec: &mut SandboxSpec, path: &str) {
+	spec.set_write(WriteMode::Scoped);
+	spec.allow_write(path).expect("write scope");
+}
+
+/// A specification that puts the host's `/proc` or `/dev` back still compiles,
+/// but a plan that requires isolation is refused, or names both guarantees as
+/// unresolved.
+#[cfg(unix)]
+fn assert_exposure_drops_isolation(expose: impl Fn(&mut SandboxSpec)) {
+	let mut spec = SandboxSpec::new(executable());
+	expose(&mut spec);
+	compile(spec.clone());
+
+	spec.require_process_isolation();
+	spec.require_tty_detach();
+	let error = Runner::for_backend(Backend::Bubblewrap)
+		.compile(&spec)
+		.expect_err("isolation over an exposed host view");
+	let SandboxError::BackendCapabilities { backend, missing } = error else {
+		panic!("unexpected error: {error:?}");
+	};
+	assert_eq!(backend, Backend::Bubblewrap);
+	assert_eq!(missing.iter().collect::<Vec<_>>(), [Capability::ProcIsolate, Capability::TtyDetach]);
+
+	spec.set_degradation(DegradationPolicy::AllowCaveats);
+	let plan = compile(spec);
+	for capability in [Capability::ProcIsolate, Capability::TtyDetach] {
+		assert!(plan.requested().contains(capability));
+		assert!(!plan.enforced().contains(capability));
+		assert_caveat(&plan, capability);
+	}
+}
+
+/// Only Bubblewrap supports `capability`. Landlock stands for the backends that
+/// lack it: a strict plan is rejected for exactly that capability, and a plan
+/// with caveats names it instead of claiming it.
+fn assert_unresolved_without(
+	capability: Capability,
+	require: fn(&mut SandboxSpec) -> &mut SandboxSpec,
+) {
+	for backend in Backend::all() {
+		assert_eq!(
+			backend.capabilities().contains(capability),
+			backend == Backend::Bubblewrap,
+			"{backend}"
+		);
+	}
+	let mut spec = SandboxSpec::new(executable());
+	spec.tolerate_missing(Capability::IpcRestrict);
+	require(&mut spec);
+	let runner = Runner::for_backend(Backend::Landlock);
+	let error = runner
+		.compile(&spec)
+		.expect_err("a missing required capability");
+	let SandboxError::BackendCapabilities { backend, missing } = error else {
+		panic!("unexpected error: {error:?}");
+	};
+	assert_eq!(backend, Backend::Landlock);
+	assert_eq!(missing.iter().collect::<Vec<_>>(), [capability]);
+
+	spec.set_degradation(DegradationPolicy::AllowCaveats);
+	let plan = runner.compile(&spec).expect("plan with caveats");
+	assert!(plan.requested().contains(capability));
+	assert!(!plan.enforced().contains(capability));
+	assert_caveat(&plan, capability);
 }
 
 fn assert_caveat(plan: &omp_sandbox::Plan, capability: Capability) {

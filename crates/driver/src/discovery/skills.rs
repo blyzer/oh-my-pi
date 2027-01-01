@@ -18,7 +18,7 @@ use std::{
 	sync::Arc,
 };
 
-use omp_core::{CowBytes, Str};
+use omp_core::{CowBytes, Str, process_files};
 use omp_envd::{self as envd_settings, ContentResolver};
 use omp_ext::{
 	claude_plugin::{ClaudePlugins, PluginLayout, PluginScope},
@@ -717,7 +717,7 @@ pub fn is_agent_plugin_root(root: &Path) -> bool {
 	if !manifest.starts_with(&root) {
 		return false;
 	}
-	let Ok(body) = fs::read_to_string(manifest) else {
+	let Ok(body) = process_files::read_to_string(&manifest) else {
 		return false;
 	};
 	let Ok(header) = serde_json::from_str::<AgentPluginHeader>(&body) else {
@@ -913,7 +913,7 @@ fn load_skill(
 		});
 		return None;
 	}
-	let text = match fs::read_to_string(&canonical) {
+	let text = match process_files::read_to_string(&canonical) {
 		Ok(text) => text,
 		Err(error) => {
 			warnings.push(SkillWarning {
@@ -1248,8 +1248,12 @@ impl ContentResolver for SkillResolver {
 			}
 			CowBytes::from(text.into_bytes())
 		} else {
-			CowBytes::from(fs::read(&target).map_err(|error| Fault::Source {
-				message: crate::fault_in(format_args!("File not found: {}", target.display()), error),
+			// The skill was admitted earlier; its file may be a link by now.
+			CowBytes::from(process_files::read(&target).map_err(|error| Fault::Source {
+				message: match omp_walker::process_refusal(&error) {
+					Some(refused) => crate::fault(refused),
+					None => crate::fault_in(format_args!("File not found: {}", target.display()), error),
+				},
 			})?)
 		};
 		let ParsedSelector::Lines { ranges, .. } = selector else {
@@ -1300,7 +1304,8 @@ impl ContentResolver for SkillResolver {
 			});
 		};
 		let prefix = resource.trim_end_matches('/');
-		let mut children = fs::read_dir(&directory)
+		let mut children = omp_walker::refuse_process_path(&directory)
+			.and_then(|()| fs::read_dir(&directory))
 			.map_err(|error| Fault::Source {
 				message: crate::fault_in(format_args!("Failed to list {}", directory.display()), error),
 			})?
@@ -1727,6 +1732,45 @@ mod tests {
 			expect("custom", PathBuf::from("/opt/skills"), SkillLevel::User),
 			expect("omp-managed", config.join("agent/managed-skills"), SkillLevel::User),
 		]);
+	}
+
+	/// Discovery checks where a skill leads, but its files can be replaced by
+	/// links afterwards.
+	#[cfg(target_os = "linux")]
+	#[tokio::test]
+	async fn skill_uri_refuses_a_skill_relinked_to_a_process() {
+		use std::os::unix::fs::symlink;
+
+		use crate::marked_process::{MARKER, MarkedProcess};
+
+		let process = MarkedProcess::spawn();
+		let tree = tempfile::tempdir().unwrap();
+		let root = tree.path().join("skills");
+		let file = write_skill(&root, "review", "description: review code", "Review body");
+		write_skill(&root, "listed", "description: listed", "Listed body");
+		let active =
+			Arc::new(discover(&[source(&root, "native", SkillLevel::User)], &SkillPolicy::default()));
+		let resolver = active.resolver();
+		fs::remove_file(&file).unwrap();
+		symlink(process.environment(), &file).unwrap();
+		fs::remove_dir_all(root.join("listed")).unwrap();
+		symlink(process.directory(), root.join("listed")).unwrap();
+
+		let read = resolver
+			.read("review", &ParsedSelector::None)
+			.await
+			.map(|_| ())
+			.unwrap_err();
+		let list = resolver
+			.list("listed", 16, 4096)
+			.await
+			.map(|_| ())
+			.unwrap_err();
+		for fault in [read, list] {
+			let message = fault.message();
+			assert!(message.contains("belongs to a running process"), "{message}");
+			assert!(!message.contains(MARKER));
+		}
 	}
 
 	#[tokio::test]

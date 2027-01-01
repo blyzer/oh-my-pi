@@ -5,6 +5,7 @@ use std::{
 	collections::{HashMap, HashSet},
 	fs,
 	future::Future,
+	io::Read as _,
 	path::PathBuf,
 	time::{Duration, Instant},
 };
@@ -274,6 +275,12 @@ pub enum ResolveFault {
 		/// Caller-authored target.
 		target: Str,
 	},
+	/// A local target is, or lies in, a process's directory of procfs.
+	#[error("refused: {path} belongs to a running process and can expose its memory or environment")]
+	ProcessFile {
+		/// Refused path.
+		path: Str,
+	},
 	/// The independent glob filter is invalid.
 	#[error("invalid AST search glob: {glob}")]
 	InvalidGlob {
@@ -344,9 +351,15 @@ impl AstSearchResolver for PathBuf {
 				std::io::ErrorKind::InvalidInput => {
 					ResolveFault::InvalidGlob { glob: request.glob.clone().unwrap_or_default() }
 				},
-				std::io::ErrorKind::PermissionDenied => ResolveFault::InvalidTarget {
-					target: request.roots.first().cloned().unwrap_or_default(),
-				},
+				std::io::ErrorKind::PermissionDenied => omp_walker::process_refusal(&error)
+					.map_or_else(
+						|| ResolveFault::InvalidTarget {
+							target: request.roots.first().cloned().unwrap_or_default(),
+						},
+						|refusal| ResolveFault::ProcessFile {
+							path: Str::from(refusal.path.to_string_lossy()),
+						},
+					),
 				_ => ResolveFault::AuthorityUnavailable,
 			})?;
 			Ok(files
@@ -689,18 +702,24 @@ impl<R: AstSearchResolver> Tool for AstGrep<R> {
 					);
 					continue;
 				}
-				let source = match fs::read_to_string(&file.absolute_path) {
-					Ok(source) => source,
-					Err(error) => {
-						push_advisory(
-							&mut advisories,
-							&mut advisories_total,
-							file.display_path,
-							Str::new(error.to_string()),
-						);
-						continue;
-					},
-				};
+				let mut source = String::new();
+				let read = omp_walker::open_file(&file.absolute_path)
+					.and_then(|mut opened| opened.read_to_string(&mut source));
+				if let Err(error) = read {
+					let message = Str::new(error.to_string());
+					// Walks leave process files out, so the caller named this one.
+					if omp_walker::process_refusal(&error).is_some() {
+						yield done(Err(Fault::Diagnostic { message }));
+						return;
+					}
+					push_advisory(
+						&mut advisories,
+						&mut advisories_total,
+						file.display_path,
+						message,
+					);
+					continue;
+				}
 				let (found, has_parse_errors) = omp_ast::ops::collect_matches_with_parse_status(
 					&source,
 					language,
@@ -1503,5 +1522,78 @@ mod tests {
 		let encoded = serde_json::to_value(&refused).expect("encode");
 		assert_eq!(encoded, serde_json::json!({ "root": "https://a.example/y.rs" }));
 		assert_eq!(serde_json::from_value::<Fault>(encoded).expect("decode"), refused);
+	}
+
+	#[cfg(target_os = "linux")]
+	struct Resolved(PathBuf);
+
+	#[cfg(target_os = "linux")]
+	impl AstSearchResolver for Resolved {
+		async fn resolve(&self, _: ResolveRequest) -> Result<Vec<ResolvedFile>, ResolveFault> {
+			Ok(vec![ResolvedFile { absolute_path: self.0.clone(), display_path: sf!("resolved") }])
+		}
+	}
+
+	#[cfg(target_os = "linux")]
+	#[test]
+	fn named_process_files_are_refused() {
+		let process = crate::marked_process::MarkedProcess::spawn();
+		let dir = tempfile::tempdir().expect("tempdir");
+		let link = dir.path().join("environ.ts");
+		std::os::unix::fs::symlink(process.environment(), &link).expect("file link");
+		std::os::unix::fs::symlink(process.directory(), dir.path().join("process"))
+			.expect("directory link");
+		let environment = process.environment();
+		let environment = environment.to_str().expect("UTF-8 path");
+		for path in ["environ.ts", "process", "process/environ", environment] {
+			let refused = search(
+				dir.path().to_path_buf(),
+				&format!(r#"{{"pat":"marker","path":"{path}","lang":"typescript"}}"#),
+			)
+			.expect_err("process file");
+			let message = fault_text(&refused);
+			assert!(
+				message.starts_with("refused: ")
+					&& message.ends_with(
+						" belongs to a running process and can expose its memory or environment"
+					),
+				"{path}: {message}"
+			);
+		}
+
+		// The open itself refuses what another resolver let through.
+		let tool = tool(Resolved(link.clone()), SearchPolicy::default());
+		let (feed, params) = IncomingParams::channel();
+		feed
+			.args_committed(sf!(r#"{{"pat":"marker","path":"x","lang":"typescript"}}"#))
+			.expect("invocation consumer remains live");
+		let refused = result(&block_on(tool.call(params).collect::<Vec<_>>())).expect_err("opened");
+		assert_eq!(
+			fault_text(&refused).as_str(),
+			omp_core::process_files::ProcessFileRefused { path: link }.to_string()
+		);
+	}
+
+	#[cfg(target_os = "linux")]
+	#[test]
+	fn walks_leave_process_files_out_and_other_procfs_files_are_read() {
+		let process = crate::marked_process::MarkedProcess::spawn();
+		let dir = tempfile::tempdir().expect("tempdir");
+		fs::write(dir.path().join("plain.ts"), "marker();\n").expect("plain source");
+		std::os::unix::fs::symlink(process.environment(), dir.path().join("environ.ts"))
+			.expect("file link");
+		std::os::unix::fs::symlink(process.directory(), dir.path().join("process"))
+			.expect("directory link");
+		let payload = search(dir.path().to_path_buf(), r#"{"pat":"marker","lang":"typescript"}"#)
+			.expect("walk succeeds");
+		assert_eq!((payload.files_searched, payload.advisories_total), (1, 0));
+		assert_eq!(payload.matches[0].path.as_str(), "plain.ts");
+
+		let meminfo = search(
+			PathBuf::from("/proc"),
+			r#"{"pat":"MemTotal","path":"meminfo","lang":"typescript"}"#,
+		)
+		.expect("meminfo is readable");
+		assert_eq!((meminfo.files_searched, meminfo.advisories_total), (1, 0));
 	}
 }

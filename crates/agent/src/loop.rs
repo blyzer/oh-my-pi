@@ -11,9 +11,9 @@ use std::{
 
 use futures::StreamExt as _;
 use omp_ai::{
-	ArtifactBody, BlockKind, ChatEvent, ChatRequest, ChatStream, Client, Completion, FinishReason,
-	Message as InferenceMessage, NegotiationPolicy, Planner, ReasoningRequest, RecoveryKind,
-	RecoveryRecord, SafetySetting, Sampling, Setting, Usage,
+	ArtifactBody, BlockKind, ChatEvent, ChatRequest, ChatStream, Client, Completion,
+	ExecutionReceipt, FinishReason, Message as InferenceMessage, NegotiationPolicy, Planner,
+	ReasoningRequest, RecoveryKind, RecoveryRecord, SafetySetting, Sampling, Setting, Usage,
 };
 use omp_core::{FastHashMap, Hash32, Str, sf};
 use omp_dom::{Handle, KnownTag, NodeSpec, Op, PropId, PropKey, Tag, Txn, Value};
@@ -21,8 +21,9 @@ use omp_journal::{
 	EntryId,
 	blob::BlobStore,
 	data::{
-		AsyncJobDelivery, AsyncJobStatus, AsyncResult, Attachment, FileMentions, InferenceRecovery,
-		InferenceRecoveryKind, MentionedFile, MentionedFileState, SkillPrompt, TurnReceipt,
+		AsyncJobDelivery, AsyncJobStatus, AsyncResult, Attachment, CacheState, FileMentions,
+		InferenceRecovery, InferenceRecoveryKind, MentionedFile, MentionedFileState, SkillPrompt,
+		TurnReceipt,
 	},
 };
 use omp_proto::{
@@ -1268,7 +1269,7 @@ impl<C: Inference> Kernel<C> {
 	/// abandoning aborted results and the interrupt notice so
 	/// `replay(journal) == state` still holds. The same call ids and arguments
 	/// are dispatched again, then the normal loop continues (steering,
-	/// Directors, yield).
+	/// Directors, yield). The roster and the hooks judge each call again.
 	///
 	/// A call that had started when the process disappeared settled as
 	/// [`Abort::EffectsUnknown`]: re-running it can repeat its side effects.
@@ -1345,6 +1346,49 @@ impl<C: Inference> Kernel<C> {
 				refused += 1;
 				continue;
 			}
+			// The hooks judge the call again: they can have refused it the first
+			// time, or be others now.
+			let judged_args = args.clone();
+			let gated = self
+				.call_gate(session)
+				.judge(&turn_cancel, &control, &identity, &unsettled.call_id, args)
+				.await;
+			let (identity, args, approvals) = match gated {
+				ToolGate::Allow { identity, args, approvals } => (identity, args, approvals),
+				ToolGate::Restricted { args, denial } => {
+					session.call_ready(unsettled.entry, args)?;
+					let prepared = self.dispatcher.prepare_refused(
+						identity,
+						unsettled.call_id,
+						unsettled.entry,
+						cancellation,
+					);
+					self.dispatcher.deny_prepared(session, prepared, &denial)?;
+					self.apply_live_components(session)?;
+					refused += 1;
+					continue;
+				},
+				ToolGate::Deny(reason) => {
+					let prepared = self.dispatcher.prepare_refused(
+						identity,
+						unsettled.call_id,
+						unsettled.entry,
+						cancellation,
+					);
+					self
+						.dispatcher
+						.abort_prepared(session, prepared, Abort::Skipped { reason })?;
+					self.apply_live_components(session)?;
+					refused += 1;
+					continue;
+				},
+			};
+			if args.get() != judged_args.get() {
+				session.call_ready(unsettled.entry, args.clone())?;
+				self.apply_live_components(session)?;
+			}
+			let cancellation =
+				tool_cancellation(self.dispatcher.registry(), identity.name.as_str(), &turn_cancel)?;
 			let mut prepared = self.dispatcher.prepare(
 				identity,
 				unsettled.call_id.clone(),
@@ -1352,6 +1396,7 @@ impl<C: Inference> Kernel<C> {
 				cancellation,
 			)?;
 			prepared.arg_delta(args.get());
+			prepared.require_approvals(approvals);
 			prepared.commit(args);
 			self.events.publish(KernelEvent::ToolReady {
 				call_id: unsettled.call_id,
@@ -2381,6 +2426,8 @@ impl<C: Inference> Kernel<C> {
 				reasoning: Setting::Unset,
 				verbosity: Setting::Unset,
 				cache_retention: Setting::Unset,
+				cache_limit: Default::default(),
+				cache_scope: Default::default(),
 				service_tier: Setting::Unset,
 				sampling: Sampling::default(),
 				max_output_tokens: None,
@@ -3056,43 +3103,18 @@ impl<C: Inference> Kernel<C> {
 							prepared.arg_delta(args.get());
 						}
 						let denied_args = args.clone();
-						let session_id = session
-							.journal_path()
-							.file_stem()
-							.and_then(|value| value.to_str())
-							.map_or_else(|| Str::new_static("session"), Str::new);
-						let turn_id = current_turn(session).map_or_else(
-							|_| Str::new_static("turn"),
-							|handle| Str::new(handle.to_string()),
-						);
-						let (identity, args, approvals) = match Self::gate_tool_call(
-							self.lifecycle_hooks.clone(),
-							Arc::clone(self.dispatcher.registry()),
-							&session_id,
-							&turn_id,
-							&identity,
-							&call_id,
-							args,
-						)
-						.await
-						{
-							ToolGate::Allow { identity, args, approvals } => {
-								// A hook that retargets or rewrites the call is held
-								// to the same roster as the model.
-								let rewritten = prepared.identity().name != identity.name
-									|| args.get() != denied_args.get();
-								if rewritten
-									&& let Err(denial) = self
-										.dispatcher
-										.check_roster_raw(identity.name.as_str(), &args)
-								{
-									session.call_ready(entry, args.clone())?;
-									prepared.commit(args);
-									self.dispatcher.deny_prepared(session, prepared, &denial)?;
-									self.apply_live_components(session)?;
-									continue;
-								}
-								(identity, args, approvals)
+						let gated = self
+							.call_gate(session)
+							.judge(turn_cancel, control, &identity, &call_id, args)
+							.await;
+						let (identity, args, approvals) = match gated {
+							ToolGate::Allow { identity, args, approvals } => (identity, args, approvals),
+							ToolGate::Restricted { args, denial } => {
+								session.call_ready(entry, args.clone())?;
+								prepared.commit(args);
+								self.dispatcher.deny_prepared(session, prepared, &denial)?;
+								self.apply_live_components(session)?;
+								continue;
 							},
 							ToolGate::Deny(reason) => {
 								session.call_ready(entry, denied_args.clone())?;
@@ -3226,12 +3248,15 @@ impl<C: Inference> Kernel<C> {
 								}),
 							)?;
 						}
-						session.receipt(receipt_facts(
-							&usage,
-							cost_nano_usd(&completion),
-							request_started,
-							first_token,
-							&completion.receipt.recoveries,
+						session.receipt(cache_telemetry(
+							receipt_facts(
+								&usage,
+								cost_nano_usd(&completion),
+								request_started,
+								first_token,
+								&completion.receipt.recoveries,
+							),
+							&completion.receipt,
 						))?;
 						self.apply_live_components(session)?;
 						completed = true;
@@ -3511,77 +3536,21 @@ impl<C: Inference> Kernel<C> {
 		})
 	}
 
-	async fn gate_tool_call(
-		hooks: Option<crate::LifecycleHooks>,
-		registry: Arc<Registry>,
-		session_id: &Str,
-		turn_id: &Str,
-		identity: &ToolIdentity,
-		call_id: &Str,
-		args: Box<RawValue>,
-	) -> ToolGate {
-		let Some(hooks) = hooks else {
-			return ToolGate::Allow { identity: identity.clone(), args, approvals: Vec::new() };
-		};
-		let Ok(args_value) = serde_json::from_str::<serde_json::Value>(args.get()) else {
-			return ToolGate::Deny(Str::new_static("tool-call arguments are not valid JSON"));
-		};
-		let rev = format!("{}@{}", identity.rev.family, identity.rev.n);
-		let target = serde_json::json!({
-			"kind": "core",
-			"name": identity.name,
-			"rev": rev,
-			"args": args_value.clone(),
-		});
-		let payload = serde_json::json!({
-			"call_id": call_id,
-			"invocation_id": call_id,
-			"target": target.clone(),
-			"kind": "core",
-			"args": args_value,
-			"raw_args": {
-				"$bytes": omp_core::base64::encode(args.get().as_bytes()).into_string(),
-			},
-			"repaired": false,
-			"turn_id": turn_id,
-			"session_id": session_id,
-			"cwd": ".",
-			"origin": "model",
-			"batch": [{"call_id": call_id, "target": target}],
-			"deadline": serde_json::Value::Null,
-			"bash": serde_json::Value::Null,
-		});
-		let admission = match hooks
-			.evaluate(HookEventId::HookEventToolCall, payload)
-			.await
-		{
-			Ok(admission) => admission,
-			Err(crate::LifecycleHookError::Denied { reason, .. }) => return ToolGate::Deny(reason),
-			Err(error) => {
-				tracing::warn!(?error, "tool-call lifecycle hook failed");
-				return ToolGate::Deny(Str::new_static("tool-call lifecycle hook failed"));
-			},
-		};
-		let transformed = admission.payload;
-		let Some(name) = transformed
-			.get("target")
-			.and_then(|target| target.get("name"))
-			.and_then(serde_json::Value::as_str)
-		else {
-			return ToolGate::Deny(Str::new_static("tool-call hook removed the target name"));
-		};
-		let Some(identity) = registry.resolved_identity(name) else {
-			return ToolGate::Deny(Str::new_static("tool-call hook selected an unknown target"));
-		};
-		let Some(args) = transformed.get("args") else {
-			return ToolGate::Deny(Str::new_static("tool-call hook removed canonical arguments"));
-		};
-		match serde_json::value::to_raw_value(args) {
-			Ok(args) => ToolGate::Allow { identity, args, approvals: admission.approvals },
-			Err(error) => {
-				tracing::warn!(?error, "tool-call hook returned malformed arguments");
-				ToolGate::Deny(Str::new_static("tool-call hook returned malformed arguments"))
-			},
+	/// What [`CallGate::judge`] needs, taken so that no await holds the kernel
+	/// or the session.
+	fn call_gate(&self, session: &Session) -> CallGate {
+		CallGate {
+			hooks:        self.lifecycle_hooks.clone(),
+			registry:     Arc::clone(self.dispatcher.registry()),
+			restrictions: self.dispatcher.restrictions().cloned(),
+			session_id:   session
+				.journal_path()
+				.file_stem()
+				.and_then(|value| value.to_str())
+				.map_or_else(|| Str::new_static("session"), Str::new),
+			turn_id:      current_turn(session)
+				.map_or_else(|_| Str::new_static("turn"), |handle| Str::new(handle.to_string())),
+			session_end:  self.cancel.session_child(),
 		}
 	}
 
@@ -3651,6 +3620,29 @@ impl<C: Inference> Kernel<C> {
 			.registry()
 			.resolved_identity(action.name.as_str())
 		{
+			let mut args = args;
+			let mut identity = identity;
+			let mut required = Vec::new();
+			// The provider's workflow makes the model's calls: they pass the same
+			// gate, before the call is journaled as the one that runs.
+			let mut refused = None;
+			let mut restricted = None;
+			match self
+				.call_gate(session)
+				.judge(turn_cancel, control, &identity, &call_id, args.clone())
+				.await
+			{
+				ToolGate::Allow { identity: target, args: judged, approvals } => {
+					identity = target;
+					args = judged;
+					required = approvals;
+				},
+				ToolGate::Restricted { args: judged, denial } => {
+					args = judged;
+					restricted = Some(denial);
+				},
+				ToolGate::Deny(reason) => refused = Some(reason),
+			}
 			let entry = session.call(
 				identity.name.clone(),
 				crate::journal_revision(&identity.rev),
@@ -3662,10 +3654,14 @@ impl<C: Inference> Kernel<C> {
 			self.apply_live_components(session)?;
 			let cancellation =
 				tool_cancellation(self.dispatcher.registry(), identity.name.as_str(), turn_cancel)?;
-			let roster = self
-				.dispatcher
-				.check_roster_raw(identity.name.as_str(), &args);
-			if let Err(denial) = roster {
+			// A kernel without hooks has only this check.
+			let denial = restricted.or_else(|| {
+				self
+					.dispatcher
+					.check_roster_raw(identity.name.as_str(), &args)
+					.err()
+			});
+			if let Some(denial) = denial {
 				// A provider workflow cannot reach a tool the model may not call.
 				let prepared =
 					self
@@ -3677,11 +3673,25 @@ impl<C: Inference> Kernel<C> {
 				return submit_workflow_response(&self.events, action, stream_control, error, true)
 					.await;
 			}
+			if let Some(reason) = refused {
+				let prepared =
+					self
+						.dispatcher
+						.prepare_refused(identity, call_id.clone(), entry, cancellation);
+				let error = serde_json::json!({ "error": reason }).to_string();
+				self
+					.dispatcher
+					.abort_prepared(session, prepared, Abort::Skipped { reason })?;
+				self.apply_live_components(session)?;
+				return submit_workflow_response(&self.events, action, stream_control, error, true)
+					.await;
+			}
 			let mut prepared =
 				self
 					.dispatcher
 					.prepare(identity, call_id.clone(), entry, cancellation)?;
 			prepared.arg_delta(args.get());
+			prepared.require_approvals(required);
 			prepared.commit(args);
 			let call_control = CallControl::new(
 				self.mailbox_rx.clone(),
@@ -4761,8 +4771,101 @@ fn session_usage_json(session: &Session, turn: Handle) -> serde_json::Value {
 	})
 }
 
+/// The roster of the request that made the model's calls; `None` in a kernel
+/// that restricts no tool.
+struct RequestRoster(Option<Arc<ToolRestrictions>>);
+
+impl crate::CallRules<RosterDenial> for RequestRoster {
+	fn check(&self, tool: &str, args: &serde_json::Value) -> Result<(), RosterDenial> {
+		self
+			.0
+			.as_deref()
+			.map_or(Ok(()), |roster| roster.check_call(tool, args))
+	}
+}
+
+/// Asks [`crate::LifecycleHooks::authorize_call`] about the model's calls.
+struct CallGate {
+	hooks:        Option<crate::LifecycleHooks>,
+	registry:     Arc<Registry>,
+	restrictions: Option<Arc<ToolRestrictions>>,
+	session_id:   Str,
+	turn_id:      Str,
+	session_end:  CancellationToken,
+}
+
+impl CallGate {
+	/// Judges one call. A cancelled turn drops its hooks: their end is no
+	/// failure of the hook.
+	async fn judge(
+		self,
+		turn_cancel: &crate::TurnCancellation,
+		control: &RunControl,
+		identity: &ToolIdentity,
+		call_id: &Str,
+		args: Box<RawValue>,
+	) -> ToolGate {
+		let Some(hooks) = self.hooks else {
+			return ToolGate::Allow { identity: identity.clone(), args, approvals: Vec::new() };
+		};
+		let Ok(value) = serde_json::from_str::<serde_json::Value>(args.get()) else {
+			return ToolGate::Deny(Str::new_static("tool-call arguments are not valid JSON"));
+		};
+		let rules = RequestRoster(self.restrictions);
+		let call = crate::CallRequest {
+			origin:     crate::CallOrigin::Model,
+			session_id: self.session_id.as_str(),
+			turn_id:    self.turn_id.as_str(),
+			call_id:    call_id.as_str(),
+			kind:       omp_contract::TargetKind::Core,
+			identity:   identity.clone(),
+			args:       value,
+			raw_args:   Some(args.get()),
+		};
+		let decision = tokio::select! {
+			biased;
+			() = control.cancelled() => {
+				turn_cancel.cancel_turn();
+				return ToolGate::Deny(Str::new_static("the turn was cancelled"));
+			},
+			() = self.session_end.cancelled() => {
+				return ToolGate::Deny(Str::new_static("the turn was cancelled"));
+			},
+			decision = hooks.authorize_call(&self.registry, call, &rules) => decision,
+		};
+		let raw = |args: &serde_json::Value| {
+			serde_json::value::to_raw_value(args).map_err(|error| {
+				tracing::warn!(?error, "tool-call hook returned malformed arguments");
+				ToolGate::Deny(Str::new_static("tool-call hook returned malformed arguments"))
+			})
+		};
+		match decision {
+			Ok(crate::AuthorizedCall { identity, args, approvals }) => match raw(&args) {
+				Ok(args) => ToolGate::Allow { identity, args, approvals },
+				Err(denied) => denied,
+			},
+			Err(crate::CallRefusal::Rules { denial, args }) => match raw(&args) {
+				Ok(args) => ToolGate::Restricted { args, denial },
+				Err(denied) => denied,
+			},
+			Err(crate::CallRefusal::Hook(reason) | crate::CallRefusal::Arguments(reason)) => {
+				ToolGate::Deny(reason)
+			},
+		}
+	}
+}
+
 enum ToolGate {
-	Allow { identity: ToolIdentity, args: Box<RawValue>, approvals: Vec<crate::ApprovalSpec> },
+	Allow {
+		identity:  ToolIdentity,
+		args:      Box<RawValue>,
+		approvals: Vec<crate::ApprovalSpec>,
+	},
+	/// The roster refuses these arguments.
+	Restricted {
+		args:   Box<RawValue>,
+		denial: RosterDenial,
+	},
 	Deny(Str),
 }
 
@@ -5402,12 +5505,40 @@ fn receipt_facts(
 		cost_nano_usd,
 		cache_read: usage.cache_read_tokens,
 		cache_write: usage.cache_write_tokens,
+		cache_write_1h: usage.cache_write_1h_tokens,
+		cache_state: None,
+		cache_key_sent: false,
+		cache_omissions: Vec::new(),
 		ttft_ms: first_token.map(|at| millis(at.duration_since(request_started))),
 		duration_ms: Some(millis(request_started.elapsed())),
 		premium_requests_millionths: usage.premium_requests_millionths,
 		identity: None,
 		recoveries: recoveries.iter().map(journal_recovery).collect(),
 	}
+}
+
+/// Copies the prompt-cache telemetry of one settled execution into its turn
+/// receipt (ADR 0084 R7, R8): the codec's report of the cache fields it sent,
+/// and the reason id of every `chat.prompt_cache` record among the receipt
+/// adjustments, in receipt order. `omp_ai` owns the records and names the
+/// reason of each, a substitution included.
+pub(crate) fn cache_telemetry(mut facts: TurnReceipt, execution: &ExecutionReceipt) -> TurnReceipt {
+	if let Some(report) = execution.prompt_cache {
+		facts.cache_state = Some(if report.sent {
+			CacheState::On
+		} else {
+			CacheState::Off
+		});
+		facts.cache_key_sent = report.key_sent;
+	}
+	facts.cache_omissions = execution
+		.adjustments
+		.iter()
+		.filter_map(|adjustment| {
+			omp_ai::prompt_cache_omission_reason(adjustment).map(|reason| reason.0)
+		})
+		.collect();
+	facts
 }
 
 pub(crate) fn journal_recovery(recovery: &RecoveryRecord) -> InferenceRecovery {

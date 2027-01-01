@@ -18,7 +18,7 @@ use omp_ai::{
 	AnswerBody, Call, CallMeta, ChatEvent, ChatRequest, ChatStream, ContentPart, ExecutionBudget,
 	Message, NegotiationPolicy, OperationCall, RequestId, Role, Sampling, Setting, Target,
 };
-use omp_core::{FastHashMap, Hash32, SecretString, Str, StrMut, Ulid, sf};
+use omp_core::{FastHashMap, Hash32, SecretString, Str, StrMut, Ulid, process_files, sf};
 use omp_dom::{Op, PropKey, Txn, Value};
 use omp_envd::fetch_host::{FetchHostNamer, NETWORK_APPROVAL_KIND, NamedFetches};
 use omp_ext::workspace_trust::WorkspaceTrust;
@@ -151,6 +151,21 @@ pub struct KernelOptions {
 	pub sessions_dir:       Option<PathBuf>,
 	/// Create the journal in the system temporary directory.
 	pub ephemeral:          bool,
+	/// Start no program outside omp's sandbox and change no file that the
+	/// sandbox protects: a private environment without MCP, language and debug
+	/// servers, direnv, and every tool that gets past the sandbox
+	/// (`omp_tools::roster::SelectedRoster::confined`).
+	pub confined:           bool,
+	/// Send no request for a tool from the omp process: no web, forge or SSH
+	/// access and no extension egress
+	/// (`omp_tools::roster::SelectedRoster::offline`). Inference still works.
+	pub offline:            bool,
+	/// Write nothing of what happens in this session, or in a session of its
+	/// subagents, to a journal or a blob store.
+	pub withheld:           bool,
+	/// What the user granted this one session beyond the sandbox settings. It
+	/// needs [`Self::confined`].
+	pub sandbox_grant:      omp_envd::exec_settings::SandboxGrant,
 	/// Disable every project tool while retaining normal inference discovery.
 	pub no_tools:           bool,
 	/// Restrict the registry to these validated stable tool names.
@@ -369,12 +384,23 @@ impl ProductionInference {
 			.model(&self.model)
 			.map(|spec| spec.service_tier_family)
 			.unwrap_or_default();
-		omp_ai::settings::InferenceSettings::from_con(&self.con).apply_chat_request(
-			request,
-			tier_family,
-			None,
-		);
+		apply_pre_route_settings(&self.con, request, tier_family);
 	}
+}
+
+/// The inference settings pass before routing. It reads the live `con`, so a
+/// session value set after the stack's settings snapshot was built rides the
+/// request to the pass after routing (ADR 0084 R1).
+fn apply_pre_route_settings(
+	con: &omp_con::Ctx,
+	request: &mut ChatRequest,
+	tier_family: omp_catalog::ProviderFamily,
+) {
+	omp_ai::settings::InferenceSettings::from_con(con).apply_chat_request(
+		request,
+		tier_family,
+		None,
+	);
 }
 
 /// Resolves `ai_model` against `catalog`: an exact key or alias, else a role
@@ -2040,6 +2066,8 @@ impl SpeechRewriteClient {
 			reasoning:         Setting::Unset,
 			verbosity:         Setting::Unset,
 			cache_retention:   Setting::Unset,
+			cache_limit:       Default::default(),
+			cache_scope:       Default::default(),
 			service_tier:      Setting::Unset,
 			sampling:          Sampling::default(),
 			max_output_tokens: Some(1_536),
@@ -2645,6 +2673,9 @@ pub async fn compose_kernel(
 		.sessions
 		.clone()
 		.unwrap_or_else(|| Arc::new(crate::sessions::SessionRegistry::new()));
+	if options.withheld {
+		live_sessions.withhold();
+	}
 	// The workspace's trust decision gates every project-sourced input this
 	// composition loads; a child composition inherits its parent's.
 	let workspace_trust = options.workspace_trust.decide(data_dir, &project_root);
@@ -2732,6 +2763,10 @@ pub async fn compose_kernel(
 		for diagnostic in &plugins.diagnostics {
 			tracing::debug!(error = %diagnostic, "installed plugin diagnostic");
 		}
+		// A run without a launching host is a launch of its own (ADW, cleanse).
+		if let Some(migration) = crate::plugin_commands::HookMigration::pending(&plugins) {
+			migration.announce(data_dir, &mut std::io::stderr().lock());
+		}
 		Arc::new(plugins)
 	};
 	let skills = match &options.discovered_skills {
@@ -2763,8 +2798,15 @@ pub async fn compose_kernel(
 	));
 	let inference_bridge =
 		tools_enabled.then(|| Arc::new(crate::bridges::InferenceBridge::default()));
-	let roster = omp_tools::roster::SelectedRoster::production();
-	let bridges = if tools_enabled {
+	let mut roster = if options.confined {
+		omp_tools::roster::SelectedRoster::confined()
+	} else {
+		omp_tools::roster::SelectedRoster::production()
+	};
+	if options.offline {
+		roster = roster.offline();
+	}
+	let mut bridges = if tools_enabled {
 		omp_envd::RegistryBridges {
 			command_credentials: Some(Arc::new(crate::bridges::CommandCredentials)),
 			search: inference_bridge
@@ -2806,6 +2848,7 @@ pub async fn compose_kernel(
 			..omp_envd::RegistryBridges::default()
 		}
 	};
+	bridges.sandbox_grant.clone_from(&options.sandbox_grant);
 
 	// Control grants come only from the operator's grant records, which native
 	// admission has already applied to the native specs; the specs the caller
@@ -2901,6 +2944,9 @@ pub async fn compose_kernel(
 	)
 	.await?;
 	let admission_gate = environment.admission_gate();
+	for extension in &native_extensions.unadmitted {
+		extension.close(&admission_gate);
+	}
 	let hub_environment = environment.client().clone();
 	let mut component_registry = ComponentRegistry::standard();
 	let mut director_registry = DirectorRegistry::standard();
@@ -2909,7 +2955,7 @@ pub async fn compose_kernel(
 	let live_python_components = python_components.clone();
 	let _installed = extension_registrar.install(&mut director_registry, &mut component_registry);
 
-	let remote_build = if tools_enabled {
+	let remote_build = if tools_enabled && !options.confined {
 		crate::remote_build::enabled(&ctx)
 	} else {
 		None
@@ -3366,6 +3412,7 @@ pub async fn compose_kernel(
 				subagent:        options.parent_session.is_some(),
 				agent:           options.agent.clone(),
 				shutdown_budget: Some(omp_agent::SESSION_SHUTDOWN_BUDGET),
+				hook_depth:      crate::plugin_hooks::inherited_hook_depth(),
 				idle_prompt:     crate::plugin_hooks::SV_PLUGIN_HOOK_IDLE_PROMPT
 					.get(&ctx)
 					.to_std(),
@@ -3431,6 +3478,7 @@ pub async fn compose_kernel(
 				Arc::clone(kernel.tool_registry()),
 				eval.clone(),
 				workspace_trust.clone(),
+				omp_agent::LifecycleHooks::new(Arc::clone(&admission_gate)),
 			)
 			.with_shared_auth(published_auth.clone())
 			.with_shared_gateway(child_gateway.clone()),
@@ -3448,7 +3496,14 @@ pub async fn compose_kernel(
 		));
 		let parent = Arc::new(crate::evalgate_host::EvalgateParentHost::new(
 			crate::subagent::workpool_scheduler::WorkpoolParentHost::new(
-				crate::subagent::workpool_scheduler::WorkpoolSessionHost::new(project_root.clone()),
+				crate::subagent::workpool_scheduler::WorkpoolSessionHost::new(
+					project_root.clone(),
+					crate::subagent::workpool_scheduler::NestedCallAuthority::new(
+						omp_agent::LifecycleHooks::new(Arc::clone(&admission_gate)),
+						Arc::clone(kernel.tool_registry()),
+						id.clone(),
+					),
+				),
 				scheduler,
 			),
 			crate::evalgate_host::EvalgateEnv::new(
@@ -3509,13 +3564,19 @@ pub async fn compose_kernel(
 		if let Some(mutator) = probe_mutator {
 			task_tool = task_tool.with_completion_probe(mutator);
 		}
-		kernel = kernel.with_session_tool(Arc::new(task_tool));
+		// A child session would have every tool again.
+		if !options.confined {
+			kernel = kernel.with_session_tool(Arc::new(task_tool));
+		}
 		kernel = kernel.with_session_tool(Arc::new(crate::subagent::hub::HubSessionTool::new(
 			hub_environment,
 			project_root.clone(),
 			name,
 			Arc::clone(&ctx),
 		)));
+	}
+	if live_sessions.is_withheld() {
+		session.withhold_everything();
 	}
 	Ok((kernel, session, prompt))
 }
@@ -4210,9 +4271,12 @@ fn select_journal_path(
 	if !ephemeral {
 		return Ok(sessions_dir.join(format!("{}.oms", Ulid::generate())));
 	}
+	let mut builder = fs::DirBuilder::new();
+	#[cfg(unix)]
+	std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
 	loop {
 		let root = std::env::temp_dir().join(format!("omp-session-{}", Ulid::generate()));
-		match fs::create_dir(&root) {
+		match builder.create(&root) {
 			Ok(()) => return Ok(root.join("session.oms")),
 			Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {},
 			Err(error) => return Err(error.into()),
@@ -4227,7 +4291,7 @@ fn session_local_tree(journal: &Path) -> Option<PathBuf> {
 
 fn copy_private_file(source: &Path, destination: &Path) -> std::io::Result<()> {
 	let result = (|| {
-		let mut source = fs::File::open(source)?;
+		let mut source = process_files::open_file(source)?;
 		let mut destination = fs::OpenOptions::new()
 			.write(true)
 			.create_new(true)
@@ -4454,7 +4518,7 @@ mod tests {
 
 	use super::{
 		EphemeralJournal, HeadlessError, KernelOptions, PinnedRoutes, PromptOverrides,
-		apply_model_override, convar_reasoning, install_prompt_facts,
+		apply_model_override, apply_pre_route_settings, convar_reasoning, install_prompt_facts,
 		install_workpool_yield_contract, install_yield_contract, isolated_call_model,
 		isolated_call_reasoning, isolated_chat, remember_terminal_session, replicate_outcome_blob,
 		replicate_verdict_parts, retarget, route_facts, select_journal_path, session_local_tree,
@@ -5441,6 +5505,8 @@ mod tests {
 			reasoning:         convar_reasoning(catalog, key, thinking),
 			verbosity:         Setting::Unset,
 			cache_retention:   Setting::Unset,
+			cache_limit:       Default::default(),
+			cache_scope:       Default::default(),
 			service_tier:      Setting::Unset,
 			sampling:          Sampling::default(),
 			max_output_tokens: None,
@@ -6324,6 +6390,8 @@ mod tests {
 			reasoning,
 			verbosity: Setting::Unset,
 			cache_retention: Setting::Unset,
+			cache_limit: Default::default(),
+			cache_scope: Default::default(),
 			service_tier: Setting::Unset,
 			sampling: Sampling::default(),
 			max_output_tokens: Some(16),
@@ -6332,6 +6400,83 @@ mod tests {
 			negotiation: NegotiationPolicy::default(),
 			forced_call: None,
 		}
+	}
+
+	/// ADR 0084 R1: the stack's settings snapshot is built before the session
+	/// value is set. The pass before routing reads the live `con` and carries
+	/// the value on the request, so the pass after routing applies it over the
+	/// snapshot's model key and global value.
+	#[test]
+	fn cache_session_value_set_after_stack_build_reaches_post_route_pass() {
+		use omp_ai::{
+			CacheRetention, CacheScopeLevel,
+			settings::{AI_CACHE_RETENTION_SCOPED, CacheRoute},
+		};
+		use omp_catalog::settings::CacheRetentionSetting;
+
+		let con = omp_con::Ctx::new();
+		con.run("ai_cache_retention short").expect("global value");
+		AI_CACHE_RETENTION_SCOPED
+			.set(
+				&con,
+				omp_con::Kv(vec![(
+					Str::new_static("anthropic/claude-cache"),
+					omp_con::Value::Str(Str::new_static("short")),
+				)]),
+			)
+			.expect("model key");
+		let snapshot = crate::registry::inference_settings(&con, None);
+		con.run("ai_cache_retention_session long")
+			.expect("session value set after the stack is built");
+		let provider = omp_catalog::ProviderId::from("anthropic");
+		let model = ModelKey::from("anthropic/claude-cache");
+		let route = CacheRoute { provider: &provider, model: Some(&*model) };
+
+		let mut request = isolated_request(Setting::Unset);
+		apply_pre_route_settings(&con, &mut request, omp_catalog::ProviderFamily::Other);
+		assert_eq!(request.cache_scope.session, Some(CacheRetentionSetting::Long));
+		snapshot.apply_routed_chat_request(
+			&mut request,
+			omp_catalog::ProviderFamily::Other,
+			Some("anthropic"),
+			Some(route),
+		);
+		assert!(
+			matches!(request.cache_retention, Setting::Prefer(CacheRetention::Long)),
+			"{:?}",
+			request.cache_retention
+		);
+		assert_eq!(request.cache_scope.source, Some(CacheScopeLevel::Session));
+
+		// The snapshot alone does not hold the session value: without the pass
+		// before routing, its model key applies.
+		let mut unmarked = isolated_request(Setting::Unset);
+		snapshot.apply_routed_chat_request(
+			&mut unmarked,
+			omp_catalog::ProviderFamily::Other,
+			Some("anthropic"),
+			Some(route),
+		);
+		assert!(matches!(unmarked.cache_retention, Setting::Prefer(CacheRetention::Short)));
+		assert_eq!(unmarked.cache_scope.source, Some(CacheScopeLevel::Model));
+
+		// A global value changed after the stack is built still applies after
+		// routing when no key matches, as it did before scopes existed.
+		con.run("ai_cache_retention_session inherit")
+			.expect("session value cleared");
+		con.run("ai_cache_retention long")
+			.expect("global value changed after the stack is built");
+		let other = ModelKey::from("anthropic/claude-other");
+		let mut global = isolated_request(Setting::Unset);
+		apply_pre_route_settings(&con, &mut global, omp_catalog::ProviderFamily::Other);
+		snapshot.apply_routed_chat_request(
+			&mut global,
+			omp_catalog::ProviderFamily::Other,
+			Some("anthropic"),
+			Some(CacheRoute { provider: &provider, model: Some(&*other) }),
+		);
+		assert!(matches!(global.cache_retention, Setting::Prefer(CacheRetention::Long)));
+		assert_eq!(global.cache_scope.source, Some(CacheScopeLevel::Global));
 	}
 
 	/// Routes pinned to gpt-5, whose judge model has one route that answers
@@ -6460,6 +6605,287 @@ mod tests {
 			live,
 			"a completed judge call left the client on the judge model"
 		);
+	}
+
+	/// The kernel's inference seam over the one scripted route: a request goes
+	/// through the production client and its layers to the fake provider.
+	struct ScriptedRoutes(PinnedRoutes);
+
+	impl omp_agent::Inference for ScriptedRoutes {
+		fn chat(
+			&mut self,
+			request: ChatRequest,
+		) -> impl std::future::Future<Output = Result<omp_ai::ChatStream, omp_ai::Error>> + Send {
+			self.0.client_mut().execute(request)
+		}
+	}
+
+	/// ADR 0084 R7, R8: a kernel turn journals the codec's cache report and the
+	/// reason id of every prompt-cache record on the execution receipt, in
+	/// receipt order. A substitution maps to its reason, a record of another
+	/// feature is not copied, and the key is journaled as a flag.
+	#[tokio::test]
+	async fn driver_copies_cache_adjustments_into_cache_omissions() {
+		use omp_ai::{
+			Adjustment, BlockKind, ChatEvent, Completion, ExecutionReceipt, FeatureId, FinishReason,
+			PromptCacheReport, ProviderId, ResponseMeta, RouteId, Usage,
+		};
+		use omp_journal::data::{CacheState, TurnReceipt};
+
+		let dropped = |feature: &'static str, reason: &'static str| Adjustment::Dropped {
+			feature: FeatureId::new_static(feature),
+			reason:  ReasonId::new_static(reason),
+		};
+		let substituted = |from: &'static str, to: &'static str| Adjustment::Substituted {
+			feature: FeatureId::new_static("chat.prompt_cache"),
+			from:    Str::new_static(from),
+			to:      Str::new_static(to),
+		};
+		let usage = Usage {
+			input_tokens: 100,
+			output_tokens: 7,
+			cache_read_tokens: 40,
+			cache_write_tokens: 900,
+			cache_write_1h_tokens: 400,
+			..Usage::default()
+		};
+		let receipt = ExecutionReceipt {
+			adjustments: vec![
+				dropped("chat.prompt_cache", "prompt_cache.budget_exceeded"),
+				dropped("chat.tool.strict", "catalog.strict-schema-unsupported"),
+				substituted("1h", "5m"),
+				dropped("chat.prompt_cache", "prompt_cache.long_retention_unsupported"),
+				substituted("30m", "5m"),
+			],
+			prompt_cache: Some(PromptCacheReport { sent: true, key_sent: true }),
+			usage,
+			..ExecutionReceipt::default()
+		};
+		let script = FakeScript::chat(vec![
+			Ok(ChatEvent::Started(ResponseMeta {
+				request_id:          RequestId::from("scripted-request"),
+				provider:            ProviderId::from("scripted"),
+				route:               RouteId::from("scripted/test"),
+				model:               None,
+				provider_request_id: None,
+				created_at:          std::time::SystemTime::UNIX_EPOCH,
+			})),
+			Ok(ChatEvent::BlockStarted { index: 0, kind: BlockKind::Text }),
+			Ok(ChatEvent::TextDelta { index: 0, text: Str::new_static("pong") }),
+			Ok(ChatEvent::Completed(Completion {
+				reason: FinishReason::Stop,
+				blocks: 1,
+				usage,
+				receipt: receipt.clone().into(),
+			})),
+		])
+		.receipt(receipt);
+		let (mut routes, judge, _live) = isolated_fixture(script);
+		routes.client_mut().set_call_meta(judge);
+
+		let directory = tempfile::tempdir().expect("temporary directory");
+		let journal_path = directory.path().join("cache.oms");
+		let mut kernel = omp_agent::Kernel::new(
+			ScriptedRoutes(routes),
+			Arc::new(omp_tool::Registry::new()),
+			omp_agent::DispatchPolicy::new(
+				omp_journal::blob::BlobStore::open(directory.path().join("blobs"))
+					.expect("blob store opens"),
+			),
+			omp_agent::StaticPrompt(Str::new_static("test system")),
+		);
+		let mut session =
+			omp_session::Session::create(&journal_path, omp_session::ComponentRegistry::standard())
+				.expect("session creates");
+		kernel
+			.run_turn(
+				&mut session,
+				omp_agent::TurnInput { text: Str::new_static("ping"), attachments: Vec::new() },
+				omp_agent::RunControl::default(),
+			)
+			.await
+			.expect("turn completes");
+		drop(session);
+
+		let receipts: Vec<TurnReceipt> = omp_journal::Journal::scan(&journal_path)
+			.expect("journal scans")
+			.iter()
+			.filter(|entry| entry.kind.name.as_str() == omp_journal::kind::TURN_RECEIPT)
+			.map(|entry| serde_json::from_str(entry.data.as_str()).expect("turn receipt decodes"))
+			.collect();
+		let [journaled] = receipts.as_slice() else {
+			panic!("one turn receipt is journaled, got {receipts:?}");
+		};
+		assert_eq!(
+			journaled
+				.cache_omissions
+				.iter()
+				.map(Str::as_str)
+				.collect::<Vec<_>>(),
+			[
+				"prompt_cache.budget_exceeded",
+				"prompt_cache.retention_ceiling",
+				"prompt_cache.long_retention_unsupported",
+				"prompt_cache.ttl_unsupported",
+			]
+		);
+		assert_eq!(journaled.cache_state, Some(CacheState::On));
+		assert!(journaled.cache_key_sent);
+		assert_eq!(
+			(journaled.cache_read, journaled.cache_write, journaled.cache_write_1h),
+			(40, 900, 400)
+		);
+	}
+
+	/// ADR 0084 S5: a real Responses encode reports whether a cache key was
+	/// sent. The driver journals that flag and never the key.
+	#[tokio::test]
+	async fn codec_key_sent_reaches_the_journal_without_the_key() {
+		use omp_ai::{
+			OperationCall,
+			body::BodySource,
+			codec::Codec,
+			receipt::{ExecutionReceipt, PromptCacheReport},
+		};
+
+		const SECRET: &str = "s5-secret-cache-key";
+
+		let report_for = |key: Option<&str>| -> PromptCacheReport {
+			let catalog = Catalog::embedded();
+			let spec = catalog
+				.model(ModelKey::from_ref(GPT5))
+				.expect("embedded gpt-5");
+			let route = spec
+				.routes
+				.iter()
+				.filter_map(|route| catalog.route(route))
+				.find(|route| route.codec.as_str() == "openai-responses")
+				.expect("gpt-5 Responses route")
+				.clone();
+			let wire_model = spec
+				.wire_ids
+				.iter()
+				.find(|(candidate, _)| candidate == &route.id)
+				.expect("gpt-5 wire id")
+				.1
+				.clone();
+			let target = WireTarget {
+				route: route.id.clone(),
+				codec: route.codec.clone(),
+				endpoint: route.endpoint.clone(),
+				wire_model,
+			};
+			let policy = catalog
+				.wire_policy(&spec.wire_policy)
+				.expect("gpt-5 wire policy");
+			let affinity = CallAffinity { prompt_cache: key.map(Str::new), ..CallAffinity::none() };
+			let request_id = RequestId::new("s5-codec-key");
+			let context = EncodeContext {
+				request_id: &request_id,
+				route: &route,
+				target: Some(&target),
+				policy,
+				affinity: &affinity,
+				..EncodeContext::default()
+			};
+			let encoded = OpenAiResponsesCodec::new(OpenAiResponsesOptions::default())
+				.encode(&context, &OperationCall::Chat(Arc::new(isolated_request(Setting::Unset))))
+				.expect("Responses request encodes");
+			let BodySource::Bytes(body) = &encoded.body else {
+				panic!("Responses body must be bytes");
+			};
+			let body = std::str::from_utf8(body).expect("body is utf-8");
+			let report = encoded
+				.prompt_cache
+				.expect("Responses reports cache fields");
+			match key {
+				Some(secret) => {
+					assert!(
+						body.contains(secret),
+						"the codec must send the key this test checks is absent from the journal"
+					);
+					assert!(report.key_sent);
+				},
+				None => {
+					assert!(!body.contains(SECRET));
+					assert!(!report.key_sent);
+				},
+			}
+			report
+		};
+
+		let journal = |report: PromptCacheReport| async move {
+			let receipt =
+				ExecutionReceipt { prompt_cache: Some(report), ..ExecutionReceipt::default() };
+			let usage = omp_ai::Usage::default();
+			let script = FakeScript::chat(vec![
+				Ok(omp_ai::ChatEvent::Started(omp_ai::ResponseMeta {
+					request_id:          RequestId::from("s5-codec-key"),
+					provider:            omp_ai::ProviderId::from("scripted"),
+					route:               omp_ai::RouteId::from("scripted/test"),
+					model:               None,
+					provider_request_id: None,
+					created_at:          std::time::SystemTime::UNIX_EPOCH,
+				})),
+				Ok(omp_ai::ChatEvent::BlockStarted { index: 0, kind: omp_ai::BlockKind::Text }),
+				Ok(omp_ai::ChatEvent::TextDelta { index: 0, text: Str::new_static("pong") }),
+				Ok(omp_ai::ChatEvent::Completed(omp_ai::Completion {
+					reason: omp_ai::FinishReason::Stop,
+					blocks: 1,
+					usage,
+					receipt: receipt.clone().into(),
+				})),
+			])
+			.receipt(receipt);
+			let (mut routes, judge, _live) = isolated_fixture(script);
+			routes.client_mut().set_call_meta(judge);
+			let directory = tempfile::tempdir().expect("temporary directory");
+			let journal_path = directory.path().join("cache.oms");
+			let mut kernel = omp_agent::Kernel::new(
+				ScriptedRoutes(routes),
+				Arc::new(omp_tool::Registry::new()),
+				omp_agent::DispatchPolicy::new(
+					omp_journal::blob::BlobStore::open(directory.path().join("blobs"))
+						.expect("blob store opens"),
+				),
+				omp_agent::StaticPrompt(Str::new_static("test system")),
+			);
+			let mut session =
+				omp_session::Session::create(&journal_path, omp_session::ComponentRegistry::standard())
+					.expect("session creates");
+			kernel
+				.run_turn(
+					&mut session,
+					omp_agent::TurnInput {
+						text:        Str::new_static("ping"),
+						attachments: Vec::new(),
+					},
+					omp_agent::RunControl::default(),
+				)
+				.await
+				.expect("turn completes");
+			drop(session);
+			let text = std::fs::read_to_string(&journal_path).expect("journal reads");
+			let receipts: Vec<omp_journal::data::TurnReceipt> =
+				omp_journal::Journal::scan(&journal_path)
+					.expect("journal scans")
+					.iter()
+					.filter(|entry| entry.kind.name.as_str() == omp_journal::kind::TURN_RECEIPT)
+					.map(|entry| {
+						serde_json::from_str(entry.data.as_str()).expect("turn receipt decodes")
+					})
+					.collect();
+			let [journaled] = receipts.as_slice() else {
+				panic!("one turn receipt is journaled, got {receipts:?}");
+			};
+			(journaled.cache_key_sent, text)
+		};
+
+		let (sent, leaked) = journal(report_for(Some(SECRET))).await;
+		assert!(sent);
+		assert!(!leaked.contains(SECRET), "the journal must not store the cache key");
+		let (absent, _) = journal(report_for(None)).await;
+		assert!(!absent);
 	}
 
 	/// The reasoning an isolated call to `model` carries after the seam, with

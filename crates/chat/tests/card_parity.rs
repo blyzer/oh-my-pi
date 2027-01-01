@@ -1295,6 +1295,10 @@ fn task_card_names_the_dispatched_agent_and_brief_while_the_call_is_live() {
 	assert!(done.contains("finding 3"), "{done}");
 	assert!(!done.contains("finding 4"), "{done}");
 	assert!(done.contains("… 9 more lines"), "{done}");
+	// The gate stores the flat form as a batch of one. The card is the same.
+	let stored = r#"{"context":"","tasks":[{"agent":"scout","name":"AuthLoader","task":"Read the auth flow and report.\nCite lines."}]}"#;
+	let judged = render_done::<omp_tools::task::Payload>("task", stored, payload.clone(), false);
+	assert_eq!(judged, done);
 	let expanded = render_done::<omp_tools::task::Payload>("task", args, payload, true);
 	assert!(expanded.contains("finding 10"), "{expanded}");
 	assert!(!expanded.contains("finding 11"), "{expanded}");

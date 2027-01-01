@@ -19,7 +19,10 @@ use omp_ext::workspace_trust::WorkspaceTrust;
 use serde::{Deserialize, Serialize};
 use url::Url;
 
-use crate::docserver::{Error, RangeKind, Result, error::InvalidContentReason};
+use crate::{
+	docserver::{Error, RangeKind, Result, error::InvalidContentReason},
+	write_boundary::SharedBoundary,
+};
 
 const DEFAULT_REVISION_CAPACITY: usize = 64;
 const DEFAULT_MAX_DOCUMENT_BYTES: u64 = 8 * 1024 * 1024;
@@ -568,6 +571,8 @@ pub struct ServerConfig {
 	project_binaries:   bool,
 	workspace_trust:    WorkspaceTrust,
 	protected_writes:   Arc<[PathBuf]>,
+	named_reads:        Arc<[PathBuf]>,
+	write_boundary:     SharedBoundary,
 }
 
 impl fmt::Debug for ServerConfig {
@@ -593,6 +598,7 @@ impl PartialEq for ServerConfig {
 			&& self.project_binaries == other.project_binaries
 			&& self.workspace_trust == other.workspace_trust
 			&& self.protected_writes == other.protected_writes
+			&& self.named_reads == other.named_reads
 	}
 }
 
@@ -705,6 +711,8 @@ impl ServerConfig {
 			project_binaries:   false,
 			workspace_trust:    WorkspaceTrust::Untrusted,
 			protected_writes:   crate::exec_settings::host_protected_write_paths().into(),
+			named_reads:        Arc::default(),
+			write_boundary:     SharedBoundary::default(),
 		})
 	}
 
@@ -732,6 +740,13 @@ impl ServerConfig {
 		self
 	}
 
+	/// What judges every entry this authority opens for a change, once it is
+	/// set. The document host asks the same boundary, but only about a path,
+	/// which can lead elsewhere by the time the entry is opened.
+	pub(crate) fn write_boundary(&self) -> SharedBoundary {
+		Arc::clone(&self.write_boundary)
+	}
+
 	/// Whether server executables may resolve from project-local bins: only
 	/// for a trusted workspace whose user opted in.
 	pub const fn project_binaries(&self) -> bool {
@@ -753,6 +768,18 @@ impl ServerConfig {
 	/// (ADR 0072 D5).
 	pub(crate) fn protected_writes(&self) -> Arc<[PathBuf]> {
 		Arc::clone(&self.protected_writes)
+	}
+
+	/// The paths the command sandbox denies to read by their names, so an entry
+	/// there must not get another one.
+	pub(crate) fn named_reads(&self) -> Arc<[PathBuf]> {
+		Arc::clone(&self.named_reads)
+	}
+
+	/// Sets [`Self::named_reads`].
+	pub(crate) fn with_named_reads(mut self, paths: Vec<PathBuf>) -> Self {
+		self.named_reads = paths.into();
+		self
 	}
 
 	/// Adds `paths` to the protected set; the set only grows. A session adds its

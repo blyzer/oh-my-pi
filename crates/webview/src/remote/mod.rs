@@ -32,7 +32,7 @@ use std::{
 use bytes::Bytes;
 use flume::Receiver;
 use omp_core::{IntoStr, Str, encoding::base64, sf};
-use tokio::runtime;
+use tokio::{process, runtime};
 use zune_jpeg::zune_core::{colorspace::ColorSpace, options::DecoderOptions};
 
 use crate::{
@@ -274,6 +274,16 @@ pub fn resolve_profile(page: &PageOptions) -> Result<ProfileDir> {
 	Ok(ProfileDir::Ephemeral(dir))
 }
 
+/// Start the command for an owned browser process, without the environment
+/// variables that `page` withholds.
+pub fn browser_command(binary: &Path, page: &PageOptions) -> process::Command {
+	let mut command = process::Command::new(binary);
+	for name in &page.withheld_env {
+		command.env_remove(name);
+	}
+	command
+}
+
 /// Encode an HTML document as a `data:` URL — the natural inline-load path
 /// for a protocol-driven engine.
 pub fn data_url(html: &str) -> Str {
@@ -391,7 +401,24 @@ fn decode_png(data: &[u8]) -> Result<Frame> {
 
 #[cfg(test)]
 mod tests {
+	use std::ffi::OsStr;
+
 	use super::*;
+
+	#[test]
+	fn an_owned_browser_loses_only_the_withheld_variables() {
+		let page = PageOptions {
+			withheld_env: vec!["PROVIDER_API_KEY".into(), "ABLIT_KEY".into()],
+			..PageOptions::default()
+		};
+		let command = browser_command(Path::new("browser"), &page);
+		let mut changes = command.as_std().get_envs().collect::<Vec<_>>();
+		changes.sort_unstable();
+		assert_eq!(changes, [
+			(OsStr::new("ABLIT_KEY"), None),
+			(OsStr::new("PROVIDER_API_KEY"), None)
+		]);
+	}
 
 	/// Encode `pixels` as a PNG of the given color type for decode testing.
 	fn encode(width: u32, height: u32, color: png::ColorType, pixels: &[u8]) -> Vec<u8> {

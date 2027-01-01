@@ -674,15 +674,40 @@ who forgets ships a guard that blocks `bash` and waves through the `dyn shell_ex
 dispatch.
 That is a privilege escalation, and splitting the event would be designing it in on purpose.
 
-**Not yet for nested eval calls.** Today the pre- and post-tool hooks (`tool_call`, `call_open`,
-`tool_execution_start`/`_end`, `tool_result`) fire only for the outer `eval` call. A nested
-`tool.<name>()` call inside a cell fires none of them, because the agent loop and its dispatcher
-fire tool hooks and `omp-envd`, which runs the nested call through the eval bridge, dispatches no
-tool hooks at all. A nested call still obeys explicit `deny` and the invoking request's roster
-restrictions, and its writes stay inside the invocation's plan-mode write scope
-([ADR 0006](../adr/0006-host-policy-sandbox-stub.md)). Hooks on nested calls will be addressed
-together with per-call admission (the proposed `sv_eval_nested_approval`), once route- or session-scoped
-approvals exist.
+**Nested eval calls.** A `tool.<name>()` call inside a cell, and an agent that a cell starts (as
+`task`), is judged through the same decision as a call of the model
+(`LifecycleHooks::authorize_call`), with `event.origin` set to `omp.CallOrigin.EVAL`. Two kinds of
+hook judge it: extension `tool_call` hooks that fail closed, and the approved `PreToolUse` hooks of
+installed plugins that block when they fail. `tool_call` is fail-closed and a subscription cannot
+lower that, so every `tool_call` hook outside `OBSERVE` judges nested calls. A cell cannot open a
+prompt: `RequireApproval` refuses the call, and so does a plugin's `permissionDecision: "ask"`. The
+code gets an exception that names the hook. A hook therefore runs once for each call in a loop: keep
+it fast. The tool that runs is the exact revision in `event.target`, also when another claimant wins
+its name.
+
+A non-observer `tool_call` hook can never invoke a device through `omp.devices.invoke`:
+it is itself a guard, so the host refuses the call. An observer hook is also refused while
+any tool-call guard is active.
+
+An agent that a cell starts reaches the hooks with the batch arguments of `task`:
+`{"context": ..., "tasks": [{"task": ..., "agent": ...}]}`.
+
+| Cell code | `tasks` |
+| --- | --- |
+| `agent(prompt, ...)` | One entry: `task` is the prompt, and the other arguments keep their names. |
+| `workpool(agent, ...)` | One entry with an empty `task`, because a pool starts no agent before a push. `name` is the pool, and `tools` are its tools. |
+| `pool.push(*items)` | One entry for each item, with the `agent` of the pool. `name` is the pool. |
+
+As in a call of the model, an entry without `agent` selects the default agent. A hook can change these
+arguments. A change that the cell's call cannot carry, such as another `agent` for a push, refuses the
+call.
+
+No other tool hook fires for a nested call: `tool_call` hooks in `OBSERVE`, `call_open`,
+`tool_execution_start`/`_end` and `tool_result` fire only for the outer `eval` call. A nested call
+also obeys explicit `deny` and the invoking request's roster restrictions, and its writes stay
+inside the invocation's plan-mode write scope
+([ADR 0006](../adr/0006-host-policy-sandbox-stub.md)). The excluded hooks will be addressed
+together with per-call admission (the proposed `sv_eval_nested_approval`).
 
 The correct handling of an unrecognized variant is `Defer()`:
 
@@ -1033,6 +1058,7 @@ class Annotation:
 
 class CallOrigin(enum.StrEnum):
 	MODEL = "model"        # emitted by the model in a committed assistant item
+	EVAL = "eval"          # made by code in an `eval` cell
 	USER = "user"          # user-issued (`!` bash, `$` eval, slash command)
 	SUBAGENT = "subagent"  # issued inside a subagent session
 	REPLAY = "replay"      # re-issued during durable turn recovery

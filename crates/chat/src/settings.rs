@@ -377,6 +377,18 @@ omp_con::var! {
 			"legacy.path": "goal.statusInFooter",
 		},
 	};
+	/// Show each running shell job\u2019s newest output line in the /hub inspector.
+	///
+/// Defaults off: S1 feeds nothing until the owner enables it.
+	pub static CL_HUB_JOB_OUTPUT = cl_hub_job_output: bool {
+		default: false,
+		flags: archive | session,
+		meta: {
+			"ui.tab": "tasks",
+			"ui.group": "Jobs",
+			"ui.label": "Job Output in Hub",
+		},
+	};
 	/// Presentation modes in which Goal may automatically continue.
 	pub static CL_GOAL_CONTINUATION_MODES = cl_goal_continuation_modes: Vec<Str> {
 		default: vec![Str::new_static("interactive")],

@@ -30,6 +30,40 @@ fn open_indexes_a_file_backed_archive_and_reads_members_on_demand() {
 	});
 }
 
+/// The path can change after the caller judged it, so the open is judged too.
+#[cfg(target_os = "linux")]
+#[test]
+fn an_archive_is_never_opened_from_a_process() {
+	use std::{
+		os::unix::fs::symlink,
+		process::{Command, Stdio},
+	};
+
+	use omp_ar::Format;
+	use omp_core::process_files::ProcessFileRefused;
+
+	let mut child = Command::new("/bin/sh")
+		.args(["-c", "read line"])
+		.env_clear()
+		.env("OMP_ARCHIVE_HOLE", "marker")
+		.stdin(Stdio::piped())
+		.spawn()
+		.unwrap();
+	let directory = tempdir().unwrap();
+	let link = directory.path().join("bundle.zip");
+	symlink(format!("/proc/{}/environ", child.id()), &link).unwrap();
+	let opened =
+		[Archive::open(&link).map(drop), Archive::open_with_format(&link, Format::Zip).map(drop)];
+	child.kill().unwrap();
+	child.wait().unwrap();
+	for result in opened {
+		let refused = matches!(&result, Err(Error::Io(error)) if error
+			.get_ref()
+			.is_some_and(|source| source.is::<ProcessFileRefused>()));
+		assert!(refused, "{result:?}");
+	}
+}
+
 #[test]
 fn extraction_stays_beneath_a_capability_directory_and_preserves_empty_directories() {
 	let bytes = fixture(&[

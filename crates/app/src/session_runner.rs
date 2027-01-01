@@ -128,6 +128,7 @@ impl AppOpenHost {
 		args.provider_session = None;
 		args.prompt.clear();
 		let mut launch = Launch::prepare_headless(args, ctx, self.env.clone()).await?;
+		launch.announce_hook_migration();
 		launch.live_sessions = Arc::clone(&self.sessions);
 		launch.options.sessions = Some(Arc::clone(&self.sessions));
 		let (mut kernel, session) = launch.compose().await?;

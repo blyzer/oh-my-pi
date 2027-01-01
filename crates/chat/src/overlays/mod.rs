@@ -55,6 +55,8 @@ pub mod git;
 pub mod hub;
 /// Debug tools selector plus the context, hotkeys, and changelog reports.
 pub mod info;
+/// Standalone newest-line model for shell job output (ADR 0066).
+pub mod job_output;
 /// `/live` realtime voice visualizer and typed observer reducer.
 pub mod live;
 /// `/local` picker over the session's `local://` files.

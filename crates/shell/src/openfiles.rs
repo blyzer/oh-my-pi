@@ -391,6 +391,13 @@ impl OpenFiles {
 		self.files.insert(fd, Some(file)).and_then(|f| f)
 	}
 
+	/// Drops every open file `keep` rejects, leaving its descriptor
+	/// unspecified.
+	#[cfg(unix)]
+	pub(crate) fn retain(&mut self, keep: impl Fn(&OpenFile) -> bool) {
+		self.files.retain(|_, file| file.as_ref().is_none_or(&keep));
+	}
+
 	/// Iterates over all file descriptors.
 	pub fn iter_fds(
 		&self,

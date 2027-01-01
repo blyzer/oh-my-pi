@@ -1977,6 +1977,24 @@ def register_legacy_worker_tool(
     return registry.register_legacy_worker_tool(declaration)
 
 
+def project_hook_failures() -> list[dict[str, object]]:
+    """Project each registered hook and its failure class, frozen or not."""
+
+    return [
+        {
+            "event": event,
+            "phase": phase,
+            "on_failure": (
+                None if handler.on_failure is None else handler.on_failure.value
+            ),
+            "event_on_failure": _hook_catalog(event).on_failure.value,
+        }
+        for (event, phase, _name), handler in sorted(
+            registry._hooks.items(), key=lambda row: row[0]
+        )
+    ]
+
+
 def project_control_registry() -> dict[str, object]:
     """Project every frozen declaration needed by the Rust CONTROL supervisor."""
 

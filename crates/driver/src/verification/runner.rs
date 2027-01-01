@@ -43,6 +43,12 @@ use crate::{
 };
 
 const POLICY: &[u8] = b"omp.native-package-checks.v1:explicit-packages;compile;complete-nextest;doctests;fresh-inputs;offline;strict-source-readonly";
+
+/// Digest of the rules by which omp judges its own checks.
+#[must_use]
+pub fn native_policy() -> Hash32 {
+	Hash32::sum(POLICY)
+}
 const MAX_OUTPUT: usize = 4 * 1024 * 1024;
 const fn default_timeout() -> u64 {
 	900
@@ -393,7 +399,7 @@ async fn verify(
 		environment:       Some(runtime.environment_digest()),
 		tests:             Some(config),
 		requirements:      Some(requirements),
-		policy:            Some(Hash32::sum(POLICY)),
+		policy:            Some(native_policy()),
 		verifier:          Some(Hash32::sum(
 			[
 				include_bytes!("runner.rs").as_slice(),

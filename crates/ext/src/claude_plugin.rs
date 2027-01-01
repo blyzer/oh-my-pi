@@ -67,17 +67,18 @@ use std::{
 	sync::Arc,
 };
 
-use omp_core::{Hash32, Str};
+use omp_core::{Hash32, Str, process_files};
 use serde::{Deserialize, Serialize, de::IgnoredAny};
 use serde_json::value::RawValue;
 use strum::{Display, IntoStaticStr};
 
 use crate::{
-	claude_hooks::{ClaudeHookEvent, HookHandlerGap, PluginHook},
+	claude_hooks::{ClaudeHookEvent, HookFailurePolicy, HookHandlerGap, HookMatcher, PluginHook},
 	plugin_command::{
 		CommandApprovals, PluginCommandBlocked, PluginId, PluginLaunch, plugin_command_digest,
+		plugin_command_digest_without_terms,
 	},
-	trust::{GrantsFile, GrantsFileError, grants_path},
+	trust::{GrantsFile, GrantsFileError, HookApproval, grants_path},
 	workspace_trust::{
 		WorkspaceTrust,
 		inventory::{CLAUDE_SETTINGS_FILES, DAP_CONFIG_NAMES, LSP_CONFIG_NAMES, PROJECT_PLUGINS_DIR},
@@ -570,6 +571,10 @@ pub struct ClaudePlugin {
 	/// [`plugin_command_digest`]s of the launches the operator approved for
 	/// this plugin, read from the local grant file at resolution.
 	pub approved_commands: Arc<[Hash32]>,
+	/// The terms the operator approved this plugin's blocking hooks under.
+	pub hook_approvals:    Arc<[HookApproval]>,
+	/// The project whose registry installed it, for a project install.
+	pub project:           Option<Str>,
 }
 
 /// The package format of one install.
@@ -708,13 +713,42 @@ impl ClaudePlugin {
 	/// be read). A launching seam never starts a refused launch.
 	pub fn admit_launch(&self, launch: PluginLaunch) -> Result<(), PluginCommandBlocked> {
 		let digest = self.command_digest(&launch);
-		if launch.files.unreadable().is_none() && self.approved_commands.contains(&digest) {
+		if launch.files.unreadable().is_none()
+			&& (self.approved_commands.contains(&digest) || self.approved_without_terms(&launch))
+		{
 			return Ok(());
 		}
 		Err(
 			PluginCommandBlocked::new(self.id.clone(), launch, digest)
 				.with_other_approvals(!self.approved_commands.is_empty()),
 		)
+	}
+
+	/// Whether the only approval of `launch` is from before hook terms were
+	/// bound ([`plugin_command_digest_without_terms`]).
+	#[must_use]
+	pub fn approved_without_terms(&self, launch: &PluginLaunch) -> bool {
+		!launch.is_detached_hook()
+			&& !self
+				.approved_commands
+				.contains(&self.command_digest(launch))
+			&& plugin_command_digest_without_terms(&self.id, &self.version, launch)
+				.is_some_and(|digest| self.approved_commands.contains(&digest))
+	}
+
+	/// What the failure of the admitted hook `launch` does: the operator's
+	/// recorded choice. An approval without terms never accepted a fail-open
+	/// hook, so it is [`HookFailurePolicy::Block`]. `None` for a launch without
+	/// terms: its failure is only reported.
+	#[must_use]
+	pub fn failure_policy(&self, launch: &PluginLaunch) -> Option<HookFailurePolicy> {
+		launch.hook.as_ref()?;
+		let digest = self.command_digest(launch);
+		let recorded = self
+			.hook_approvals
+			.iter()
+			.find(|hook| hook.digest == digest);
+		Some(recorded.map_or(HookFailurePolicy::Block, |hook| hook.on_failure))
 	}
 
 	/// Every hook this plugin declares with the launch the approval gate
@@ -725,8 +759,32 @@ impl ClaudePlugin {
 			.claude_components()
 			.into_iter()
 			.flat_map(|components| components.hooks.iter())
-			.map(|hook| (hook, hook.launch(&self.root)))
+			.map(|hook| {
+				let mut launch = hook.launch(&self.root);
+				if let Some(terms) = &mut launch.hook {
+					terms.project.clone_from(&self.project);
+				}
+				(hook, launch)
+			})
 	}
+}
+
+/// A mandatory hook ([`HookApproval::mandatory_matcher`]) no resolved plugin
+/// declares as the operator approved it.
+///
+/// The plugin is gone, disabled,
+/// shadowed or does not load, or its hook changed. The calls it guards are
+/// refused until the operator approves the change or withdraws the hook.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct MissingHook {
+	/// Plugin identity it was approved for.
+	pub plugin:  PluginId,
+	/// Its event and matcher.
+	pub trigger: Str,
+	/// Digest of its approval.
+	pub digest:  Hash32,
+	/// The tools it guards.
+	pub matcher: HookMatcher,
 }
 
 /// The installed, enabled plugin set of one project, plus everything that did
@@ -742,6 +800,11 @@ pub struct ClaudePlugins {
 	/// resolution; the gate of launches outside [`Self::plugins`] (Agent
 	/// Plugins packages). Empty when the grant file cannot be read.
 	pub command_approvals: CommandApprovals,
+	/// Mandatory hooks this session cannot run as approved.
+	pub missing_hooks:     Vec<MissingHook>,
+	/// The grant file exists but cannot be read, so which hooks are mandatory
+	/// is unknown.
+	pub approvals_unknown: bool,
 }
 
 impl ClaudePlugins {
@@ -775,14 +838,14 @@ impl ClaudePlugins {
 		};
 		let user = out.read_registry(&user_path);
 		let claude = claude.and_then(|home| out.read_claude_code(home, &project_root, trusted));
-		let approvals = GrantsFile::read(&grants_path(data_dir)).map_or_else(
-			|source| {
-				out.diagnostics
-					.push(PluginDiagnostic::CommandApprovals(source));
-				CommandApprovals::default()
-			},
-			|grants| grants.command_approvals(),
-		);
+		let grants = GrantsFile::read(&grants_path(data_dir)).unwrap_or_else(|source| {
+			out.diagnostics
+				.push(PluginDiagnostic::CommandApprovals(source));
+			out.approvals_unknown = true;
+			GrantsFile::default()
+		});
+		let approvals = grants.command_approvals();
+		let hook_approvals = grants.plugin_hooks;
 		let project_enabled = project
 			.plugins
 			.iter()
@@ -831,7 +894,40 @@ impl ClaudePlugins {
 		}
 		for plugin in &mut out.plugins {
 			plugin.approved_commands = approvals.of(&plugin.id).collect();
+			plugin.hook_approvals = hook_approvals
+				.iter()
+				.filter(|hook| hook.plugin == plugin.id)
+				.cloned()
+				.collect();
+			if plugin.scope == PluginScope::Project {
+				plugin.project = Some(Str::new(project_root.to_string_lossy()));
+			}
 		}
+		out.missing_hooks = hook_approvals
+			.into_iter()
+			.filter(|hook| {
+				hook
+					.project
+					.as_deref()
+					.is_none_or(|project| trusted && Path::new(project) == project_root)
+			})
+			.filter_map(|hook| {
+				let matcher = hook.mandatory_matcher()?;
+				let present = out.plugins.iter().any(|plugin| {
+					plugin.id == hook.plugin
+						&& plugin.hook_launches().any(|(_, launch)| {
+							launch.files.unreadable().is_none()
+								&& plugin.command_digest(&launch) == hook.digest
+						})
+				});
+				(!present).then_some(MissingHook {
+					plugin: hook.plugin,
+					trigger: hook.trigger,
+					digest: hook.digest,
+					matcher,
+				})
+			})
+			.collect();
 		out.command_approvals = approvals;
 		out
 	}
@@ -943,7 +1039,7 @@ impl ClaudePlugins {
 			.filter(|_| trusted)
 			.map(|settings| project_root.join(settings));
 		for path in iter::once(home.config_dir().join("settings.json")).chain(project) {
-			let Ok(bytes) = fs::read(&path) else {
+			let Ok(bytes) = process_files::read(&path) else {
 				continue;
 			};
 			match enabled_plugin_overrides(&bytes) {
@@ -993,6 +1089,8 @@ impl ClaudePlugins {
 				root,
 				layout,
 				approved_commands: Arc::default(),
+				hook_approvals: Arc::default(),
+				project: None,
 			});
 		}
 	}
@@ -1151,7 +1249,7 @@ struct AgentPluginHeader {
 }
 
 fn is_agent_plugin(root: &Path) -> bool {
-	let Ok(body) = fs::read(root.join("plugin.json")) else {
+	let Ok(body) = process_files::read(&root.join("plugin.json")) else {
 		return false;
 	};
 	serde_json::from_slice::<AgentPluginHeader>(&body)
@@ -1280,7 +1378,7 @@ fn read_manifest(
 ) -> Option<(Option<PathBuf>, ManifestWire)> {
 	for dir in [".omp-plugin", ".claude-plugin"] {
 		let path = root.join(dir).join("plugin.json");
-		let bytes = match fs::read(&path) {
+		let bytes = match process_files::read(&path) {
 			Ok(bytes) => bytes,
 			Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
 			Err(source) => {
@@ -1582,6 +1680,57 @@ mod tests {
 		);
 		assert_eq!(resolved.plugins.len(), 1);
 		assert!(resolved.plugins[0].approved_commands.is_empty());
+	}
+
+	/// A plugin's manifest and hook files may be links; one into another
+	/// process's environment is a diagnostic that carries none of it.
+	#[cfg(target_os = "linux")]
+	#[test]
+	fn plugin_files_linked_to_a_process_environment_are_refused() {
+		use std::{
+			os::unix::fs::symlink,
+			process::{Command, Stdio},
+		};
+
+		let mut child = Command::new("/bin/sh")
+			.args(["-c", "read line"])
+			.env_clear()
+			.env("OMP_READ_HOLE", "marker")
+			.stdin(Stdio::piped())
+			.spawn()
+			.unwrap();
+		let environment = format!("/proc/{}/environ", child.id());
+		let temp = tempfile::tempdir().unwrap();
+		let root = temp.path().join("plugin");
+		fs::create_dir_all(root.join(".claude-plugin")).unwrap();
+		symlink(&environment, root.join(".claude-plugin/plugin.json")).unwrap();
+		symlink(&environment, root.join("hooks.json")).unwrap();
+		let id = Str::new_static("linked@m");
+		let mut diagnostics = Vec::new();
+
+		let manifest = read_manifest(&id, &root, &mut diagnostics);
+		let hooks = crate::claude_hooks::load_hooks(
+			&id,
+			&[ConfigDeclaration::File(root.join("hooks.json"))],
+			&mut diagnostics,
+		);
+		let _ = child.kill();
+		let _ = child.wait();
+
+		assert!(manifest.is_none());
+		assert!(hooks.is_empty());
+		let refused = diagnostics
+			.iter()
+			.map(|diagnostic| match diagnostic {
+				PluginDiagnostic::ManifestRead { source, .. } => source.kind(),
+				PluginDiagnostic::InvalidComponent { source, .. } => source
+					.downcast_ref::<io::Error>()
+					.expect("a read failure, not a parse failure")
+					.kind(),
+				_ => panic!("unexpected diagnostic"),
+			})
+			.collect::<Vec<_>>();
+		assert_eq!(refused, [io::ErrorKind::PermissionDenied; 2]);
 	}
 
 	#[test]

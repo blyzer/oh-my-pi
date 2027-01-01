@@ -46,6 +46,8 @@ pub struct KernelWorkpoolLauncher {
 	shared_auth:     Option<crate::registry::SharedAuth>,
 	/// The parent's connected inference gateway for workers (0039-Q6a S6).
 	shared_gateway:  Option<omp_rpc::GatewayConnection>,
+	/// Judges each worker before it starts, like every other agent.
+	hooks:           omp_agent::LifecycleHooks,
 }
 
 impl KernelWorkpoolLauncher {
@@ -64,6 +66,7 @@ impl KernelWorkpoolLauncher {
 		registry: Arc<Registry>,
 		eval: EvalSessionControl,
 		workspace_trust: omp_ext::workspace_trust::TrustDecision,
+		hooks: omp_agent::LifecycleHooks,
 	) -> Self {
 		Self {
 			data_dir,
@@ -80,6 +83,7 @@ impl KernelWorkpoolLauncher {
 			workspace_trust,
 			shared_auth: None,
 			shared_gateway: None,
+			hooks,
 		}
 	}
 
@@ -97,6 +101,29 @@ impl KernelWorkpoolLauncher {
 	pub fn with_shared_gateway(mut self, gateway: Option<omp_rpc::GatewayConnection>) -> Self {
 		self.shared_gateway = gateway;
 		self
+	}
+
+	/// Asks the `subagent_spawn` hooks about a worker, and returns the agent
+	/// class that they approved.
+	async fn admit(&self, request: &WorkerSpawn) -> Result<Str, SpawnError> {
+		let child = omp_tools::task::ChildRequest {
+			task:          request.task.clone(),
+			// The pool makes the worker id up, and a name in the event cannot hold it.
+			name:          None,
+			agent:         Some(request.agent.clone()),
+			effort:        None,
+			output_schema: None,
+			schema_mode:   None,
+			isolated:      None,
+		};
+		let mut admitted =
+			super::spawn::admit_child(Some(&self.hooks), &self.ctx, child.clone(), &self.model)
+				.await?;
+		let agent = std::mem::replace(&mut admitted.agent, child.agent.clone());
+		if admitted != child {
+			return Err(SpawnError::WorkerTransform);
+		}
+		Ok(agent.unwrap_or_else(|| request.agent.clone()))
 	}
 
 	fn forwarded_registry(
@@ -122,7 +149,7 @@ impl KernelWorkpoolLauncher {
 impl WorkpoolLauncher for KernelWorkpoolLauncher {
 	async fn spawn(
 		&self,
-		request: WorkerSpawn,
+		mut request: WorkerSpawn,
 		events: flume::Sender<WorkerEvent>,
 	) -> Result<WorkerHandle, WorkpoolSchedulerError> {
 		let settings = TaskSettings::from_con(&self.ctx);
@@ -136,6 +163,14 @@ impl WorkpoolLauncher for KernelWorkpoolLauncher {
 				}),
 			});
 		}
+		request.agent =
+			self
+				.admit(&request)
+				.await
+				.map_err(|source| WorkpoolSchedulerError::WorkerSpawn {
+					id:     request.id.clone(),
+					source: Arc::new(source),
+				})?;
 		if settings.disabled_agents.iter().any(|disabled| {
 			disabled
 				.as_str()

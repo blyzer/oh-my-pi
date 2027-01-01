@@ -215,8 +215,11 @@ pub fn process_builtins<SE: omp_shell::ShellExtensions>()
 	m.push(("pidwait", builtin::<pidwait::PidwaitCommand, SE>()));
 	m.push(("pkill", builtin::<pkill::PkillCommand, SE>()));
 	m.push(("ps", builtin::<ps::PsCommand, SE>()));
-	m.push(("sleep", builtin::<sleep::SleepCommand, SE>()));
-	m.push(("timeout", builtin::<timeout::TimeoutCommand, SE>()));
+	m.push(("sleep", builtin::<sleep::SleepCommand, SE>().never_blocks()));
+	m.push((
+		"timeout",
+		builtin::<timeout::TimeoutCommand, SE>().wraps_command(timeout::command_position),
+	));
 	m.push(("top", builtin::<top::TopCommand, SE>()));
 
 	m

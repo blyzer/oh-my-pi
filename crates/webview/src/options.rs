@@ -1,6 +1,6 @@
 //! Builder option payloads shared across engine backends.
 
-use std::{path::PathBuf, time::Duration};
+use std::{ffi::OsString, path::PathBuf, time::Duration};
 
 use omp_core::Str;
 
@@ -56,6 +56,8 @@ pub struct PageOptions {
 	pub devtools:          bool,
 	/// Extra arguments for an owned remote browser process.
 	pub arguments:         Vec<Str>,
+	/// Environment variables an owned remote browser process does not inherit.
+	pub withheld_env:      Vec<OsString>,
 	/// Upper bound for attaching to an existing automation endpoint.
 	pub connect_timeout:   Option<Duration>,
 	/// Whether the caller explicitly requested the supplied frame viewport.

@@ -24,14 +24,23 @@ use std::{
 	io::{self, Read, Seek, SeekFrom, Write},
 	path::{Path, PathBuf},
 	process,
-	sync::atomic::{AtomicBool, AtomicU64, Ordering},
+	sync::{
+		Arc, OnceLock,
+		atomic::{AtomicBool, AtomicU64, Ordering},
+	},
 	time::{Duration, SystemTime},
 };
 
 use bytes::Bytes;
 use cap_std::{ambient_authority, fs::Dir};
 use omp_ar::{Archive, Format};
-use omp_core::{FastHashSet, Hash32, Str, encoding::hex::ArrayStr, hash32::Hasher};
+use omp_core::{
+	FastHashMap, FastHashSet, Hash32, Str,
+	encoding::hex::ArrayStr,
+	hash32::Hasher,
+	process_files::{self, ProcessFileRefused, is_process_file},
+};
+use parking_lot::{Mutex, MutexGuard};
 use serde::{
 	Deserialize, Deserializer, Serialize, Serializer,
 	de::{self, Visitor},
@@ -363,10 +372,35 @@ impl GcWalk<'_> {
 	}
 }
 
+/// The blobs of a store that writes nothing more to the disk.
+#[derive(Default)]
+struct Memory(OnceLock<Mutex<FastHashMap<Hash32, Bytes>>>);
+
+impl Memory {
+	fn blobs(&self) -> Option<MutexGuard<'_, FastHashMap<Hash32, Bytes>>> {
+		let blobs = self.0.get()?;
+		Some(blobs.lock())
+	}
+
+	fn get(&self, hash: &Hash32) -> Option<Bytes> {
+		self.blobs()?.get(hash).cloned()
+	}
+}
+
+impl fmt::Debug for Memory {
+	/// The contents are not for a log.
+	fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+		formatter.write_str("Memory")
+	}
+}
+
 /// A filesystem-backed, content-addressed blob store.
 #[derive(Clone, Debug)]
 pub struct BlobStore {
-	root: PathBuf,
+	root:    PathBuf,
+	private: bool,
+	/// Shared by every clone.
+	memory:  Arc<Memory>,
 }
 
 impl BlobStore {
@@ -377,9 +411,22 @@ impl BlobStore {
 	///
 	/// Returns [`Error::Io`] when the directory hierarchy cannot be created.
 	pub fn open(root: impl Into<PathBuf>) -> Result<Self, Error> {
-		let store = Self { root: root.into() };
-		fs::create_dir_all(store.blobs_dir())?;
-		fs::create_dir_all(store.tmp_dir())?;
+		Self::open_inner(root.into(), false)
+	}
+
+	/// Opens a store with owner-only directories and blob files.
+	///
+	/// # Errors
+	///
+	/// As [`Self::open`].
+	pub fn open_private(root: impl Into<PathBuf>) -> Result<Self, Error> {
+		Self::open_inner(root.into(), true)
+	}
+
+	fn open_inner(root: PathBuf, private: bool) -> Result<Self, Error> {
+		let store = Self { root, private, memory: Arc::default() };
+		store.create_dirs(&store.blobs_dir())?;
+		store.create_dirs(&store.tmp_dir())?;
 		sync_directory(&store.root)?;
 		sync_directory(&store.blobs_dir())?;
 		sync_directory(&store.tmp_dir())?;
@@ -391,6 +438,27 @@ impl BlobStore {
 			sync_directory(parent)?;
 		}
 		Ok(store)
+	}
+
+	fn create_dirs(&self, path: &Path) -> io::Result<()> {
+		if !self.private {
+			return fs::create_dir_all(path);
+		}
+		let relative = path.strip_prefix(&self.root).map_err(io::Error::other)?;
+		let mut current = self.root.clone();
+		crate::create_private_directory(&current)?;
+		for component in relative.components() {
+			current.push(component);
+			crate::create_private_directory(&current)?;
+		}
+		Ok(())
+	}
+
+	/// Keeps every blob from now on in memory instead of on the disk, for this
+	/// store and all its clones. They are gone when the last clone is. Blobs
+	/// already on the disk can still be read.
+	pub fn keep_in_memory(&self) {
+		self.memory.0.get_or_init(Mutex::default);
 	}
 
 	/// Returns the filesystem root that owns this blob namespace.
@@ -591,17 +659,14 @@ impl BlobStore {
 	///
 	/// Returns [`Error::Io`] when a temporary staging file cannot be created.
 	pub fn begin_put(&self) -> Result<BlobStage, Error> {
-		let retention = self.lock_gc_writer()?;
-		let (file, temporary) = self.create_temp()?;
-		Ok(BlobStage {
-			store: self.clone(),
-			file: Some(file),
-			_retention: retention,
-			temporary,
-			hasher: Hash32::hasher(),
-			size: 0,
-			failed: false,
-		})
+		let sink = if self.memory.blobs().is_some() {
+			Sink::Memory(Vec::new())
+		} else {
+			let retention = self.lock_gc_writer()?;
+			let (file, temporary) = self.create_temp()?;
+			Sink::Disk { file, temporary, _retention: retention }
+		};
+		Ok(BlobStage { store: self.clone(), sink, hasher: Hash32::hasher(), size: 0, failed: false })
 	}
 
 	/// Reads a blob, checking that its stored byte length matches the reference.
@@ -614,12 +679,15 @@ impl BlobStore {
 	/// Returns [`Error::NotFound`] when the blob is absent, [`Error::Corrupt`]
 	/// when its length is wrong, or [`Error::Io`] for another read failure.
 	pub fn get(&self, reference: &BlobRef) -> Result<Bytes, Error> {
-		let data = fs::read(self.path(reference)).map_err(map_read_error)?;
+		let data = match self.memory.get(&reference.hash) {
+			Some(data) => data,
+			None => Bytes::from(process_files::read(&self.path(reference)).map_err(map_read_error)?),
+		};
 		let actual = usize_to_u64(data.len())?;
 		if actual != reference.size {
 			return Err(Error::Corrupt { expected: reference.size, actual });
 		}
-		Ok(Bytes::from(data))
+		Ok(data)
 	}
 
 	/// Opens a bounded range without materializing the complete blob.
@@ -633,10 +701,18 @@ impl BlobStore {
 	///
 	/// Returns [`Error::NotFound`] when the digest is absent,
 	/// [`Error::RangeOutOfBounds`] when `offset` exceeds the complete size, or
-	/// [`Error::Io`] when metadata or positioning fails.
+	/// [`Error::Io`] when metadata or positioning fails, or for a blob that is
+	/// only in memory: it has no file.
 	pub fn open_range(&self, hash: Hash32, offset: u64, length: u64) -> Result<BlobRange, Error> {
+		if self.memory.get(&hash).is_some() {
+			return Err(io::Error::from(io::ErrorKind::Unsupported).into());
+		}
 		let probe = BlobRef { hash, size: 0 };
-		let mut file = File::open(self.path(&probe)).map_err(map_read_error)?;
+		let path = self.path(&probe);
+		let mut file = File::open(&path).map_err(map_read_error)?;
+		if is_process_file(&file) {
+			return Err(Error::Io(ProcessFileRefused { path }.into()));
+		}
 		let size = file.metadata()?.len();
 		if offset > size {
 			return Err(Error::RangeOutOfBounds { offset, size });
@@ -651,9 +727,9 @@ impl BlobStore {
 		Ok(BlobRange { reference: BlobRef { hash, size }, offset, length, file })
 	}
 
-	/// Returns whether the referenced blob path currently exists as a file.
+	/// Returns whether the store has the referenced blob.
 	pub fn has(&self, reference: &BlobRef) -> bool {
-		self.path(reference).is_file()
+		self.memory.get(&reference.hash).is_some() || self.path(reference).is_file()
 	}
 
 	/// Returns the sharded filesystem path for a blob reference.
@@ -677,6 +753,10 @@ impl BlobStore {
 	/// Returns [`Error::NotFound`] when the blob is absent or [`Error::Io`] when
 	/// it cannot be read.
 	pub fn verify(&self, reference: &BlobRef) -> Result<bool, Error> {
+		if let Some(data) = self.memory.get(&reference.hash) {
+			// It is addressed by the digest that this process computed.
+			return Ok(usize_to_u64(data.len())? == reference.size);
+		}
 		let mut file = File::open(self.path(reference)).map_err(map_read_error)?;
 		let mut hasher = Hash32::hasher();
 		let mut size = 0_u64;
@@ -912,11 +992,11 @@ impl BlobStore {
 		Ok(())
 	}
 
-	fn prepare_destination(destination: &Path) -> Result<(), Error> {
+	fn prepare_destination(&self, destination: &Path) -> Result<(), Error> {
 		let parent = destination
 			.parent()
 			.ok_or_else(|| io::Error::other("blob destination has no parent"))?;
-		fs::create_dir_all(parent)?;
+		self.create_dirs(parent)?;
 		sync_directory(parent)?;
 		if let Some(first_fanout) = parent.parent() {
 			sync_directory(first_fanout)?;
@@ -929,12 +1009,19 @@ impl BlobStore {
 
 	fn create_temp(&self) -> Result<(File, TemporaryPath), Error> {
 		let directory = self.tmp_dir();
-		fs::create_dir_all(&directory)?;
+		self.create_dirs(&directory)?;
 		loop {
 			let sequence = TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed);
 			let name = format!("{}-{sequence:016x}.blob", process::id());
 			let path = directory.join(name);
-			match OpenOptions::new().write(true).create_new(true).open(&path) {
+			let mut options = OpenOptions::new();
+			options.write(true).create_new(true);
+			#[cfg(unix)]
+			if self.private {
+				use std::os::unix::fs::OpenOptionsExt as _;
+				options.mode(0o600);
+			}
+			match options.open(&path) {
 				Ok(file) => return Ok((file, TemporaryPath::new(path))),
 				Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {},
 				Err(error) => return Err(error.into()),
@@ -969,13 +1056,26 @@ impl BlobStore {
 /// byte length exactly once. The temporary content is removed unless
 /// [`Self::finish`] successfully adopts it.
 pub struct BlobStage {
-	store:      BlobStore,
-	file:       Option<File>,
-	temporary:  TemporaryPath,
-	hasher:     Hasher,
-	size:       u64,
-	failed:     bool,
-	_retention: GcLease,
+	store:  BlobStore,
+	sink:   Sink,
+	hasher: Hasher,
+	size:   u64,
+	failed: bool,
+}
+
+/// Where the staged bytes go.
+enum Sink {
+	Disk { file: File, temporary: TemporaryPath, _retention: GcLease },
+	Memory(Vec<u8>),
+}
+
+impl Sink {
+	fn writer(&mut self) -> &mut dyn Write {
+		match self {
+			Self::Disk { file, .. } => file,
+			Self::Memory(bytes) => bytes,
+		}
+	}
 }
 
 impl BlobStage {
@@ -989,16 +1089,24 @@ impl BlobStage {
 	///
 	/// Returns [`Error::Io`] when the stage has failed, or when synchronizing,
 	/// preparing the destination, or atomically placing the blob fails.
-	pub fn finish(mut self) -> Result<BlobRef, Error> {
+	pub fn finish(self) -> Result<BlobRef, Error> {
 		if self.failed {
 			return Err(io::Error::other("blob stage previously failed").into());
 		}
 
-		let file = self.file.take().expect("blob stage file is present");
+		let reference = BlobRef { hash: self.hasher.finalize(), size: self.size };
+		let (file, temporary, _retention) = match self.sink {
+			Sink::Disk { file, temporary, _retention } => (file, temporary, _retention),
+			Sink::Memory(bytes) => {
+				if let Some(mut blobs) = self.store.memory.blobs() {
+					blobs.insert(reference.hash, Bytes::from(bytes));
+				}
+				return Ok(reference);
+			},
+		};
 		file.sync_all()?;
 		drop(file);
 
-		let reference = BlobRef { hash: self.hasher.finalize(), size: self.size };
 		let destination = self.store.path(&reference);
 		let _lock = self.store.lock_namespace()?;
 		if destination.try_exists()? {
@@ -1007,19 +1115,15 @@ impl BlobStage {
 			return Ok(reference);
 		}
 
-		BlobStore::prepare_destination(&destination)?;
-		BlobStore::commit(self.temporary, &destination)?;
+		self.store.prepare_destination(&destination)?;
+		BlobStore::commit(temporary, &destination)?;
 		Ok(reference)
-	}
-
-	const fn file(&mut self) -> &mut File {
-		self.file.as_mut().expect("blob stage file is present")
 	}
 }
 
 impl Write for BlobStage {
 	fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
-		let written = match self.file().write(buffer) {
+		let written = match self.sink.writer().write(buffer) {
 			Ok(written) => written,
 			Err(error) => {
 				self.failed = true;
@@ -1054,7 +1158,7 @@ impl Write for BlobStage {
 	}
 
 	fn flush(&mut self) -> io::Result<()> {
-		match self.file().flush() {
+		match self.sink.writer().flush() {
 			Ok(()) => Ok(()),
 			Err(error) => {
 				self.failed = true;
@@ -1226,6 +1330,24 @@ mod tests {
 	}
 
 	#[test]
+	fn a_store_in_memory_writes_no_blob_and_every_clone_follows() {
+		let temporary = tempfile::tempdir().unwrap();
+		let store = BlobStore::open(temporary.path()).unwrap();
+		let clone = store.clone();
+		let before = store.put(b"before").unwrap();
+		assert!(store.path(&before).is_file(), "control: a blob before it is a file");
+
+		store.keep_in_memory();
+		let after = clone.put(b"after").unwrap();
+
+		assert!(!store.path(&after).exists());
+		assert_eq!(store.get(&after).unwrap(), b"after".as_slice());
+		assert!(store.has(&after) && store.verify(&after).unwrap());
+		assert_eq!(clone.get(&before).unwrap(), b"before".as_slice());
+		assert!(!format!("{store:?}").contains("after"));
+	}
+
+	#[test]
 	fn identical_content_is_idempotent() {
 		let directory = tempdir().unwrap();
 		let store = BlobStore::open(directory.path()).unwrap();
@@ -1265,6 +1387,23 @@ mod tests {
 		fs::write(store.path(&reference), b"tampered").unwrap();
 
 		assert!(!store.verify(&reference).unwrap());
+	}
+
+	#[cfg(target_os = "linux")]
+	#[test]
+	fn a_blob_that_links_to_a_process_file_is_refused() {
+		let directory = tempdir().unwrap();
+		let store = BlobStore::open(directory.path()).unwrap();
+		let mut reference = store.put(b"original").unwrap();
+		let path = store.path(&reference);
+		fs::remove_file(&path).unwrap();
+		std::os::unix::fs::symlink("/proc/self/environ", &path).unwrap();
+		// The right size, so that only the refusal can stop the read.
+		reference.size = fs::read("/proc/self/environ").unwrap().len() as u64;
+
+		let refused = |result: Result<(), Error>| matches!(result, Err(Error::Io(error)) if error.kind() == std::io::ErrorKind::PermissionDenied);
+		assert!(refused(store.get(&reference).map(drop)));
+		assert!(refused(store.open_range(reference.hash, 0, 0).map(drop)));
 	}
 
 	#[test]

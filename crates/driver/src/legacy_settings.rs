@@ -11,12 +11,12 @@
 //! `.`-separated segment. A `null` value is absent.
 
 use std::{
-	fmt, fs, io,
+	fmt, io,
 	path::{Path, PathBuf},
 };
 
 use omp_con::{Kv, Span, TypeSpec, Value, ValueKind, VarView};
-use omp_core::Str;
+use omp_core::{Str, process_files};
 use serde::de::{self, Deserialize, Deserializer, MapAccess, SeqAccess, Visitor};
 use thiserror::Error;
 
@@ -330,7 +330,7 @@ pub enum LegacySettingsError {
 }
 
 fn read_text(path: &Path) -> Result<Option<String>, LegacySettingsError> {
-	match fs::read_to_string(path) {
+	match process_files::read_to_string(path) {
 		Ok(text) => Ok(Some(text)),
 		Err(source) if source.kind() == io::ErrorKind::NotFound => Ok(None),
 		Err(source) => Err(LegacySettingsError::Read { path: path.to_owned(), source }),
@@ -733,6 +733,46 @@ mod tests {
 		assert_eq!(from_yaml.value_at("retry.enabled.deeper"), None);
 		assert!(matches!(from_yaml.value_at("big"), Some(LegacyValue::Float(_))));
 		assert!(serde_yaml::from_str::<LegacyMap>("- a\n- b\n").is_err(), "a list is not a table");
+	}
+
+	/// ADR 0084 R2 (delta row 22): v1 `providers.cacheRetention: none` imports
+	/// as `none`, which turns caching off and requests no retention. The ADR
+	/// lists this test under `crates/ai/src/settings.rs`; it lives here because
+	/// the legacy importer is in this crate.
+	#[test]
+	fn cache_legacy_none_import_sets_limit_off() {
+		let ctx = Ctx::new();
+		let document = yaml("providers:\n  cacheRetention: none\n");
+		let value = fold(&ctx, &document, "ai_cache_retention").expect("`none` is not the default");
+		assert_eq!(value, Value::Enum(Str::new_static("none")));
+		ctx.set("ai_cache_retention", value, omp_con::Origin::Archive)
+			.expect("archive accepts the imported value");
+		let mut chat = omp_ai::ChatRequest {
+			messages:          std::sync::Arc::from([]),
+			tools:             std::sync::Arc::from([]),
+			hosted_tools:      std::sync::Arc::from([]),
+			tool_choice:       omp_ai::Setting::Unset,
+			output:            omp_ai::Setting::Unset,
+			reasoning:         omp_ai::Setting::Unset,
+			verbosity:         omp_ai::Setting::Unset,
+			cache_retention:   omp_ai::Setting::Unset,
+			cache_limit:       omp_ai::CacheLimit::Unlimited,
+			cache_scope:       Default::default(),
+			service_tier:      omp_ai::Setting::Unset,
+			sampling:          omp_ai::Sampling::default(),
+			max_output_tokens: None,
+			top_logprobs:      None,
+			safety:            std::sync::Arc::from([]),
+			negotiation:       omp_ai::NegotiationPolicy::default(),
+			forced_call:       None,
+		};
+		omp_ai::settings::InferenceSettings::from_con(&ctx).apply_chat_request(
+			&mut chat,
+			omp_catalog::ProviderFamily::Other,
+			Some("anthropic"),
+		);
+		assert_eq!(chat.cache_limit, omp_ai::CacheLimit::Off);
+		assert!(matches!(chat.cache_retention, omp_ai::Setting::Unset));
 	}
 
 	#[test]

@@ -21,11 +21,17 @@ use crate::{
 const LAUNCHER: &str = "/usr/bin/sandbox-exec";
 pub const EPHEMERAL_ROOT_PLACEHOLDER: &str = "<omp-sandbox-ephemeral-root>";
 
+// `(deny default)` leaves `process-info*` open, so it is denied by name. That
+// also refuses `sysctl` `KERN_PROCARGS2`, which returns the startup environment
+// of any process of the user: the kernel checks it as `process-info-pidinfo`,
+// and no `sysctl-read` rule reaches it. Listing process ids stays allowed.
 const SEATBELT_BASE_POLICY: &str = r#"(version 1)
 (deny default)
 (allow process-exec*)
 (allow process-fork)
 (allow signal (target same-sandbox))
+(deny process-info*)
+(allow process-info-listpids)
 (allow process-info* (target same-sandbox))
 (allow sysctl-read
 	(sysctl-name "hw.activecpu")
@@ -298,6 +304,7 @@ pub fn compile(
 		"file-write*",
 		spec.write_override.iter().map(PathBuf::as_path),
 	);
+	push_read_deny_places(&mut profile, spec);
 
 	if spec.no_exec {
 		profile.push_str("(deny process-exec*)\n(allow process-exec* (literal ");
@@ -572,10 +579,42 @@ fn push_write_scopes<'a>(
 		profile.push_str("))\n");
 	}
 	for ancestor in protected_ancestors {
-		profile.push_str("(deny file-write-unlink (require-all (vnode-type DIRECTORY) (literal ");
-		push_path_string(profile, &ancestor);
-		profile.push_str(")))\n");
+		push_directory_unlink_deny(profile, &ancestor);
 	}
+}
+
+/// Keeps what must not be read where its rule names it. Without this a rename
+/// of the file, or of a directory above it, makes it readable for the next
+/// command and, as the rule goes by path, for this one.
+///
+/// Seatbelt asks for `file-write-unlink` on both sides of a rename and of an
+/// exchange. It comes after the approved writes: those do not approve reads.
+fn push_read_deny_places(profile: &mut String, spec: &SandboxSpec) {
+	if spec.write == WriteMode::Deny {
+		return;
+	}
+	push_scopes(profile, "deny", "file-write-unlink", spec.read_deny.iter().map(PathBuf::as_path));
+	// A rule that names a link finds nothing once the link is gone.
+	for link in &spec.denied_links {
+		profile.push_str("(deny file-write-unlink (literal ");
+		push_path_string(profile, link);
+		profile.push_str("))\n");
+	}
+	let above = spec
+		.read_deny
+		.iter()
+		.chain(&spec.denied_links)
+		.flat_map(|path| path.ancestors().skip(1))
+		.collect::<BTreeSet<_>>();
+	for directory in above {
+		push_directory_unlink_deny(profile, directory);
+	}
+}
+
+fn push_directory_unlink_deny(profile: &mut String, directory: &Path) {
+	profile.push_str("(deny file-write-unlink (require-all (vnode-type DIRECTORY) (literal ");
+	push_path_string(profile, directory);
+	profile.push_str(")))\n");
 }
 
 fn push_path_string(profile: &mut String, path: &Path) {
@@ -743,6 +782,46 @@ mod tests {
 		let profile = plan.profile().expect("seatbelt profile");
 		assert!(profile.contains(protected.to_string_lossy().as_ref()));
 		assert!(profile.contains("(deny file-write-unlink"));
+	}
+
+	/// What must not be read keeps its name, and so does every directory above
+	/// it, also below a directory in which writes were approved.
+	#[test]
+	fn a_read_denied_path_and_what_is_above_it_cannot_be_renamed() {
+		let workspace = tempfile::tempdir().expect("workspace");
+		let ws = std::fs::canonicalize(workspace.path()).expect("canonical workspace");
+		std::fs::create_dir_all(ws.join("a/b")).expect("directories");
+		std::fs::write(ws.join("a/b/key"), "").expect("denied file");
+		let mut spec = SandboxSpec::new("/bin/true");
+		spec.set_write(WriteMode::Scoped);
+		spec.allow_write(&ws).expect("writable workspace");
+		spec.deny_read(ws.join("a/b/key")).expect("read deny");
+		spec.allow_write_override(ws.join("a")).expect("approval");
+		let requested = spec.requested_capabilities();
+		let plan = compile(
+			&spec,
+			Path::new("/bin/true"),
+			requested,
+			requested.intersection(Backend::Seatbelt.capabilities()),
+		)
+		.expect("seatbelt plan");
+		let profile = plan.profile().expect("seatbelt profile");
+		let approved = profile.rfind("(allow file-write*").expect("approval");
+		let denies = &profile[approved..];
+		assert!(
+			denies.contains(&format!(
+				"(deny file-write-unlink (literal \"{}\")",
+				ws.join("a/b/key").display()
+			)),
+			"{denies}"
+		);
+		for above in [ws.join("a/b"), ws.join("a"), ws.clone()] {
+			let rule = format!(
+				"(deny file-write-unlink (require-all (vnode-type DIRECTORY) (literal \"{}\")))",
+				above.display()
+			);
+			assert!(denies.contains(&rule), "{rule} is missing: {denies}");
+		}
 	}
 
 	#[test]

@@ -7,13 +7,15 @@ pub use shell_builder::State as ShellBuilderState;
 
 use super::Shell;
 use crate::{
-	ProfileLoadBehavior, RcLoadBehavior, ShellFd, ShellVariable, builtins, callstack, env, error,
-	extensions, functions, jobs,
+	ProfileLoadBehavior, RcLoadBehavior, ShellFd, ShellVariable,
+	background::Lifetime,
+	builtins, callstack, env, error, extensions, functions, jobs,
 	openfiles::{self, OpenFile},
 	options,
 	parser::ParserImpl,
 	pathcache,
 	shell::KeyBindingsHelper,
+	stages::StageLimits,
 	traps,
 };
 
@@ -241,6 +243,7 @@ pub struct CreateOptions<SE: extensions::ShellExtensions = extensions::DefaultSh
 
 impl<SE: extensions::ShellExtensions> Default for Shell<SE> {
 	fn default() -> Self {
+		let (lifetime, session_end) = Lifetime::of_session();
 		Self {
 			error_formatter: Default::default(),
 			traps: traps::TrapHandlerConfig::default(),
@@ -269,8 +272,12 @@ impl<SE: extensions::ShellExtensions> Default for Shell<SE> {
 			parser_impl: ParserImpl::default(),
 			key_bindings: None,
 			history: None,
-			virtual_umask: 0o022,
+			virtual_umask: crate::process_umask(),
 			virtual_resource_limits: Vec::new(),
+			stage_limits: StageLimits::for_session(),
+			job_limits: StageLimits::for_jobs_of_session(),
+			lifetime,
+			_session_end: Some(session_end),
 		}
 	}
 }

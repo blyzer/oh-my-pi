@@ -10,6 +10,8 @@ use omp_tool::{Diag, DiagKind};
 use serde::{Deserialize, Serialize};
 use similar::{Algorithm, DiffOp, capture_diff_slices};
 
+use crate::direct_writes::{DirectWrites, LimitedWrites};
+
 const DEFAULT_CAPTURE_BYTES: usize = 256 * 1024;
 const DEFAULT_ARGS_BYTES: usize = 64 * 1024;
 const CONTEXT_LINES: usize = 6;
@@ -237,6 +239,7 @@ pub struct EditObserver {
 	blackbox:    Arc<EditBlackboxConfig>,
 	auto_repair: Option<EditRepairClient>,
 	append_lock: Arc<parking_lot::Mutex<()>>,
+	writes:      Option<Arc<dyn DirectWrites>>,
 }
 
 impl EditObserver {
@@ -247,7 +250,15 @@ impl EditObserver {
 			blackbox: Arc::new(blackbox),
 			auto_repair,
 			append_lock: Arc::new(parking_lot::Mutex::new(())),
+			writes: None,
 		}
+	}
+
+	/// Holds the recorder to what `writes` lets the session change.
+	#[must_use]
+	pub fn within(mut self, writes: Arc<dyn DirectWrites>) -> Self {
+		self.writes = Some(writes);
+		self
 	}
 
 	/// Inspects a proposed transition, repairing only a newly introduced parse
@@ -320,13 +331,26 @@ impl EditObserver {
 		bytes.push(b'\n');
 		let path = path.clone();
 		let lock = Arc::clone(&self.append_lock);
-		let _ = tokio::task::spawn_blocking(move || append(&path, &bytes, &lock)).await;
+		let writes = self.writes.clone();
+		let _ = tokio::task::spawn_blocking(move || {
+			let limit = writes.as_deref().and_then(DirectWrites::limit);
+			append(&path, &bytes, &lock, limit)
+		})
+		.await;
 	}
 }
 
-fn append(path: &PathBuf, bytes: &[u8], lock: &parking_lot::Mutex<()>) -> std::io::Result<()> {
+fn append(
+	path: &PathBuf,
+	bytes: &[u8],
+	lock: &parking_lot::Mutex<()>,
+	limit: Option<&dyn LimitedWrites>,
+) -> std::io::Result<()> {
 	use std::io::Write as _;
 	let _guard = lock.lock();
+	if let Some(limit) = limit {
+		return limit.append(path)?.write_all(bytes);
+	}
 	if let Some(parent) = path.parent() {
 		std::fs::create_dir_all(parent)?;
 	}

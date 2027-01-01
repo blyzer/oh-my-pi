@@ -294,6 +294,8 @@ pub type RosterExtension = fn(&mut Registry) -> Result<(), RegistryError>;
 pub struct SelectedRoster {
 	mask:      u64,
 	extension: Option<RosterExtension>,
+	confined:  bool,
+	offline:   bool,
 }
 
 const fn roster_row(
@@ -785,6 +787,30 @@ const FULL_MASK: u64 = if ROSTER_LEN == 64 {
 	(1_u64 << ROSTER_LEN) - 1
 };
 
+const CONFINED_MASK: u64 = {
+	let mut mask = 0;
+	let mut index = 0;
+	while index < ROSTER_LEN {
+		if stays_in_sandbox(ROSTER[index].family) {
+			mask |= 1_u64 << index;
+		}
+		index += 1;
+	}
+	mask
+};
+
+const REQUESTS_MASK: u64 = {
+	let mut mask = 0;
+	let mut index = 0;
+	while index < ROSTER_LEN {
+		if sends_requests(ROSTER[index].family) {
+			mask |= 1_u64 << index;
+		}
+		index += 1;
+	}
+	mask
+};
+
 const IDENTITY_COUNT: usize = {
 	let mut count = 0;
 	let mut index = 0;
@@ -831,7 +857,43 @@ impl SelectedRoster {
 	/// Every production row and no extension.
 	#[must_use]
 	pub const fn production() -> Self {
-		Self { mask: FULL_MASK, extension: None }
+		Self { mask: FULL_MASK, extension: None, confined: false, offline: false }
+	}
+
+	/// Only the rows whose effects omp's exec sandbox bounds
+	/// ([`stays_in_sandbox`]). An environment composed with this roster also
+	/// starts no program outside the sandbox by itself, and holds the file
+	/// changes of the omp process to the sandbox's write boundary
+	/// ([`Self::is_confined`]).
+	#[must_use]
+	pub const fn confined() -> Self {
+		Self { mask: CONFINED_MASK, extension: None, confined: true, offline: false }
+	}
+
+	/// Leaves out every row that sends network requests from the omp process
+	/// ([`sends_requests`]). An environment composed with this roster also
+	/// refuses each read that would send one ([`Self::is_offline`]).
+	#[must_use]
+	pub const fn offline(mut self) -> Self {
+		self.mask &= !REQUESTS_MASK;
+		self.offline = true;
+		self
+	}
+
+	/// Whether the composition must keep every program in omp's exec sandbox
+	/// (no MCP, language or debug server, no direnv, no credential helper) and
+	/// every file change within what that sandbox may write.
+	#[must_use]
+	pub const fn is_confined(self) -> bool {
+		self.confined
+	}
+
+	/// Whether the omp process must send no request for the model: no web page,
+	/// no forge, no SSH host, no extension egress. Inference itself is not
+	/// covered; without it there is no model.
+	#[must_use]
+	pub const fn is_offline(self) -> bool {
+		self.offline
 	}
 
 	/// Registers `extension` after the session-locus rows.
@@ -906,6 +968,106 @@ pub const fn phase_of(family: Family) -> InstallPhase {
 		| Family::Eval
 		| Family::PyEval => InstallPhase::Environment,
 		Family::Bash => InstallPhase::Shell,
+	}
+}
+
+/// Whether omp's exec sandbox bounds what a tool does to this machine: it
+/// starts no program outside the sandbox, itself or through a session it opens,
+/// and every file it changes for the model goes through a writer that a
+/// confined environment holds to the sandbox's write boundary.
+///
+/// A new family does not compile before it answers here.
+#[must_use]
+pub const fn stays_in_sandbox(family: Family) -> bool {
+	match family {
+		Family::ImageGen
+		| Family::WebSearch
+		| Family::Todo
+		| Family::Ask
+		| Family::Think
+		| Family::Goal
+		| Family::Yield
+		| Family::Checkpoint
+		| Family::Rewind
+		| Family::Hub
+		| Family::Recall
+		| Family::Reflect
+		| Family::Read
+		| Family::Edit
+		| Family::Write
+		| Family::Grep
+		| Family::Glob
+		| Family::AstGrep
+		| Family::AstEdit
+		| Family::Bash => true,
+		// `forge` and `ci` ask git's credential helpers; `security_scan` runs
+		// git; an eval cell can open a session with every tool, as `task` does.
+		// The memory, skill and issue writers keep what the model wrote in omp's
+		// own files, which the sandbox protects from every command.
+		Family::Retain
+		| Family::MemoryEdit
+		| Family::ManageSkill
+		| Family::Learn
+		| Family::ReportIssue
+		| Family::Tts
+		| Family::Forge
+		| Family::Ci
+		| Family::Task
+		| Family::Browser
+		| Family::Computer
+		| Family::SecurityScan
+		| Family::Lsp
+		| Family::Debug
+		| Family::Eval
+		| Family::PyEval => false,
+	}
+}
+
+/// Whether a tool exists to send network requests from the omp process, where
+/// the exec sandbox does not see them.
+///
+/// `read`, `grep`, `glob` and `ast_grep` also accept addresses, but work
+/// without: an offline environment keeps them and refuses the address. A new
+/// family does not compile before it answers here.
+#[must_use]
+pub const fn sends_requests(family: Family) -> bool {
+	match family {
+		Family::ImageGen
+		| Family::Tts
+		| Family::ReportIssue
+		| Family::Forge
+		| Family::Ci
+		| Family::WebSearch
+		| Family::Browser
+		| Family::SecurityScan => true,
+		Family::Todo
+		| Family::Ask
+		| Family::Think
+		| Family::Goal
+		| Family::Yield
+		| Family::Checkpoint
+		| Family::Rewind
+		| Family::Task
+		| Family::Hub
+		| Family::Computer
+		| Family::Retain
+		| Family::Recall
+		| Family::Reflect
+		| Family::MemoryEdit
+		| Family::ManageSkill
+		| Family::Learn
+		| Family::Read
+		| Family::Edit
+		| Family::Write
+		| Family::Lsp
+		| Family::Debug
+		| Family::Grep
+		| Family::Glob
+		| Family::AstGrep
+		| Family::AstEdit
+		| Family::Eval
+		| Family::PyEval
+		| Family::Bash => false,
 	}
 }
 
@@ -1872,6 +2034,33 @@ mod tests {
 			.map(|row| row.name)
 			.collect::<Vec<_>>();
 		assert_eq!(composer, ["task", "hub"]);
+		let confined = SelectedRoster::confined()
+			.iter()
+			.map(|row| row.family)
+			.collect::<Vec<_>>();
+		assert_eq!(
+			confined,
+			ROSTER
+				.iter()
+				.map(|row| row.family)
+				.filter(|family| stays_in_sandbox(*family))
+				.collect::<Vec<_>>()
+		);
+		assert!(confined.contains(&Family::Bash) && !confined.contains(&Family::Lsp));
+		assert!(!confined.contains(&Family::ManageSkill) && !confined.contains(&Family::Retain));
+		assert!(!SelectedRoster::confined().is_offline());
+		let offline = SelectedRoster::confined().offline();
+		assert!(offline.is_confined() && offline.is_offline());
+		assert_eq!(
+			offline.iter().map(|row| row.family).collect::<Vec<_>>(),
+			confined
+				.iter()
+				.copied()
+				.filter(|family| !sends_requests(*family))
+				.collect::<Vec<_>>()
+		);
+		assert!(offline.iter().any(|row| row.family == Family::Read));
+		assert!(offline.iter().all(|row| row.family != Family::WebSearch));
 		assert!(SelectedRoster::production().extension().is_none());
 	}
 }

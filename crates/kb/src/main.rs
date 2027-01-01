@@ -6,6 +6,7 @@ use std::{
 };
 
 use clap::{Parser, Subcommand};
+use omp_core::self_protect::{self, Inspection};
 use omp_kb::{error::Result, store::Store};
 use serde::Serialize;
 
@@ -75,6 +76,12 @@ fn run() -> Result<()> {
 }
 
 fn main() {
+	// omp's shell can start this program with the user's API keys in its
+	// environment.
+	// SAFETY: nothing has started a thread or read the environment yet.
+	if let Err(error) = unsafe { self_protect::protect_process(Inspection::Refused) } {
+		eprintln!("omp-kb: {error}");
+	}
 	if let Err(error) = run() {
 		eprintln!("{error:#}");
 		std::process::exit(1);

@@ -597,19 +597,29 @@ impl RegistryBuilder {
 	/// The returned registry contains no route, authentication, or usage
 	/// services. Calls through [`Registry::service`] therefore fail closed.
 	pub fn build_catalog_projection(self) -> Registry {
+		self.into_registry(HashMap::new())
+	}
+
+	/// Test-only registry that keeps the routes already registered and does not
+	/// require the rest of the catalog or an auth manager. Production
+	/// [`Self::build`] still refuses a partial binding set.
+	#[cfg(test)]
+	pub fn build_bound_routes(self) -> Registry {
+		let bindings = self.bindings.clone();
+		self.into_registry(bindings)
+	}
+
+	fn into_registry(self, bindings: HashMap<RouteId, RouteBinding>) -> Registry {
 		Registry {
 			inner: Arc::new(RegistryInner {
-				catalog:          self.catalog,
-				bindings:         HashMap::new(),
-				auth_manager:     None,
-				usage_manager:    None,
+				catalog: self.catalog,
+				bindings,
+				auth_manager: None,
+				usage_manager: None,
 				inference_ledger: self.inference_ledger,
-				generation:       self.generation,
-				settings:         self.settings,
-				route_evidence:   RouteEvidenceObserver::new(
-					self.generation,
-					self.route_evidence_policy,
-				),
+				generation: self.generation,
+				settings: self.settings,
+				route_evidence: RouteEvidenceObserver::new(self.generation, self.route_evidence_policy),
 			}),
 		}
 	}

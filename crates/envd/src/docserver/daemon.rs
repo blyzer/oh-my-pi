@@ -88,6 +88,9 @@ pub struct ServeOptions {
 	/// Extra paths the file tools refuse to write, beyond the daemon's own
 	/// protected set: the session's sandbox list (ADR 0072 D5).
 	pub protected_writes: Vec<PathBuf>,
+	/// Paths the session's sandbox denies to read by their names: no rename may
+	/// take an entry out of its rule.
+	pub named_reads:      Vec<PathBuf>,
 }
 
 /// An error that prevents the document authority from starting or serving its
@@ -244,7 +247,8 @@ async fn run_with_shutdown(root: PathBuf, transport: Transport, options: ServeOp
 		.with_server_build(options.server_build)
 		.with_project_binaries(options.lsp.project_binaries)
 		.with_workspace_trust(options.workspace_trust)
-		.extend_protected_writes(&options.protected_writes);
+		.extend_protected_writes(&options.protected_writes)
+		.with_named_reads(options.named_reads);
 	let authority_lock = config.try_lock_authority()?;
 	let environment = Environment::new(config)?;
 	if options.lsp.enabled {
@@ -856,6 +860,7 @@ mod tests {
 				workspace_trust:  WorkspaceTrust::Untrusted,
 				shutdown:         Some(task_shutdown),
 				protected_writes: Vec::new(),
+				named_reads:      Vec::new(),
 				server_build:     Str::default(),
 				connections:      None,
 			})
@@ -897,6 +902,7 @@ mod tests {
 			workspace_trust:  WorkspaceTrust::Untrusted,
 			shutdown:         Some(shutdown.clone()),
 			protected_writes: Vec::new(),
+			named_reads:      Vec::new(),
 			server_build:     sf!("test-build"),
 			connections:      Some(connection_tx),
 		}));
@@ -957,6 +963,7 @@ mod tests {
 			workspace_trust:  WorkspaceTrust::Untrusted,
 			shutdown:         Some(shutdown.clone()),
 			protected_writes: Vec::new(),
+			named_reads:      Vec::new(),
 			server_build:     Str::default(),
 			connections:      Some(connection_tx),
 		}));
@@ -1019,6 +1026,7 @@ mod tests {
 				claude_plugins:   Arc::default(),
 				workspace_trust:  WorkspaceTrust::Untrusted,
 				protected_writes: vec![project.join("guarded")],
+				named_reads:      Vec::new(),
 				shutdown:         Some(shutdown.clone()),
 				server_build:     sf!("test-build"),
 				connections:      None,

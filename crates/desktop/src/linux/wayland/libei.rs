@@ -18,7 +18,7 @@ use tokio::{
 	time::{self, Instant},
 };
 
-use super::super::actor;
+use super::{super::actor, portal};
 use crate::{
 	CLOSE_TIMEOUT,
 	backend::{Modifiers, MouseButton, PointerEvent},
@@ -101,16 +101,31 @@ impl ActorLibei {
 		runtime: &runtime::Runtime,
 	) -> CoreResult<(ei::Context, PortalSession, DiscoveryTargets)> {
 		let (fd, session, targets) = runtime.block_on(async {
-			let portal = RemoteDesktop::new().await.map_err(|err| {
+			let (portal, session) = portal::identified(async {
+				let portal = RemoteDesktop::new().await.map_err(|err| {
+					DesktopError::caused(
+						ErrorCode::PermissionDenied,
+						"RemoteDesktop portal unavailable",
+						&err,
+					)
+				})?;
+				let session = portal.create_session().await.map_err(|err| {
+					DesktopError::caused(
+						ErrorCode::PermissionDenied,
+						"RemoteDesktop CreateSession",
+						&err,
+					)
+				})?;
+				Ok::<_, DesktopError>((portal, session))
+			})
+			.await
+			.map_err(|err| {
 				DesktopError::caused(
 					ErrorCode::PermissionDenied,
-					"RemoteDesktop portal unavailable",
+					"the RemoteDesktop portal did not open a session in time",
 					&err,
 				)
-			})?;
-			let session = portal.create_session().await.map_err(|err| {
-				DesktopError::caused(ErrorCode::PermissionDenied, "RemoteDesktop CreateSession", &err)
-			})?;
+			})??;
 			let fd = async {
 				portal
 					.select_devices(

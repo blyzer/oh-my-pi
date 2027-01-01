@@ -54,6 +54,8 @@ pub mod debug_render;
 pub mod device;
 /// Schema-derived command-line mappings for dynamic devices.
 pub mod device_ctl;
+/// Limits on files that a tool changes itself.
+pub mod direct_writes;
 /// Hashline document transactions with speculative previews.
 pub mod edit;
 /// Editor write-backs that follow a durable commit (ADR 0037).
@@ -79,6 +81,8 @@ pub mod learn;
 pub mod lsp;
 /// Isolated generated-skill create, update, and delete tool.
 pub mod manage_skill;
+#[cfg(all(test, target_os = "linux"))]
+mod marked_process;
 /// Typed Mnemopi recall, reflect, and retain tools.
 pub mod memory;
 /// Typed Mnemopi mutation tool.

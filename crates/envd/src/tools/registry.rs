@@ -66,6 +66,8 @@ use crate::eval::ProcessEvalExec;
 use crate::media_devices;
 #[cfg(feature = "cap-media")]
 use crate::media_tts::{SpeechConfig, SpeechPreference};
+#[cfg(feature = "cap-media")]
+use crate::write_boundary::WriteBoundary;
 use crate::{
 	EnvdError, WorkerDeclarationFault,
 	admission::DynamicAdmission,
@@ -299,7 +301,9 @@ fn registry_evidence_error(error: SealedRegistryEvidenceError) -> ControlProtoco
 		| SealedRegistryEvidenceError::SourceModule
 		| SealedRegistryEvidenceError::Ui(_)
 		| SealedRegistryEvidenceError::Prompt(_) => "RegistryDrift",
-		SealedRegistryEvidenceError::Malformed => "RegistryMalformed",
+		SealedRegistryEvidenceError::Malformed | SealedRegistryEvidenceError::LoweredGuard { .. } => {
+			"RegistryMalformed"
+		},
 	};
 	ControlProtocolError::new(code, Str::from(error.to_string()))
 }
@@ -341,13 +345,13 @@ pub trait DeviceCatalogObserver: Send + Sync + 'static {
 #[async_trait::async_trait]
 pub trait DeviceInvocationAdmission: Send + Sync + 'static {
 	/// Admits the exact resolved leaf and arguments without inheriting authority
-	/// from the caller.
+	/// from the caller. Returns the arguments to run it with.
 	async fn admit(
 		&self,
 		caller: &ControlRequestContext,
 		target: &DynamicDeviceCatalogEntry,
-		arguments: &JsonMap<String, JsonValue>,
-	) -> Result<(), ControlProtocolError>;
+		arguments: JsonMap<String, JsonValue>,
+	) -> Result<JsonMap<String, JsonValue>, ControlProtocolError>;
 }
 
 #[derive(Clone)]
@@ -629,9 +633,9 @@ impl DeviceControlFactory {
 				"no unique mounted device owns the requested path",
 			));
 		};
-		self
+		let args = self
 			.admission
-			.admit(context, &leaf.value.entry, &args)
+			.admit(context, &leaf.value.entry, args)
 			.await?;
 		let mut callback_args = JsonMap::new();
 		callback_args.insert(String::from("path"), JsonValue::String(path.to_string()));
@@ -1165,6 +1169,7 @@ fn register_session_base(
 	tool_settings: &ToolSettings,
 	#[cfg(feature = "cap-media")] image_config: media_devices::ImageConfig,
 	#[cfg(feature = "cap-media")] speech_config: SpeechConfig,
+	#[cfg(feature = "cap-media")] write_boundary: Option<WriteBoundary>,
 	policy: ToolsPolicy,
 	roster: &omp_tools::roster::SelectedRoster,
 ) -> Result<SessionBaseOutput, EnvdError> {
@@ -1195,6 +1200,9 @@ fn register_session_base(
 		image_config,
 		#[cfg(feature = "cap-media")]
 		speech_config,
+		#[cfg(feature = "cap-media")]
+		write_boundary,
+		roster.is_confined(),
 	);
 	omp_tools::roster::install_session(&mut host, roster)?;
 	let output = host.output();
@@ -1573,6 +1581,10 @@ pub(crate) fn session_registry(
 		image_config(con),
 		#[cfg(feature = "cap-media")]
 		speech_config(con),
+		// The tools run in the owner's process, which is never confined: a confined
+		// session has its own environment.
+		#[cfg(feature = "cap-media")]
+		None,
 		policy,
 		&roster,
 	)?;
@@ -1704,6 +1716,7 @@ pub(crate) fn production_registry<
 		ask_presenter,
 		content,
 		selected_roster,
+		sandbox_grant: _,
 		config_context,
 		session_device_gate,
 	} = bridges;
@@ -1734,6 +1747,8 @@ pub(crate) fn production_registry<
 			image_config(con),
 			#[cfg(feature = "cap-media")]
 			speech_config(con),
+			#[cfg(feature = "cap-media")]
+			documents.write_boundary().cloned(),
 			policy,
 			&roster,
 		)?;
@@ -1783,7 +1798,7 @@ pub(crate) fn production_registry<
 		&roster,
 		omp_tools::roster::InstallPhase::EnvironmentEarly,
 	)?;
-	environment.ensure_resources()?;
+	environment.ensure_resources(&roster)?;
 	omp_tools::roster::construct_environment(
 		&mut environment,
 		&roster,
@@ -3425,6 +3440,8 @@ mod tests {
 			image_config(&con),
 			#[cfg(feature = "cap-media")]
 			speech_config(&con),
+			#[cfg(feature = "cap-media")]
+			None,
 			ToolsPolicy::Auto,
 			&omp_tools::roster::SelectedRoster::production(),
 		)

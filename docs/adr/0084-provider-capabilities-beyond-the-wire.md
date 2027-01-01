@@ -1,6 +1,6 @@
 # ADR 0084: Provider capabilities beyond the wire protocol
 
-- Status: the owner accepted placements 1 to 3 as core and placement 4 as extension on 2026-12-09 (`4c643fa167`, #942). The owner confirmed Q3 on 2026-12-24: verify V1 to V6 before acceptance, and V7 with its extension. Documentation and beta-version checks are recorded below. Placement 5 remains open. Q2 is moot since the owner decided placement 2 on 2026-12-25 (local capability specified in ADR 0087, Proposed). The EGM family review ran on 2026-12-24. No implementation under this ADR is recorded. Parts of placement 1 predate it: a catalog `CachePolicy` (`crates/catalog/src/policy.rs:752-772`), default Anthropic cache retention (`crates/ai/src/settings.rs:560-571`) and four-marker placement (`crates/ai/src/codec/anthropic.rs:1837-1928`). See "Placement 1 cache policy (draft, 2026-12-24)".
+- Status: the owner accepted placements 1 to 3 as core and placement 4 as extension on 2026-12-09 (`4c643fa167`, #942). The owner confirmed Q3 on 2026-12-24: verify V1 to V6 before acceptance, and V7 with its extension. Documentation and beta-version checks are recorded below. Placement 5 remains open. Q2 is moot since the owner decided placement 2 on 2026-12-25 (local capability specified in ADR 0087, Proposed). The EGM family review ran on 2026-12-24. On 2026-12-25 the owner accepted placement 1 revision 2, authorizing S2 to S5 and the marker-cap half of S6 only, subject to R12's remaining gates. Built on 2026-12-25 and 2026-12-26: S2 (the off switch, `807377af76`), S3 (scopes, `9009a26b55`), S4 (the ceiling and the omission records, `33d573130f`), S5 (telemetry in the receipts, `5b2b317cd3`) and the marker-cap half of S6 (`c71777ae5c`). Each ran on the remote runners (omp-ai, omp-driver and the dependents pass; clippy clean on the changed lines); omp-e2e has seven known failures that fail the same way on the commit before S2 (the runner sandbox cannot raise loopback; checked on BuildBuddy on 2026-12-26). An OpenAI-route review of 2026-12-26, partial and not owner-reviewed, found two defects in the built slices; both are fixed in `8978d750d7`, and Devin and Codex, which the review did not name, followed in `407eba8fef` (see "Review of S2 to S6"). S7, the `auto` re-keying half of S6 and every production `CachePoint` producer are not built. Parts of placement 1 predate it: a catalog `CachePolicy` (`crates/catalog/src/policy.rs:752-772`), default Anthropic cache retention (`crates/ai/src/settings.rs:560-571`) and four-marker placement (`crates/ai/src/codec/anthropic.rs:1837-1928`). See "Placement 1 cache policy (draft, 2026-12-24)". On 2026-12-26 the owner authorized the M3 slice (strip explicit `CachePoint` parts under Off, the privacy ceiling and `disable_prompt_caching`, recorded as `PolicyDisabled`, not counted toward the cap). That authorization does not cover a production `CachePoint` producer, the `auto` re-keying half of S6, or S7. Built in `c1ed923de5` (Anthropic), `fdbcb430d5` (Bedrock and Responses) and `6ac52cad8e` (Codex), local only and not attested.
 - Earlier status (2026-12-09 draft, superseded): Proposed. The owner had not accepted any placement below.
 - Scope: which provider-hosted capabilities the harness core must model, and which stay in extensions. Wire codecs are covered by ADR 0049 and ADR 0059; this ADR covers the behaviour that sits on top of them.
 
@@ -362,7 +362,7 @@ Owner answers given in a form on 2026-12-25, relayed by the agent; the quoted no
 
 ## Placement 1 cache policy, revision 2 (2026-12-25)
 
-Proposed. This section holds the council's revised policy for placement 1, with the twelve amendments of the advisor ruling of 2026-12-25 applied in the text. It is not an owner decision, and it authorizes no production change by itself. Where it differs from "Placement 1 cache policy (draft, 2026-12-24)", this section supersedes the draft. Draft items 2 and 5 stand except where R4 and R0 change them.
+Accepted by the owner on 2026-12-25. This section holds the council's revised policy for placement 1, with the twelve amendments of the advisor ruling of 2026-12-25 applied in the text. Acceptance authorizes S2 to S5 and the marker-cap half of S6 only, subject to R12's remaining gates. Where it differs from "Placement 1 cache policy (draft, 2026-12-24)", this section supersedes the draft. Draft items 2 and 5 stand except where R4 and R0 change them.
 
 **Sources and limits.**
 - Council: code read on 2026-12-25. No vendor page was fetched and no request was sent.
@@ -419,7 +419,7 @@ The ceiling (R5) then clamps the result. The ceiling is not a precedence level: 
 - **After routing** (`apply_call`). This pass resolves the full order again whenever the value is not explicit caller intent. It receives the resolved provider id and model id for the key lookup.
 - **Scoped values never re-route.** After the route is chosen, provider and model keys can only change the TTL class or set Off on that route.
 - **`cache_limit` and the ceiling are computed outside the `Unset` guard.** Explicit caller intent cannot bypass them.
-- **Session value path.** The settings used after routing are a snapshot built with the stack (`crates/driver/src/registry.rs:1330`, `:1778`). A session value set later is not in that snapshot. The pass before routing reads the live `con` on every request, so it carries the session value on the request through the mark above. The pass after routing takes the session value from the mark, and the model, provider, global and ceiling values from the snapshot. S3 ships a test for a session value set after the stack is built.
+- **Session value path.** The settings used after routing are a snapshot built with the stack (`crates/driver/src/registry.rs:1330`, `:1778`). A session value set later is not in that snapshot. The pass before routing reads the live `con` on every request, so it carries the session value on the request through the mark above. The pass after routing takes the session value from the mark, the model, provider and ceiling values from the snapshot, and the global value from the live pass (amended 2026-12-26 to match S3 as built, on the owner's form answer for S3-1). S3 ships a test for a session value set after the stack is built.
 
 ### R2. Off switch (settles P1-Q9)
 
@@ -434,7 +434,7 @@ The ceiling (R5) then clamps the result. The ceiling is not a precedence level: 
   - no `prompt_cache_key`, whether it comes from the affinity or from adapter options
   - no `prompt_cache_retention` and no `prompt_cache_options`
   - no Responses request-level `cache_control`
-- **Exception: explicit `CachePoint` parts.** They keep today's behaviour under Off, under the ceiling and under the route flag until the owner answers P1-Q8. No slice may add a production `CachePoint` producer before that answer. The advisor found none outside codec lowering and the stored-conversation round trip.
+- **Exception: explicit `CachePoint` parts.** M3, built in `c1ed923de5`, strips them under Off, the privacy ceiling and the route flag. No slice may add a production `CachePoint` producer. The advisor found none outside codec lowering and the stored-conversation round trip.
 - `Require(Short)` or `Require(Session)` from the caller under Off is rejected before sending (R5).
 - Defects this fixes (read 2026-12-25):
   - Router: `none` adds a Required `chat.prompt_cache`, so an off request fails on a model without `chat.prompt_caching`.
@@ -509,7 +509,7 @@ No managed or admin config layer exists. The `con` origins are Default, Archive,
 
 **What it does not block.**
 - `short` still retains: the provider keeps the cached prefix for the short TTL. Only `none` stops retention.
-- Explicit `CachePoint` parts are not bound by the ceiling, the off switch or the route flag until the owner answers P1-Q8 (R2). Until then the owner's privacy and retention requirement is recorded as met for automatic fields only.
+- Explicit `CachePoint` parts are stripped under Off, the privacy ceiling and the route flag (M3, `c1ed923de5`) (R2).
 
 ### R6. Cache-key rule split (settled)
 
@@ -577,7 +577,7 @@ The layer that omits a field records it, with the shared `receipt::Adjustment` (
 
 ### R10. Complete delta table (today, then this revision)
 
-In rows 1 to 6, "not sent" and "stripped" cover automatic cache fields. Explicit `CachePoint` parts are the exception in R2 until P1-Q8 is answered.
+In rows 1 to 6, "not sent" and "stripped" cover automatic cache fields. Explicit `CachePoint` parts are stripped under Off (M3, `c1ed923de5`).
 
 | # | Case | Today | Revision | Billing or behaviour | Slice |
 |---|---|---|---|---|---|
@@ -664,18 +664,19 @@ The draft's item 8 tests stay, with three changes. `anthropic_cache_off_body_equ
 
 ### R12. Slices
 
-**Ready.** Owner acceptance of this revision authorizes these slices, each with the amendments in the text above. Until then they authorize nothing.
+**Accepted.** On 2026-12-25 the owner accepted placement 1 revision 2, authorizing these slices, each with the amendments in the text above. This does not authorize production `CachePoint` producers, the `auto` re-keying half of S6, S7, or anything else gated below. On 2026-12-26 the owner authorized one further slice, M3, stated below. That authorization does not cover a production `CachePoint` producer.
 - **S2: off switch (R2).** Includes the route flag on Anthropic and Bedrock, the rejection of `Require(Short)` and `Require(Session)` under Off, and the legacy `none` import test.
 - **S3: scopes (R1, R3).** Includes the two passes, the key grammar with both validate functions, TTL literals with substitution, the session-value path and the resume test.
 - **S4: ceiling and omission records (R5, R8).** It builds on `cache_limit` from S2. Includes the ceiling computed outside the `Unset` guard, the Bedrock `Prefer(Long)` record, and the return value of `budget_cache_breakpoints` for `BudgetExceeded`.
 - **S5: telemetry (R7).** Includes `cache_key_sent`, the codec as the source of `cache_state`, the unknown result, the ratio rule and the driver copy test.
 - **S6, marker-cap half (R4, item 3).** The cap is `min(maximum_checkpoints, 4)`, and an absent value means 4.
+- **M3: strip policy-disabled explicit markers (P1-Q8, authorized 2026-12-26).** Under `none`, the privacy ceiling and the route flag `disable_prompt_caching`, explicit `CachePoint` parts are removed before the cap is applied. They do not count toward the cap. Each removed part records `PolicyDisabled`, never `BudgetExceeded`. A test must fail while the parts are still sent, then pass. This slice does not add a production `CachePoint` producer.
 
 **Waiting on the owner.**
 - **S6, `auto` re-keying half.** It waits on the second half of P1-Q1.
 - **S7: `12h` (R3).** It is not authorized. `12h` has no production path, and the meaning of `Long` on GPT-5.6 and later is open.
 
-No ready slice may add a production `CachePoint` producer. Explicit `CachePoint` parts keep today's behaviour until P1-Q8 is answered.
+No ready slice may add a production `CachePoint` producer. Explicit `CachePoint` parts are stripped under Off (M3, `c1ed923de5`).
 
 ### Council settled, as amended
 
@@ -718,9 +719,55 @@ Owner answers given in a form on 2026-12-25, relayed by the agent. Each item had
 - **Responses `Long` retention.** Degrade with a recorded omission when the model lacks support, and `long` keeps meaning `24h` retention (today's mapping). `12h` stays a literal only. S7 is not needed for this answer.
 - **Still open:** too many explicit markers (degrade or reject). Until answered, today's drop of the earliest markers plus a `BudgetExceeded` record. (History: provisionally answered in "Provisional answers of 2026-12-25 on explicit-marker overflow" below; today's code records nothing yet.)
 
+## Review of S2 to S6 (2026-12-26, OpenAI route, partial)
+Provenance. On 2026-12-26 a read-only review of the five built slices ran on an OpenAI route (the harness reported `openai-codex/gpt-6.1-terra:high`; the reviewer could not see its own route). It is one reviewer, not a council, and not an owner ruling. It is partial by its own account: it did not finish the rule-by-rule and test-quality audit or the comparison of default bodies with the code before S2, and it left the S5 verdict open. Its report is `docs/research/adr0084-s2s6-openai-review-2026-12-26.md` (em dashes replaced by hyphens; its line numbers are those of the code at `5a0803ea1a`).
+
+| Finding | Subject | Controller's check | Status |
+|---|---|---|---|
+| S2-1 (P0) | The Responses codec sends the prompt-cache session header with caching Off (the `xai` and `xai-oauth` routes set `x-grok-conv-id`) | confirmed in the code and the shipped catalog | fixed in `8978d750d7` |
+| S4-1 (P0) | An adapter retention of `1h`, `12h` or `24h` bypasses a Short ceiling | confirmed; no bundled config sets the adapter option, so a user must set both | fixed for Responses and Chat in `8978d750d7` and for Codex in `407eba8fef` |
+| S3-1 (P1) | After routing, the global setting comes from the live pass, not the snapshot | confirmed; the S3 commit records it as a departure from R1 | owner decision |
+| S3-2 (P1) | A TTL literal outside the route's set is substituted without a record | Bedrock confirmed and fixed; for Chat R3 gives no `to` value | Bedrock fixed; Chat is an ADR gap |
+| S4-2 (P1) | Identical `BudgetExceeded` records are merged before the receipt | confirmed; M4 kept | fixed in `6fad666bd2`; a later encode replaces the records. `merge_receipt` can still collapse a child receipt |
+| S5-1 (P1) | The named key-presence test does not exercise key detection | confirmed as a test gap | codec-to-journal test in `37f564baae`: a real Responses report, key absent from the journal |
+| S2-2 (P1) | The routing test only negotiates | confirmed | `plan_call` test in `5935643732`; Off adds no prompt-cache decision |
+| S6-1 (P1) | The catalog cap binds explicit markers | the code facts are confirmed; the ADR text conflicts with itself because P1-Q8 is answered and R2, R5 and R12 still say it is not | owner decision, no code change |
+
+Also found while checking, not in the review, and fixed in `407eba8fef`: R2 applies to every codec and exempts none, so these were the same breach as S2-1 and S4-1, not owner decisions. Devin sent its ephemeral cache option under Off; it is now sent only when the effective limit is not Off. The Codex codec called `encode_chat` without `limit_prompt_cache`, so `Require` rejections and the Short ceiling were not enforced; it now applies the shared limit and the adapter-retention ceiling, and keeps its guard that refuses every other Responses adjustment. Still open on Codex: a TTL literal outside `in_memory` and `24h` is refused by that guard, and nothing is recorded for unsupported long retention. The Gemini `cached_content` option is sent whatever the limit (R3 puts Gemini out of scope).
+
+The attestation of `5a0803ea1a` also failed one recipe, `ci-lintx-ratchet` (crate `ai`, 48 `enum-str-table` findings against a baseline of 46). The two new findings were the TTL `as_str` tables of S3. `8978d750d7` derives them with `strum` and `407eba8fef` restores their `const`; the baseline is not raised.
+
+What this record does and does not do:
+- The reviewer's slice verdicts (S2, S3, S4 and S6 UNSOUND, S5 not determined) rest on a partial review. They are recorded and not adopted. Both P0 findings are fixed; the rest are owner decisions, ADR gaps or unfinished work.
+- The new tests were written before the fixes but were never run red. The unfinished audit is still owed.
+- No rule text changes. S7, the `auto` re-keying half of S6 and every `CachePoint` producer stay unbuilt.
+
+### Follow-up audit (2026-12-26, same reviewer, still partial)
+
+The reviewer was sent back to finish. Its report is `docs/research/adr-0084-s2-s6-audit-openai.md` (the first pass is `docs/research/adr-0084-s2-s6-review-openai.md`). It still calls itself incomplete. It adds:
+
+- **No new defect.** Reading the source, it found both P0 fixes in place on the paths it inspected, not on every route.
+- **Default bodies, by source comparison only (no code was run).** For a request with no cache setting, no route flag and no ceiling, it found no body change in the Anthropic, Bedrock, Responses, Chat, Codex, Devin or Gemini encoders. A route that sets `disable_prompt_caching` now also drops adapter-supplied retention, keys and session headers (Responses, Chat, Codex) and the Devin option field; the reviewer counts that as a wire change from before S2. Controller's check: the flag is a plain route field (`crates/catalog/src/provider.rs`) and no data file in the tree sets it to true; generated and user catalogs were not checked. Explicit markers on a route whose catalog maximum is below four can still lose markers (S6-1).
+- **Tests.** The R11 tests it listed exist and, by reasoning, none is vacuous. It ran none and did no mutation testing. Several assert an intermediate (settings, lowerer, negotiation, a hand-built receipt) and not the wire or the journal.
+- **Slice verdicts.** S2 SOUND-WITH-FIXES, S3 UNSOUND, S4 UNSOUND, S5 SOUND-WITH-FIXES, S6 marker-cap half UNSOUND. Each UNSOUND rests on an item already in the table above (S3-1, S4-2, S6-1), not on a new finding. It counts P0 0 and P1 5 still open (S2-2, S3-1, S4-2, S5-1, S6-1).
+- **Not checked:** R1 to R8 and R12 line by line, shared code paths, executing the named tests, mutation tests, and codec-to-journal telemetry.
+
+Recorded, not adopted. No rule text changes and no further audit round is planned. The two code gaps (the S2-2 routing test and the S5-1 codec-to-journal test) wait on the owner.
+
+### Owner form answers of 2026-12-26 (S3-1, S6-1, S4-2, tests)
+
+On 2026-12-26 the owner answered a form with four points from the review above. All four answers equal the option the form preselected, which was the controller's recommendation because the ADR had no drafted answer. The form returns the preselected value when nobody answers in time, so this record cannot tell a confirmation from a default. The owner may overturn any of them.
+
+- **S3-1: keep as built, amend R1.** The global value after routing comes from the live pass. R1 now says so. No code change.
+- **S6-1: text fix only.** The four places that said explicit `CachePoint` parts keep today's behaviour "until P1-Q8 is answered" (R2, R5, the note under the R5 table and R12) now say that P1-Q8 was answered yes on 2026-12-25 and that the built code is behind that answer. No code change.
+- **S4-2: keep M4, fix the code.** Landed locally in `6fad666bd2`. The red run saw 1 record where 2 were required; the focused test then passed. Not attested yet.
+- **Tests: build both.** Landed locally. S2-2 is `5935643732`. S5-1 is `37f564baae`. Not attested yet.
+
+**What the owner should know.** The S6-1 text fix removed a contradiction in the text. The code gap it named is closed for the codecs that send an explicit marker: Anthropic in `c1ed923de5`, Bedrock and Responses in `fdbcb430d5`, and Codex in `6ac52cad8e`. Off, including the route flag, removes those parts and records `prompt_cache.policy_disabled`. Devin, GitLab and Ollama already reject the part. Gemini does not send one. A short ceiling still keeps an explicit marker. Local only and not attested. This does not authorize a production `CachePoint` producer.
+
 ## Provisional answers of 2026-12-25 on explicit-marker overflow
 
-Who decided: the owner was away for six hours on 2026-12-25 and delegated this question to a fixed process: an EGM council, then a judge and the advisor, then an AI council of three independent seats. Under `AGENTS.md` (owner delegation) the result is a provisional answer, not an owner decision. The owner has not reviewed it and may overturn it. It gives a provisional answer to the "Still open" item above; the selection it keeps is that item's interim position. It authorizes no code: slice S4 (R12) still needs owner acceptance of revision 2. Why, in short, is below; the substance of each note and the council tally are in `docs/research/adr0084-0087-delegated-decisions-2026-12-25.md`.
+Who decided: the owner was away for six hours on 2026-12-25 and delegated this question to a fixed process: an EGM council, then a judge and the advisor, then an AI council of three independent seats. Under `AGENTS.md` (owner delegation) the result is a provisional answer, not an owner decision. The owner has not reviewed it and may overturn it. It gives a provisional answer to the "Still open" item above; the selection it keeps is that item's interim position. The provisional answer itself authorizes no code. The owner accepted revision 2 on 2026-12-25, authorizing S4 subject to R12's remaining gates. Why, in short, is below; the substance of each note and the council tally are in `docs/research/adr0084-0087-delegated-decisions-2026-12-25.md`.
 
 ### Provisional answer
 

@@ -1066,6 +1066,72 @@ async fn lifecycle_tool_call_denial_skips_executor_and_journals_abort() {
 	responder.await.expect("responder");
 }
 
+/// Refuses every call while told to.
+struct SwitchedGuard(std::sync::atomic::AtomicBool);
+
+impl omp_agent::NativeHookHost for SwitchedGuard {
+	fn decide<'a>(
+		&'a self,
+		_: HookEventId,
+		_: &'a Value,
+	) -> omp_agent::BoxFut<'a, omp_agent::NativeReply> {
+		let verdict = if self.0.load(std::sync::atomic::Ordering::Relaxed) {
+			omp_agent::NativeVerdict::Deny(sf!("blocked"))
+		} else {
+			omp_agent::NativeVerdict::Defer
+		};
+		Box::pin(std::future::ready(omp_agent::NativeReply { verdict, context: Vec::new() }))
+	}
+}
+
+/// A call that a hook refused is in the tail that a retry runs again, so the
+/// hooks judge it again. The control is a guard that lets it run by then.
+#[tokio::test]
+async fn a_retry_asks_the_hooks_about_the_refused_call() {
+	for still_refuses in [true, false] {
+		let guard = Arc::new(SwitchedGuard(true.into()));
+		let (gate, _receiver) = HookGate::channel();
+		gate.attach_native(guard.clone(), &[HookEventId::HookEventToolCall]);
+		let seen = Arc::new(Mutex::new(None));
+		let temp = tempfile::tempdir().expect("tempdir");
+		let (inference, _) = ScriptedInference::new([
+			tool_script("capture-1", "capture", serde_json::json!({"value": 1})),
+			text_script("done"),
+			text_script("done again"),
+		]);
+		let mut kernel = Kernel::new(
+			inference,
+			capture_registry(Arc::clone(&seen)),
+			DispatchPolicy::new(BlobStore::open(temp.path().join("blobs")).expect("blobs")),
+			StaticPrompt(sf!("system")),
+		)
+		.with_hook_gate(Arc::new(gate));
+		let mut session = fresh_session(&temp.path().join("retry.oms"));
+		kernel
+			.run_turn(
+				&mut session,
+				TurnInput { text: sf!("capture"), attachments: Vec::new() },
+				RunControl::default(),
+			)
+			.await
+			.expect("turn");
+		assert!(seen.lock().is_none(), "the guard did not refuse the call");
+		guard
+			.0
+			.store(still_refuses, std::sync::atomic::Ordering::Relaxed);
+		let retried = kernel
+			.retry_tool_tail(
+				&mut session,
+				RunControl::default(),
+				omp_agent::RetryConfirmation::Unconfirmed,
+			)
+			.await
+			.expect("retry");
+		assert!(matches!(retried, omp_agent::RetryOutcome::Ran(_)), "{retried:?}");
+		assert_eq!(seen.lock().is_none(), still_refuses, "the guard refuses: {still_refuses}");
+	}
+}
+
 /// An in-process host that never answers `session_shutdown`.
 struct HangingHost {
 	asked: Arc<Mutex<Option<Value>>>,

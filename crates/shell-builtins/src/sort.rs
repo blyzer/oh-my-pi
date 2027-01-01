@@ -937,7 +937,6 @@ mod ext_sort {
 			cmp::Ordering,
 			fs::File,
 			io::{Read, Write},
-			path::PathBuf,
 			process, thread,
 		};
 
@@ -950,7 +949,7 @@ mod ext_sort {
 			compare_by, merge,
 			merge::{WriteableCompressedTmpFile, WriteablePlainTmpFile, WriteableTmpFile},
 			print_sorted, sort_by, strip_errno,
-			tmp_dir::TmpDirWrapper,
+			tmp_dir::{TmpDirWrapper, TmpPath},
 		};
 
 		// Note: update `test_sort::test_start_buffer` if this size is changed
@@ -1234,7 +1233,7 @@ mod ext_sort {
 		/// `--compress-program`.
 		fn write<I: WriteableTmpFile>(
 			chunk: &Chunk,
-			file: (File, PathBuf),
+			file: (File, TmpPath),
 			compress: Option<&Compressor>,
 			separator: u8,
 		) -> SortResult<I::Closed> {
@@ -1282,8 +1281,9 @@ mod ext_sort {
 
 				let mut files =
 					iter::once(Ok(Box::new(Cursor::new(input.into_bytes())) as Box<dyn Read + Send>));
-				let output = Output::new(Some(out_path.as_os_str()), None).expect("open output");
-				let mut tmp_dir = TmpDirWrapper::new(env::temp_dir());
+				let output =
+					Output::new(Some(out_path.as_os_str()), None, None, 0o022).expect("open output");
+				let mut tmp_dir = TmpDirWrapper::new(env::temp_dir(), None);
 
 				ext_sort(
 					&mut files,
@@ -1391,7 +1391,7 @@ mod merge {
 		cmp::Ordering,
 		collections::BinaryHeap,
 		ffi::{OsStr, OsString},
-		fs::{self, File},
+		fs::File,
 		io,
 		io::{BufWriter, Read, Write},
 		iter, ops,
@@ -1407,7 +1407,7 @@ mod merge {
 		AtomicOrdering, Compressor, GlobalSettings, Output, SortError, SortResult,
 		chunks::{self, Chunk, RecycledChunk},
 		compare_by, current_open_fd_count, fd_soft_limit, open,
-		tmp_dir::TmpDirWrapper,
+		tmp_dir::{TmpDirWrapper, TmpPath},
 	};
 	use crate::host::ReadOpener;
 
@@ -1434,6 +1434,7 @@ mod merge {
 							.open(&file_path)
 							.and_then(|mut input| io::copy(&mut input, &mut copy_file))
 							.map_err(|error| SortError::OpenTmpFileFailed { error })?;
+						let copy_path = copy_path.into_path();
 						*file = copy_path.clone().into_os_string();
 						copy = Some(copy_path);
 					}
@@ -1816,7 +1817,7 @@ mod merge {
 	pub trait WriteableTmpFile: Sized {
 		type Closed: ClosedTmpFile;
 		type InnerWrite: Write;
-		fn create(file: (File, PathBuf), compress: Option<&Compressor>) -> SortResult<Self>;
+		fn create(file: (File, TmpPath), compress: Option<&Compressor>) -> SortResult<Self>;
 		/// Closes the temporary file.
 		fn finished_writing(self) -> SortResult<Self::Closed>;
 		fn as_write(&mut self) -> &mut Self::InnerWrite;
@@ -1837,21 +1838,21 @@ mod merge {
 	}
 
 	pub struct WriteablePlainTmpFile {
-		path: PathBuf,
+		path: TmpPath,
 		file: BufWriter<File>,
 	}
 	pub struct ClosedPlainTmpFile {
-		path: PathBuf,
+		path: TmpPath,
 	}
 	pub struct PlainTmpMergeInput {
-		path: PathBuf,
+		path: TmpPath,
 		file: File,
 	}
 	impl WriteableTmpFile for WriteablePlainTmpFile {
 		type Closed = ClosedPlainTmpFile;
 		type InnerWrite = BufWriter<File>;
 
-		fn create((file, path): (File, PathBuf), _: Option<&Compressor>) -> SortResult<Self> {
+		fn create((file, path): (File, TmpPath), _: Option<&Compressor>) -> SortResult<Self> {
 			Ok(Self { file: BufWriter::new(file), path })
 		}
 
@@ -1868,7 +1869,10 @@ mod merge {
 
 		fn reopen(self) -> SortResult<Self::Reopened> {
 			Ok(PlainTmpMergeInput {
-				file: File::open(&self.path).map_err(|error| SortError::OpenTmpFileFailed { error })?,
+				file: self
+					.path
+					.open()
+					.map_err(|error| SortError::OpenTmpFileFailed { error })?,
 				path: self.path,
 			})
 		}
@@ -1880,7 +1884,7 @@ mod merge {
 			// we ignore failures to delete the temporary file,
 			// because there is a race at the end of the execution and the whole
 			// temporary directory might already be gone.
-			let _ = fs::remove_file(self.path);
+			self.path.remove();
 			Ok(())
 		}
 
@@ -1890,7 +1894,7 @@ mod merge {
 	}
 
 	pub struct WriteableCompressedTmpFile {
-		path:        PathBuf,
+		path:        TmpPath,
 		compress:    Compressor,
 		child:       Child,
 		child_stdin: BufWriter<ChildStdin>,
@@ -1899,11 +1903,11 @@ mod merge {
 		forwarder:   thread::JoinHandle<()>,
 	}
 	pub struct ClosedCompressedTmpFile {
-		path:     PathBuf,
+		path:     TmpPath,
 		compress: Compressor,
 	}
 	pub struct CompressedTmpMergeInput {
-		path:         PathBuf,
+		path:         TmpPath,
 		compress:     Compressor,
 		child:        Child,
 		child_stdout: ChildStdout,
@@ -1913,7 +1917,7 @@ mod merge {
 		type Closed = ClosedCompressedTmpFile;
 		type InnerWrite = BufWriter<ChildStdin>;
 
-		fn create((file, path): (File, PathBuf), compress: Option<&Compressor>) -> SortResult<Self> {
+		fn create((file, path): (File, TmpPath), compress: Option<&Compressor>) -> SortResult<Self> {
 			let compress = compress
 				.expect("WriteableCompressedTmpFile is only selected when a compressor is configured")
 				.clone();
@@ -1939,8 +1943,15 @@ mod merge {
 
 		fn reopen(self) -> SortResult<Self::Reopened> {
 			// mirroring what is done for ClosedPlainTmpFile
-			let file =
-				File::open(&self.path).map_err(|error| SortError::OpenTmpFileFailed { error })?;
+			let file = self
+				.path
+				.open()
+				.map_err(|error| SortError::OpenTmpFileFailed { error })?;
+			let file = self
+				.compress
+				.env
+				.child_input(file)
+				.map_err(|error| SortError::OpenTmpFileFailed { error })?;
 			let (mut child, forwarder) = self.compress.spawn(file, Stdio::piped(), true)?;
 			let child_stdout = child.stdout.take().expect("compressor stdout is piped");
 			Ok(CompressedTmpMergeInput {
@@ -1962,7 +1973,7 @@ mod merge {
 			let result = check_child_success(self.child, &self.compress.prog);
 			let _ = self.forwarder.join();
 			result?;
-			let _ = fs::remove_file(self.path);
+			self.path.remove();
 			Ok(())
 		}
 
@@ -2420,11 +2431,59 @@ mod tmp_dir {
 	// For the full copyright and license information, please view the LICENSE
 	// file that was distributed with this source code.
 
-	use std::{fs::File, path::PathBuf};
+	use std::{fs::File, io, path::PathBuf, sync::Arc};
 
+	use omp_shell::{PathAccess, PathPolicy};
 	use tempfile::TempDir;
 
 	use super::{SortError, SortResult};
+	use crate::{
+		host::{open_resolved_read, open_resolved_write},
+		support::place::Place,
+	};
+
+	/// A temporary file by its path, opened again and removed through the path
+	/// policy: the directories above it may be writable for a sandboxed command,
+	/// which can put a link in the place of one.
+	pub struct TmpPath {
+		path:   PathBuf,
+		policy: Option<Arc<dyn PathPolicy>>,
+	}
+
+	impl TmpPath {
+		pub fn open(&self) -> io::Result<File> {
+			open_resolved_read(self.policy.as_deref(), &self.path)
+		}
+
+		/// Removes the file. A failure is ignored: the directory goes with all it
+		/// holds in the end.
+		pub fn remove(self) {
+			let _ = Place::reach_with(self.policy.as_deref(), self.path)
+				.and_then(|place| place.remove_file());
+		}
+
+		pub fn into_path(self) -> PathBuf {
+			self.path
+		}
+	}
+
+	/// The directory that holds the files.
+	enum Holder {
+		/// No path policy is installed.
+		Plain(TempDir),
+		/// Made and removed relative to the held parent directory.
+		#[cfg(unix)]
+		Held(Place),
+	}
+
+	#[cfg(unix)]
+	impl Drop for Holder {
+		fn drop(&mut self) {
+			if let Self::Held(place) = self {
+				let _ = place.remove_dir_all();
+			}
+		}
+	}
 
 	/// A wrapper around [`TempDir`] that handles the allocation of new temporary
 	/// files in the temporary directory.
@@ -2435,37 +2494,69 @@ mod tmp_dir {
 	/// The host owns signal handling; `TempDir` cleanup remains scoped to this
 	/// invocation through its `Drop` implementation.
 	pub struct TmpDirWrapper {
-		temp_dir:    Option<TempDir>,
+		temp_dir:    Option<Holder>,
 		parent_path: PathBuf,
+		policy:      Option<Arc<dyn PathPolicy>>,
 		size:        usize,
 	}
 
 	impl TmpDirWrapper {
-		pub fn new(path: PathBuf) -> Self {
-			Self { parent_path: path, size: 0, temp_dir: None }
+		pub fn new(path: PathBuf, policy: Option<Arc<dyn PathPolicy>>) -> Self {
+			Self { parent_path: path, policy, size: 0, temp_dir: None }
+		}
+
+		/// Makes the directory for a run with a path policy installed.
+		#[cfg(unix)]
+		fn hold_tmp_dir(&self, policy: &dyn PathPolicy) -> io::Result<Holder> {
+			use std::ffi::OsStr;
+
+			use crate::support::atomic_write;
+
+			for _ in 0..16 {
+				let name = atomic_write::temp_name(OsStr::new("uutils_sort"), "tmp");
+				let place = Place::reach_with(Some(policy), self.parent_path.join(name))?;
+				match place.create_dir(0o700) {
+					Ok(()) => return Ok(Holder::Held(place)),
+					Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {},
+					Err(error) => return Err(error),
+				}
+			}
+			Err(io::ErrorKind::AlreadyExists.into())
 		}
 
 		fn init_tmp_dir(&mut self) -> SortResult<()> {
 			assert!(self.temp_dir.is_none());
 			assert_eq!(self.size, 0);
-			self.temp_dir = Some(
-				tempfile::Builder::new()
-					.prefix("uutils_sort")
-					.tempdir_in(&self.parent_path)
-					.map_err(|_| SortError::TmpFileCreationFailed { path: self.parent_path.clone() })?,
-			);
+			let failed = |_| SortError::TmpFileCreationFailed { path: self.parent_path.clone() };
+			#[cfg(unix)]
+			if let Some(policy) = &self.policy {
+				let holder = self.hold_tmp_dir(&**policy).map_err(failed)?;
+				self.temp_dir = Some(holder);
+				return Ok(());
+			}
+			let directory = tempfile::Builder::new()
+				.prefix("uutils_sort")
+				.tempdir_in(&self.parent_path)
+				.map_err(failed)?;
+			self.temp_dir = Some(Holder::Plain(directory));
 			Ok(())
 		}
 
-		pub fn next_file(&mut self) -> SortResult<(File, PathBuf)> {
+		pub fn next_file(&mut self) -> SortResult<(File, TmpPath)> {
 			if self.temp_dir.is_none() {
 				self.init_tmp_dir()?;
 			}
 
 			let file_name = self.size.to_string();
 			self.size += 1;
-			let path = self.temp_dir.as_ref().unwrap().path().join(file_name);
-			Ok((File::create(&path).map_err(|error| SortError::OpenTmpFileFailed { error })?, path))
+			let path = match self.temp_dir.as_ref().unwrap() {
+				Holder::Plain(directory) => directory.path().join(file_name),
+				#[cfg(unix)]
+				Holder::Held(place) => place.path().join(file_name),
+			};
+			let file = open_resolved_write(self.policy.as_deref(), &path, PathAccess::Truncate, 0o077)
+				.map_err(|error| SortError::OpenTmpFileFailed { error })?;
+			Ok((file, TmpPath { path, policy: self.policy.clone() }))
 		}
 	}
 }
@@ -2477,7 +2568,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::{
 	cmp::Ordering,
 	ffi::{OsStr, OsString},
-	fs::{self, File, OpenOptions},
+	fs::{self, File},
 	hash::{BuildHasher, Hash, Hasher},
 	io,
 	io::{BufRead, BufReader, BufWriter, Read, Write},
@@ -2500,14 +2591,19 @@ use custom_str_cmp::custom_str_cmp;
 use ext_sort::ext_sort;
 use numeric_str_cmp::{NumInfo, NumInfoParseSettings, human_numeric_str_cmp, numeric_str_cmp};
 use omp_core::{FastHashMap, FastState};
-use omp_shell::{ShellExtensions, builtins::Registration, openfiles::OpenFile};
+use omp_shell::{
+	PathAccess, PathPolicy, ShellExtensions, builtins::Registration, openfiles::OpenFile,
+};
 use rand::{RngExt as _, rng};
 #[cfg(not(target_os = "wasi"))]
 use rayon::slice::ParallelSliceMut;
 use thiserror::Error;
 
 use crate::{
-	host::{Host, ReadOpener, Utility, format_usage, rayon_global_pool_available, util},
+	host::{
+		Host, ReadOpener, Utility, format_usage, open_resolved_output, rayon_global_pool_available,
+		util,
+	},
 	sort::{buffer_hint::automatic_buffer_size, tmp_dir::TmpDirWrapper},
 	support::{
 		clap_ext::ShortcutValueParser,
@@ -2579,7 +2675,7 @@ fn materialize_stdin(
 			io::copy(reader, &mut temp)
 				.map_err(|error| SortError::ReadFailed { path: PathBuf::from(STDIN_FILE), error })?;
 		}
-		*file = path.into_os_string();
+		*file = path.into_path().into_os_string();
 	}
 	Ok(())
 }
@@ -2738,16 +2834,17 @@ pub struct Output {
 }
 
 impl Output {
-	fn new(name: Option<impl AsRef<OsStr>>, stdout: Option<OpenFile>) -> SortResult<Self> {
+	fn new(
+		name: Option<impl AsRef<OsStr>>,
+		stdout: Option<OpenFile>,
+		policy: Option<&dyn PathPolicy>,
+		umask: u32,
+	) -> SortResult<Self> {
 		let file = if let Some(name) = name {
 			let path = Path::new(name.as_ref());
 			// This is different from `File::create()` because we don't truncate the output
 			// yet. This allows using the output file as an input file.
-			let file = OpenOptions::new()
-				.write(true)
-				.create(true)
-				.truncate(false)
-				.open(path)
+			let file = open_resolved_output(policy, path, PathAccess::Write, umask)
 				.map_err(|error| SortError::OpenFailed { path: path.to_owned(), error })?;
 			Some((name.as_ref().to_owned(), file))
 		} else {
@@ -4622,9 +4719,12 @@ fn uu_sort(
 		.or_else(|| host.var("TMPDIR").map(PathBuf::from))
 		.unwrap_or_else(|| PathBuf::from("/tmp"));
 	let mut tmp_dir = TmpDirWrapper::new(
+		// Asked for an entry in it: the directory itself is not written.
 		host
-			.ensure_writable(tmp_base)
+			.ensure_writable(tmp_base.join("uutils_sort"))
+			.map(|_| host.resolve(&tmp_base))
 			.map_err(|error| SortError::OpenTmpFileFailed { error })?,
+		host.path_policy().cloned(),
 	);
 
 	settings.compress = matches
@@ -4787,7 +4887,12 @@ fn uu_sort(
 		),
 		None => None,
 	};
-	let output = Output::new(output_path.as_ref(), Some(host.stdout_clone()))?;
+	let output = Output::new(
+		output_path.as_ref(),
+		Some(host.stdout_clone()),
+		host.path_policy().map(|policy| &**policy),
+		host.umask(),
+	)?;
 
 	if settings.debug {
 		let global_flags = GlobalOptionFlags::from_matches(matches);

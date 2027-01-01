@@ -23,21 +23,34 @@ use omp_adw::{
 };
 use omp_agent::delegated::{DenyAll, ExecutorId, TurnEnd};
 use omp_contract::posture::{ApprovalMode, effective_approval_mode};
-use omp_core::{Hash32, Str, StrMut, sf};
+use omp_core::{Hash32, Str, StrMut, dirs::DataDirError, sf};
 use omp_env::EnvClient;
 use omp_envd::{
-	admission::probe_sandbox,
-	exec_settings::{ExecSandboxMode, NetworkConfinement, network_confinement},
+	admission::{SandboxState, probe_sandbox},
+	exec_settings::{
+		ExecSandboxMode, NetworkConfinement, SV_SANDBOX_MODE, SandboxGrant, network_confinement,
+	},
 };
 use omp_exec::{
-	BackendId, Eligibility, EnvEntry, ExecutionBackend, ExecutionError, ExecutionEvent, ExecutionId,
-	ExecutionRequest, ExecutionRun, Intent, NeedSet, OutputSpec, Platform, PlatformRequirement,
-	ResourceRequirements, ToolchainId,
+	BackendId, Eligibility, EnvEntry, ExecHost as _, ExecutionBackend, ExecutionError,
+	ExecutionEvent, ExecutionId, ExecutionRequest, ExecutionRun, Intent, NeedSet, OutputSpec,
+	Platform, PlatformRequirement, ResourceRequirements, ToolchainId,
 };
 use omp_exec_local::{Config as LocalConfig, LocalBackend};
-use omp_ext::workspace_trust::{TrustDecision, WorkspaceTrust};
-use omp_journal::runlog::{
-	IndependenceCause, IndependenceReason, IndependenceRecord, IndependenceValue,
+use omp_ext::{
+	claude_plugin::{ClaudeCodeHome, ClaudePlugins},
+	evidence_export::{ExportBinding, ExportDependencies},
+	external_agent::WorkflowText,
+	trust::GrantsFileError,
+	workflow_capability::PhaseCapabilities,
+	workspace_trust::{TrustDecision, WorkspaceTrust},
+};
+use omp_journal::{
+	failure::{FailureFacts, GateFact, GateFactResult, Guidance, HostCause, NotEvaluable},
+	runlog::{
+		CapabilityRefusal, Confinement, IndependenceCause, IndependenceReason, IndependenceRecord,
+		IndependenceValue,
+	},
 };
 use omp_session::{ComponentRegistry, Session, SessionError};
 use omp_tool_settings::ToolSettings;
@@ -45,22 +58,30 @@ use tokio::sync::OnceCell;
 use tokio_util::sync::CancellationToken;
 
 use super::{
-	AdwHost, PhaseResult, PhaseSpec, independence,
+	AdwHost, PhaseResult, PhaseSpec, RefusedCommand, WorkflowDefinition, bounds_network,
+	capabilities::{self, Places, Preflight},
+	git_hold::GitHold,
+	independence,
+	key_provider::KeyProvider,
+	needs_isolation,
 	remote::{AdwExecPolicy, AdwRemoteError, SV_EXEC_FALLBACK_LOCAL, SV_EXEC_POLICY, eligible},
+	texts::{EvidenceConfig, FreshGate, TextCollector, evidence_period},
 	verdict,
 };
 use crate::{
 	cfg::CfgFiles,
 	cleanse::checkers::{BinaryResolver as _, FilesystemResolver},
-	delegated_host::{DelegatedHostError, ExecutorRegistry, run_delegated_prompt},
+	delegated_host::{
+		DelegatedHostError, ExecutorRegistry, ExternalAuthorization, run_delegated_prompt,
+	},
 	exec_composer::{REMOTE_POSTURE, RemoteError},
 	headless::{HeadlessError, KernelOptions, compose_kernel, kernel::LaunchExtensionPolicy},
 	verification::{
-		CheckDisposition, CheckObservation, GateVerdict, NativeVerificationError,
+		CheckDisposition, CheckObservation, GateAssessment, GateVerdict, NativeVerificationError,
 		NativeVerificationSpec, PolicyError, VerificationPolicy, native_verification_posture,
 		run_native_verification,
 	},
-	workspace_trust::WorkspaceTrustSource,
+	workspace_trust::{WorkspaceTrustSource, attach_options},
 };
 
 /// A phase that could not be executed.
@@ -112,6 +133,10 @@ pub enum ProductionError {
 	/// A delegated executor could not run the phase's turn.
 	#[error("delegated executor failed the workflow phase")]
 	Delegated(#[from] DelegatedHostError),
+	/// The user's grant file, which holds the authorizations of external
+	/// agents, could not be read.
+	#[error("authorizations of external agents could not be read")]
+	Grants(#[from] GrantsFileError),
 	/// The journal of a delegated phase's turn could not be created.
 	#[error("delegated phase journal could not be created")]
 	DelegatedJournal(#[source] SessionError),
@@ -141,33 +166,48 @@ impl From<RemoteError> for ProductionError {
 
 /// Production owner for one workflow run.
 pub struct ProductionAdwHost {
-	pub(super) root:           PathBuf,
-	data_dir:                  PathBuf,
-	model:                     Str,
-	model_override:            bool,
-	pub(super) ctx:            Arc<omp_con::Ctx>,
-	resolver:                  FilesystemResolver,
+	pub(super) root: PathBuf,
+	data_dir: PathBuf,
+	model: Str,
+	model_override: bool,
+	pub(super) ctx: Arc<omp_con::Ctx>,
+	resolver: FilesystemResolver,
 	/// The workspace trust decision the run executes under: code phases run
 	/// only when it trusts, and model phases' child kernels inherit it.
-	workspace_trust:           TrustDecision,
+	workspace_trust: TrustDecision,
 	/// The project Environment, started by the first code phase: a workflow
 	/// of model phases alone never needs one of its own.
-	environment:               OnceCell<omp_envd::ProjectEnvironment>,
-	exec_policy_override:      Option<AdwExecPolicy>,
+	environment: OnceCell<omp_envd::ProjectEnvironment>,
+	exec_policy_override: Option<AdwExecPolicy>,
 	/// Verification observations collected from a prior verification phase,
 	/// carried forward to subsequent phases for evidence-based judging.
 	verification_observations: parking_lot::Mutex<Vec<CheckObservation>>,
 	/// Verification policy from a prior verification phase, retained so
 	/// downstream judges can evaluate observations against gates.
-	verification_policy:       parking_lot::Mutex<Option<VerificationPolicy>>,
+	verification_policy: parking_lot::Mutex<Option<VerificationPolicy>>,
 	/// The model each native phase dispatched, by phase name, so a later
 	/// `Review` can compare itself to the producers it consumes (ADR 0053 Slice
 	/// B amendment, item 3). A delegated phase records nothing.
-	dispatched_models:         parking_lot::Mutex<BTreeMap<Str, Str>>,
+	dispatched_models: parking_lot::Mutex<BTreeMap<Str, Str>>,
+	/// The text of the workflow that the preflight showed to the user's
+	/// authorizations. Without it no external agent starts.
+	workflow: parking_lot::Mutex<Option<WorkflowText>>,
+	/// What the user granted the run's phases beyond the sandbox settings, for
+	/// that text of the workflow. The grant file is read again before each of
+	/// them starts.
+	capabilities: Vec<PhaseCapabilities>,
 	/// An inference gateway every model phase's child kernel dials instead of
 	/// composing a production stack. `None` in production; set by tests that
 	/// script the provider.
-	gateway:                   Option<omp_rpc::GatewayConnection>,
+	gateway: Option<omp_rpc::GatewayConnection>,
+	/// The source of the key for the evidence store. `None` stores nothing.
+	evidence_keys: Option<Arc<dyn KeyProvider>>,
+	/// Where the texts go that the person wants at the end.
+	judged: Option<TextCollector>,
+	/// The home directory of the user, when it is not the one of the process.
+	home: Option<PathBuf>,
+	/// The verification that the next dispatch has to run again.
+	fresh_gates: parking_lot::Mutex<Vec<FreshGate>>,
 }
 
 impl ProductionAdwHost {
@@ -198,7 +238,13 @@ impl ProductionAdwHost {
 			verification_observations: parking_lot::Mutex::new(Vec::new()),
 			verification_policy: parking_lot::Mutex::new(None),
 			dispatched_models: parking_lot::Mutex::new(BTreeMap::new()),
+			workflow: parking_lot::Mutex::new(None),
+			capabilities: Vec::new(),
 			gateway: None,
+			evidence_keys: None,
+			judged: None,
+			home: None,
+			fresh_gates: parking_lot::Mutex::new(Vec::new()),
 		})
 	}
 
@@ -214,6 +260,350 @@ impl ProductionAdwHost {
 	pub fn with_gateway(mut self, gateway: omp_rpc::GatewayConnection) -> Self {
 		self.gateway = Some(gateway);
 		self
+	}
+
+	/// Runs the phases under what the user granted them ([`Preflight`]). It
+	/// opens nothing that the grant file does not hold too.
+	#[must_use]
+	pub fn with_capabilities(mut self, capabilities: Vec<PhaseCapabilities>) -> Self {
+		self.capabilities = capabilities;
+		self
+	}
+
+	/// Runs a verification phase and keeps what it observed for the phases after
+	/// it.
+	async fn verify(
+		&self,
+		phase: &Phase,
+		spec: &NativeVerificationSpec,
+		attempt: u32,
+		inputs: &[SelectedInput],
+		cancel: &CancellationToken,
+	) -> Result<PhaseResult, ProductionError> {
+		if self.workspace_trust.trust() != WorkspaceTrust::Trusted {
+			return Err(ProductionError::UntrustedWorkspace);
+		}
+		let requirements = verification_requirements(phase, spec, inputs)?;
+		let state =
+			omp_env::project_state::directory(&self.data_dir, &self.root)?.join("verification");
+		let journals = verification_sessions(&state)?;
+		let stem: String = phase
+			.name
+			.as_str()
+			.chars()
+			.map(|c| {
+				if c.is_ascii_alphanumeric() || c == '-' {
+					c
+				} else {
+					'_'
+				}
+			})
+			.collect();
+		let path = journals.join(format!("{stem}-{attempt}-{}.oms", omp_core::Ulid::generate()));
+		let mut session = Session::create_private(&path, ComponentRegistry::standard())
+			.map_err(ProductionError::VerificationJournal)?;
+		match run_native_verification(
+			self.environment().await?,
+			&mut session,
+			&self.root,
+			&state.join("runtime"),
+			spec,
+			requirements,
+			cancel,
+		)
+		.await
+		{
+			Ok(report) => {
+				// Store verification evidence for subsequent phases.
+				*self.verification_observations.lock() = report.observations;
+				*self.verification_policy.lock() = report.policy;
+				let accepted = report.verdict == GateVerdict::Pass;
+				let facts = (!accepted).then(|| {
+					tracing::info!(journal = %path.display(), "verification did not pass");
+					Box::new(report.assessment.as_ref().map_or_else(
+						|| FailureFacts {
+							host: Some(HostCause::VerificationIncomplete),
+							..FailureFacts::default()
+						},
+						gate_facts,
+					))
+				});
+				let correction = facts.as_deref().and_then(FailureFacts::correction);
+				Ok(PhaseResult {
+					accepted,
+					feedback: correction.unwrap_or_else(|| {
+						sf!("{}\nVerification journal: {}", report.feedback, path.display())
+					}),
+					verdict: Some(Str::new_static(if accepted { "accept" } else { "reject" })),
+					independent: None,
+					independence: None,
+					reason: None,
+					criteria: None,
+					confidence: None,
+					probability: None,
+					refusal: None,
+					facts,
+					hint: None,
+				})
+			},
+			Err(_) => {
+				tracing::info!(journal = %path.display(), "verification did not complete");
+				Ok(PhaseResult {
+					accepted:     false,
+					feedback:     Str::new_static(HostCause::VerificationIncomplete.sentence()),
+					verdict:      Some(Str::new_static("reject")),
+					independent:  None,
+					independence: None,
+					reason:       None,
+					criteria:     None,
+					confidence:   None,
+					probability:  None,
+					refusal:      None,
+					facts:        Some(Box::new(FailureFacts {
+						host: Some(HostCause::VerificationIncomplete),
+						..FailureFacts::default()
+					})),
+					hint:         None,
+				})
+			},
+		}
+	}
+
+	/// Runs `gates` after the work of an attempt whose correction was lost. The
+	/// rejection of the first that does not pass.
+	async fn verify_again(
+		&self,
+		gates: Vec<FreshGate>,
+		attempt: u32,
+		cancel: &CancellationToken,
+	) -> Result<Option<PhaseResult>, ProductionError> {
+		if gates.is_empty() {
+			return Ok(None);
+		}
+		self.verification_observations.lock().clear();
+		*self.verification_policy.lock() = None;
+		for gate in gates {
+			if let PhaseSpec::Verification(spec) = &gate.spec {
+				let result = self
+					.verify(&gate.phase, spec, attempt, &gate.inputs, cancel)
+					.await?;
+				if !result.accepted {
+					return Ok(Some(result));
+				}
+			}
+		}
+		Ok(None)
+	}
+
+	/// Whether the child session of a model phase is composed without the
+	/// helpers that run outside the sandbox.
+	fn composed_confined(&self, phase: &Phase) -> bool {
+		needs_isolation(phase.requires) || self.granted(phase).is_some()
+	}
+
+	/// What a phase that is composed confined still has beside the sandbox: the
+	/// extension hosts of the user, and the requests that omp itself sends for a
+	/// tool unless the network of the phase is bounded.
+	async fn beside_confined(&self, phase: &Phase) -> Result<Vec<Str>, ProductionError> {
+		let mut beside = self.extension_hosts().await?;
+		if !bounds_network(phase.requires) {
+			beside.push(Str::new_static("web search and reads of addresses"));
+		}
+		Ok(beside)
+	}
+
+	/// The extension hosts that every model phase starts: those of the user, as
+	/// `child_kernel_options` leaves out the ones of the workspace.
+	async fn extension_hosts(&self) -> Result<Vec<Str>, ProductionError> {
+		let (root, home) = (self.root.clone(), self.home.clone());
+		let disabled = crate::discovery::CL_DISABLED_EXTENSIONS.get(&self.ctx);
+		tokio::task::spawn_blocking(move || {
+			let home = home
+				.or_else(omp_core::dirs::home_dir)
+				.ok_or(DataDirError::HomeUnset)?;
+			Ok::<_, DataDirError>(
+				crate::discovery::native::user_extension_ids(&root, &home, &disabled)
+					.into_iter()
+					.map(|id| sf!("extension host {id}"))
+					.collect(),
+			)
+		})
+		.await
+		.map_err(io::Error::other)?
+		.map_err(omp_envd::EnvdError::from)
+		.map_err(ProductionError::from)
+	}
+
+	/// Looks for the extensions of the user under `home`.
+	#[cfg(test)]
+	fn with_home(mut self, home: PathBuf) -> Self {
+		self.home = Some(home);
+		self
+	}
+
+	/// Stores the texts of the run under a key of `keys`. Without this call no
+	/// text is stored.
+	#[must_use]
+	pub fn with_evidence_keys(mut self, keys: Option<Arc<dyn KeyProvider>>) -> Self {
+		self.evidence_keys = keys;
+		self
+	}
+
+	/// Copies each text that the run judges into `judged`.
+	#[must_use]
+	pub fn with_text_collector(mut self, judged: Option<TextCollector>) -> Self {
+		self.judged = judged;
+		self
+	}
+
+	/// What an authorization of a raw export binds `definition` to under this
+	/// host.
+	///
+	/// # Errors
+	///
+	/// [`DelegatedHostError`] when the program of an external agent is unknown.
+	pub fn export_binding(
+		&self,
+		definition: &WorkflowDefinition,
+	) -> Result<ExportBinding, DelegatedHostError> {
+		let root = fs::canonicalize(&self.root).unwrap_or_else(|_| self.root.clone());
+		let registry = ExecutorRegistry::from_ctx(&self.ctx);
+		let mut dependencies = ExportDependencies::default();
+		for phase in definition.workflow().phases() {
+			let Some(spec) = definition.spec(&phase.name) else {
+				continue;
+			};
+			if matches!(spec, PhaseSpec::Verification(_)) {
+				dependencies.verification_policy = Some(crate::verification::native_policy());
+			}
+			if let Some(executor) = spec.external_agent() {
+				let program = registry.external_program(&ExecutorId::new(executor.as_str()))?;
+				if !dependencies.programs.contains(&program) {
+					dependencies.programs.push(program);
+				}
+			}
+		}
+		Ok(ExportBinding {
+			text:           definition.text_in(&root),
+			model:          self.model.clone(),
+			model_explicit: self.model_override,
+			exec_policy:    Str::new_static(<&'static str>::from(self.exec_policy())),
+			dependencies:   Some(dependencies),
+		})
+	}
+
+	/// What this project may never grant.
+	#[must_use]
+	pub fn places(&self) -> Places {
+		Places::new(&self.root, &self.data_dir, &self.ctx)
+	}
+
+	/// What `phase` was granted, when there is a sandbox to widen for it.
+	fn granted(&self, phase: &Phase) -> Option<&PhaseCapabilities> {
+		if SV_SANDBOX_MODE.get(&self.ctx) == ExecSandboxMode::Off
+			&& SandboxState::Off == probe_sandbox(&self.ctx, &self.root)
+		{
+			return None;
+		}
+		self
+			.capabilities
+			.iter()
+			.find(|held| held.phase.as_str() == phase.name.as_str())
+	}
+
+	/// Why `phase` may not start under what it was granted. Asked for every
+	/// start: the user can take the grant back during a run, and an earlier
+	/// phase can put a link in the way.
+	fn withdrawn(
+		&self,
+		held: &PhaseCapabilities,
+	) -> Result<Option<RefusedCommand>, ProductionError> {
+		let text = self
+			.workflow
+			.lock()
+			.clone()
+			.unwrap_or_else(|| WorkflowText {
+				workspace:       self.root.clone(),
+				workflow:        Str::default(),
+				workflow_digest: Str::default(),
+			});
+		Ok(self.places().admits(&text, &self.capabilities, held)?)
+	}
+
+	/// An environment for one phase alone, under the sandbox settings and
+	/// `held`. The project's daemon has one policy for all its sessions, so a
+	/// phase with a grant cannot share it.
+	async fn granted_environment(
+		&self,
+		held: &PhaseCapabilities,
+		private: Option<&Path>,
+	) -> Result<omp_envd::ProjectEnvironment, ProductionError> {
+		let state_dir = omp_env::project_state::directory(&self.data_dir, &self.root)?;
+		fs::create_dir_all(&state_dir)?;
+		let mut options = attach_options(&self.root, &self.ctx, self.workspace_trust.trust());
+		options.bridges.selected_roster = Some(omp_tools::roster::SelectedRoster::confined());
+		options.bridges.sandbox_grant = self.sandbox_grant(held, private)?;
+		Ok(omp_envd::ProjectEnvironment::attach(&self.root, &state_dir, options).await?)
+	}
+
+	/// The grant of one phase, with the tool caches that it names created. They
+	/// lie in omp's state, so that no project shares them with another or with
+	/// the user.
+	fn sandbox_grant(
+		&self,
+		held: &PhaseCapabilities,
+		private: Option<&Path>,
+	) -> Result<SandboxGrant, ProductionError> {
+		let state_dir = omp_env::project_state::directory(&self.data_dir, &self.root)?;
+		fs::create_dir_all(&state_dir)?;
+		let caches = fs::canonicalize(&state_dir)?.join("caches");
+		for (_, directory) in capabilities::cache_directories(held, &caches) {
+			fs::create_dir_all(directory)?;
+		}
+		Ok(capabilities::sandbox_grant(held, private, &caches))
+	}
+
+	/// Prepares the repository for a phase that may commit, before its sandbox
+	/// is built. `None` for a phase that may not.
+	fn hold_git(
+		&self,
+		held: Option<&PhaseCapabilities>,
+	) -> Result<Result<Option<GitHold>, RefusedCommand>, ProductionError> {
+		let Some(granted) = held.and_then(|held| held.git.as_deref()) else {
+			return Ok(Ok(None));
+		};
+		let state_dir = omp_env::project_state::directory(&self.data_dir, &self.root)?;
+		fs::create_dir_all(&state_dir)?;
+		Ok(GitHold::take(&self.root, granted, &state_dir)
+			.map(Some)
+			.map_err(|error| RefusedCommand {
+				refusal:  git_refusal(granted),
+				// lintx-allow: error-format the refusal is shown as text
+				text:     sf!("it needs git, but {error}"),
+				guidance: None,
+			}))
+	}
+
+	/// The rejection of a phase whose command was refused, with the key of the
+	/// workflow file that would declare what it lacked.
+	fn refused(
+		&self,
+		binary: &str,
+		refusal: &omp_exec::Refusal,
+		stdout: &[u8],
+		stderr: &[u8],
+	) -> PhaseResult {
+		let mut result = refused(binary, refusal, stdout, stderr);
+		if let Some(key) = self.places().key(refusal) {
+			result.feedback = sf!("{}\n{}", crate::refusal::declare(&key), result.feedback);
+			if let Some(facts) = result.facts.as_mut() {
+				facts.guidance = Some(Guidance::DeclareNeed);
+			}
+			if let Some(refusal) = result.refusal.as_mut() {
+				refusal.key = Some(key);
+			}
+		}
+		result
 	}
 
 	/// Overrides the operator's execution policy for this process only.
@@ -251,26 +641,16 @@ impl ProductionAdwHost {
 			.get_or_try_init(|| async {
 				let state_dir = omp_env::project_state::directory(&self.data_dir, &self.root)?;
 				fs::create_dir_all(&state_dir)?;
-				omp_envd::ProjectEnvironment::attach(&self.root, &state_dir, omp_envd::AttachOptions {
-					py_eval:            false,
-					approval_mode:      None,
-					trusted_extensions: Vec::new(),
-					contributed_values: Vec::new(),
-					con:                Arc::clone(&self.ctx),
-					bridges:            omp_envd::RegistryBridges {
-						content: omp_envd::ActiveContentInputs {
-							workspace_trust: self.workspace_trust.trust(),
-							..omp_envd::ActiveContentInputs::default()
-						},
-						..omp_envd::RegistryBridges::default()
-					},
-					spawn_idle_timeout: None,
-					spawn_policy:       CfgFiles::new(Some(&self.root))
-						.ok()
-						.and_then(|files| files.daemon_policy(self.workspace_trust.trust()).ok()),
-				})
-				.await
-				.map_err(ProductionError::from)
+				let environment = omp_envd::ProjectEnvironment::attach(
+					&self.root,
+					&state_dir,
+					attach_options(&self.root, &self.ctx, self.workspace_trust.trust()),
+				)
+				.await?;
+				if let Some(notice) = &environment.fallback_notice {
+					eprintln!("{notice}");
+				}
+				Ok(environment)
 			})
 			.await
 	}
@@ -283,16 +663,26 @@ impl ProductionAdwHost {
 	async fn run_child(
 		&self,
 		prompt: Str,
-		kind: PhaseKind,
+		correction: Option<&Str>,
+		phase: &Phase,
+		held: Option<&PhaseCapabilities>,
+		private: Option<&Path>,
 		cancel: &CancellationToken,
 	) -> Result<(Str, Option<Str>), ProductionError> {
-		let (model, model_override) = self.model_phase_selector_for(kind);
+		let (model, model_override) = self.model_phase_selector_for(phase.kind);
 		let _restore =
 			(model_override && !self.model_override).then(|| RestoreModel::capture(&self.ctx));
 		let (mut kernel, mut session, _) =
 			compose_kernel(&self.data_dir, &self.root, model, Arc::clone(&self.ctx), KernelOptions {
 				gateway: self.gateway.clone(),
 				no_tools: self.gateway.is_some(),
+				confined: needs_isolation(phase.requires) || held.is_some(),
+				offline: bounds_network(phase.requires),
+				withheld: holds_judge_text(phase.kind, correction),
+				sandbox_grant: held
+					.map(|held| self.sandbox_grant(held, private))
+					.transpose()?
+					.unwrap_or_default(),
 				..child_kernel_options(&self.workspace_trust, model_override)
 			})
 			.await?;
@@ -306,12 +696,58 @@ impl ProductionAdwHost {
 				omp_agent::TurnInput { text: prompt, attachments: Vec::new() },
 				omp_agent::RunControl::new(cancel.clone(), None),
 			)
-			.await?;
-		Ok((outcome.assistant_text, dispatched))
+			.await;
+		Ok((outcome?.assistant_text, dispatched))
+	}
+
+	/// Whether `command` of a phase goes to the remote runner. omp verifies
+	/// nothing there, so a phase that requires isolation stays on this machine
+	/// wherever the policy leaves a choice. A phase with a grant always stays:
+	/// the grant widens the sandbox here and nothing elsewhere.
+	fn goes_remote(&self, phase: &Phase, binary: &str, args: &[Str]) -> bool {
+		if self
+			.capabilities
+			.iter()
+			.any(|held| held.phase.as_str() == phase.name.as_str())
+		{
+			return false;
+		}
+		match self.exec_policy() {
+			AdwExecPolicy::RemoteOnly => eligible(binary, args),
+			AdwExecPolicy::RemotePreferred => {
+				!needs_isolation(phase.requires) && eligible(binary, args)
+			},
+			_ => false,
+		}
+	}
+
+	/// The user's authorization to start `executor`, or the refusal without one.
+	/// Read again for every start: the user can take it back during a run, and
+	/// the program can change.
+	fn authorize(
+		&self,
+		registry: &ExecutorRegistry,
+		executor: &ExecutorId,
+	) -> Result<Result<ExternalAuthorization, RefusedCommand>, ProductionError> {
+		let agent = registry.external_program(executor)?;
+		let text = self.workflow.lock().clone();
+		let found = match &text {
+			Some(text) => ExternalAuthorization::find(&self.data_dir, text, agent.clone())?,
+			None => None,
+		};
+		Ok(found.ok_or_else(|| {
+			let text = text.unwrap_or_else(|| WorkflowText {
+				workspace:       self.root.clone(),
+				workflow:        Str::default(),
+				workflow_digest: Str::default(),
+			});
+			crate::refusal::external_agent(&text, &agent)
+		}))
 	}
 
 	/// Runs one model phase's turn on a delegated executor (ADR 0052 D6) and
-	/// returns the agent's final text.
+	/// returns the agent's final text, or the refusal to start an agent that the
+	/// user did not authorize.
 	///
 	/// The turn is journaled under `<data dir>/adw/delegated` and kept.
 	/// Permission prompts are denied: an ADW run has no approver (`DenyAll`),
@@ -321,13 +757,17 @@ impl ProductionAdwHost {
 		&self,
 		executor: &str,
 		prompt: &Str,
+		correction: Option<&Str>,
 		phase: &Phase,
 		attempt: u32,
 		cancel: &CancellationToken,
-	) -> Result<Str, ProductionError> {
+	) -> Result<Result<Str, RefusedCommand>, ProductionError> {
 		let registry = ExecutorRegistry::from_ctx(&self.ctx);
-		let journals = self.data_dir.join("adw").join("delegated");
-		fs::create_dir_all(&journals)?;
+		let authorization = match self.authorize(&registry, &ExecutorId::new(executor))? {
+			Ok(authorization) => authorization,
+			Err(refused) => return Ok(Err(refused)),
+		};
+		let journals = omp_journal::create_adw_directory(&self.data_dir, "delegated")?;
 		let stem: String = phase
 			.name
 			.as_str()
@@ -344,11 +784,12 @@ impl ProductionAdwHost {
 			.duration_since(std::time::UNIX_EPOCH)
 			.map_or(0, |elapsed| elapsed.as_millis());
 		let path = journals.join(format!("{stem}-{attempt}-{stamp}.oms"));
-		let mut session = Session::create(&path, ComponentRegistry::standard())
+		let mut session = delegated_session(&path, phase.kind, correction)
 			.map_err(ProductionError::DelegatedJournal)?;
 		let answer = run_delegated_prompt(
 			&registry,
 			&ExecutorId::new(executor),
+			Some(&authorization),
 			&self.root,
 			prompt,
 			DenyAll,
@@ -359,7 +800,7 @@ impl ProductionAdwHost {
 		if answer.report.end != TurnEnd::Completed {
 			return Err(ProductionError::DelegatedIncomplete);
 		}
-		Ok(answer.text)
+		Ok(Ok(answer.text))
 	}
 
 	/// Chooses the selector and its explicitness for every model phase.
@@ -431,8 +872,73 @@ impl ProductionAdwHost {
 		self.model_phase_selector()
 	}
 
+	/// The run's posture, with what `held` adds to it.
+	fn granted_posture(&self, held: Option<&PhaseCapabilities>) -> Result<Posture, ProductionError> {
+		let mut posture = self.posture()?;
+		let Some(held) = held else {
+			return Ok(posture);
+		};
+		if !held.cache.is_empty() || held.write.iter().any(|path| !path.starts_with(&self.root)) {
+			// No scope means "the workspace and one more directory". The looser
+			// one is the claim that holds.
+			posture.write = WriteScope::Unconfined;
+		} else if !held.write.is_empty() {
+			posture.write = posture.write.max(WriteScope::WorkspaceWrite);
+		}
+		if let Some(git) = &held.git {
+			posture.write = posture.write.max(if git.starts_with(&self.root) {
+				WriteScope::WorkspaceWrite
+			} else {
+				WriteScope::Unconfined
+			});
+		}
+		if !held.network.is_empty() {
+			posture.network = posture.network.max(NetworkScope::Scoped);
+		}
+		Ok(posture)
+	}
+
 	async fn run_command(
 		&self,
+		phase: &Phase,
+		binary: &str,
+		args: &[Str],
+		cwd: Option<&str>,
+		cancel: &CancellationToken,
+	) -> Result<PhaseResult, ProductionError> {
+		let held = self.granted(phase);
+		if let Some(held) = held
+			&& let Some(refused) = self.withdrawn(held)?
+		{
+			return Ok(unstarted(refused));
+		}
+		let hold = match self.hold_git(held)? {
+			Ok(hold) => hold,
+			Err(refused) => return Ok(unstarted(refused)),
+		};
+		let directory = hold.as_ref().map(GitHold::directory);
+		let private = match held {
+			Some(held) => Some(self.granted_environment(held, directory.as_deref()).await?),
+			None => None,
+		};
+		let result =
+			Box::pin(self.run_command_in(private.as_ref(), held, phase, binary, args, cwd, cancel))
+				.await;
+		let Some(hold) = hold else {
+			return result;
+		};
+		// Ends the sandbox and what still runs in it.
+		drop(private);
+		imported(hold, cancel)
+			.await
+			.map_or(result, |refused| Ok(unstarted(refused)))
+	}
+
+	#[allow(clippy::too_many_arguments, reason = "one command with what its phase was granted")]
+	async fn run_command_in(
+		&self,
+		private: Option<&omp_envd::ProjectEnvironment>,
+		held: Option<&PhaseCapabilities>,
 		phase: &Phase,
 		binary: &str,
 		args: &[Str],
@@ -446,9 +952,7 @@ impl ProductionAdwHost {
 		// Local-preferred: local only (RemoteRequired dispatch is handled by the
 		// adapter; at the driver level the binary is already resolved locally).
 		// Local-only: always local.
-		if matches!(policy, AdwExecPolicy::RemoteOnly | AdwExecPolicy::RemotePreferred)
-			&& eligible(binary, args)
-		{
+		if self.goes_remote(phase, binary, args) {
 			let result = self.run_remote(phase, args, cwd, cancel).await;
 			match result {
 				Ok(result) => return Ok(result),
@@ -476,14 +980,17 @@ impl ProductionAdwHost {
 			.resolver
 			.resolve(&[binary])
 			.ok_or_else(|| ProductionError::UnresolvedBinary { binary: Str::new(binary) })?;
-		let environment = self.environment_owner().await?;
+		let environment = match private {
+			Some(private) => private,
+			None => self.environment_owner().await?,
+		};
 		let platform = local_platform();
 		let backend = LocalBackend::new(LocalConfig {
 			id: BackendId::new_static("local"),
 			root: self.root.clone(),
 			host: environment.exec_host(),
 			platform,
-			enforced: self.posture()?,
+			enforced: self.granted_posture(held)?,
 		});
 		let mut argv = Vec::with_capacity(args.len() + 1);
 		argv.push(Str::new(resolved.to_string_lossy()));
@@ -511,6 +1018,9 @@ impl ProductionAdwHost {
 		};
 		let mut run = match backend.start(request).await {
 			Ok(run) => run,
+			Err(ExecutionError::Refused { refusal }) => {
+				return Ok(self.refused(binary, &refusal, b"", b""));
+			},
 			Err(error) if matches!(&error, ExecutionError::Infrastructure { .. }) => {
 				// The command never started, so this is not a sandbox denial: name the
 				// failure and every cause it carries (a refused relay, a launch error).
@@ -531,6 +1041,9 @@ impl ProductionAdwHost {
 					criteria:     None,
 					confidence:   None,
 					probability:  None,
+					refusal:      None,
+					facts:        None,
+					hint:         None,
 				});
 			},
 			Err(error) => return Err(ProductionError::Execution(error)),
@@ -561,8 +1074,7 @@ impl ProductionAdwHost {
 								reason: None,
 								criteria: None,
 								confidence: None,
-								probability: None,
-							});
+								probability: None, refusal: None, facts: Some(Box::new(FailureFacts { host: Some(HostCause::Cancelled), ..FailureFacts::default() })), hint: None, });
 					 },
 				 };
 			match event {
@@ -583,6 +1095,9 @@ impl ProductionAdwHost {
 						criteria:     None,
 						confidence:   None,
 						probability:  None,
+						refusal:      None,
+						facts:        None,
+						hint:         None,
 					});
 				},
 				Some(ExecutionEvent::Settled(Ok(result))) => {
@@ -590,17 +1105,30 @@ impl ProductionAdwHost {
 						StrMut::new(format!("`{binary}` ended with {:?}\n", result.outcome));
 					feedback.push_str(&String::from_utf8_lossy(&stdout));
 					feedback.push_str(&String::from_utf8_lossy(&stderr));
+					let hint = [&stderr, &stdout]
+						.into_iter()
+						.find_map(|output| omp_exec_local::reported_refusal(output))
+						.and_then(|path| self.places().write_key(Path::new(path)))
+						.map(|key| {
+							sf!("If the report of `{binary}` is right: {}", crate::refusal::declare(&key))
+						});
 					return Ok(PhaseResult {
-						accepted:     false,
-						feedback:     feedback.freeze(),
-						verdict:      None,
-						independent:  None,
+						accepted: false,
+						feedback: feedback.freeze(),
+						verdict: None,
+						independent: None,
 						independence: None,
-						reason:       None,
-						criteria:     None,
-						confidence:   None,
-						probability:  None,
+						reason: None,
+						criteria: None,
+						confidence: None,
+						probability: None,
+						refusal: None,
+						facts: Some(Box::new(super::failed_command(binary, result.outcome))),
+						hint,
 					});
+				},
+				Some(ExecutionEvent::Settled(Err(ExecutionError::Refused { refusal }))) => {
+					return Ok(self.refused(binary, &refusal, &stdout, &stderr));
 				},
 				Some(ExecutionEvent::Settled(Err(error))) => {
 					return Err(ProductionError::Execution(error));
@@ -613,6 +1141,83 @@ impl ProductionAdwHost {
 				},
 			}
 		}
+	}
+}
+
+fn git_refusal(target: &Path) -> CapabilityRefusal {
+	CapabilityRefusal {
+		capability:  Str::new_static("git"),
+		target:      Some(Str::from(target.to_string_lossy())),
+		enforced_by: Str::new_static("host"),
+		key:         None,
+	}
+}
+
+/// Imports what a phase committed, unless the user stopped it. Returns the
+/// refusal of a phase that left more than that.
+async fn imported(hold: GitHold, cancel: &CancellationToken) -> Option<RefusedCommand> {
+	if cancel.is_cancelled() {
+		return None;
+	}
+	let granted = hold.granted().to_path_buf();
+	let problem = match tokio::task::spawn_blocking(move || hold.import()).await {
+		Ok(Ok(())) => return None,
+		// lintx-allow: error-format the refusal is shown as text
+		Ok(Err(error)) => sf!("{error}"),
+		// lintx-allow: error-format the refusal is shown as text
+		Err(error) => sf!("{error}"),
+	};
+	Some(RefusedCommand {
+		refusal:  git_refusal(&granted),
+		text:     sf!(
+				"omp does not take over what the phase committed: {problem}.\nThe commits, branches \
+				 and 			 staged files of the project are as before the phase. The files are as the \
+				 phase left them."
+			),
+		guidance: None,
+	})
+}
+
+/// The rejection of a phase that its host did not start.
+fn unstarted(refused: RefusedCommand) -> PhaseResult {
+	let guidance = refused
+		.guidance
+		.or_else(|| Some(Guidance::of(&refused.refusal)));
+	PhaseResult {
+		accepted:     false,
+		feedback:     refused.text,
+		verdict:      None,
+		independent:  None,
+		independence: None,
+		reason:       None,
+		criteria:     None,
+		confidence:   None,
+		probability:  None,
+		refusal:      Some(refused.refusal),
+		facts:        Some(Box::new(FailureFacts { guidance, ..FailureFacts::default() })),
+		hint:         None,
+	}
+}
+
+/// The rejection of a phase whose command was refused.
+fn refused(binary: &str, refusal: &omp_exec::Refusal, stdout: &[u8], stderr: &[u8]) -> PhaseResult {
+	PhaseResult {
+		accepted:     false,
+		feedback:     crate::refusal::explain(binary, refusal, stdout, stderr),
+		verdict:      None,
+		independent:  None,
+		independence: None,
+		reason:       None,
+		criteria:     None,
+		confidence:   None,
+		probability:  None,
+		refusal:      Some(crate::refusal::record(refusal)),
+		facts:        Some(Box::new(FailureFacts {
+			program: Some(Str::new(binary)),
+			guidance: Some(crate::refusal::guidance(refusal)),
+			..FailureFacts::default()
+		})),
+		hint:         None,
 	}
 }
 
@@ -677,17 +1282,123 @@ impl AdwHost for ProductionAdwHost {
 		&self.root
 	}
 
-	fn phase_posture(&self, _phase: &Phase, spec: &PhaseSpec) -> Result<Posture, Self::Error> {
+	fn holds_requirement(&self, phase: &Phase, state: Confinement) -> bool {
+		// `requires` bounds what the sandbox allows, and `composed_confined` keeps
+		// the helpers without one away. What is left beside the sandbox makes the
+		// record partly confined and takes no capability from the phase.
+		state.isolates() || (state == Confinement::PartlyConfined && self.composed_confined(phase))
+	}
+
+	fn evidence(&self) -> EvidenceConfig {
+		let period = evidence_period(&self.ctx);
+		EvidenceConfig {
+			keys: self.evidence_keys.clone(),
+			period,
+			judged: self.judged.clone(),
+			..EvidenceConfig::default()
+		}
+	}
+
+	fn run_gates_again(&self, gates: Vec<FreshGate>) -> bool {
+		*self.fresh_gates.lock() = gates;
+		true
+	}
+
+	fn phase_posture(&self, phase: &Phase, spec: &PhaseSpec) -> Result<Posture, Self::Error> {
 		if matches!(spec, PhaseSpec::Verification(_)) {
 			return Ok(native_verification_posture(&self.root)?);
 		}
 		if let PhaseSpec::Command { binary, args, .. } = spec
 			&& self.exec_policy() == AdwExecPolicy::RemoteOnly
-			&& eligible(binary, args)
+			&& self.goes_remote(phase, binary, args)
 		{
 			return Ok(REMOTE_POSTURE);
 		}
-		self.posture()
+		if spec.external_agent().is_some() {
+			// What the agent's own sandbox claims is not verified.
+			return Ok(Posture {
+				write:    WriteScope::Unconfined,
+				network:  NetworkScope::Unrestricted,
+				approval: ApprovalScope::Yolo,
+			});
+		}
+		self.granted_posture(self.granted(phase))
+	}
+
+	async fn confinement(
+		&self,
+		phase: &Phase,
+		spec: &PhaseSpec,
+	) -> Result<Confinement, Self::Error> {
+		let confined = match spec {
+			PhaseSpec::Command { binary, args, .. } => {
+				if self.goes_remote(phase, binary, args) {
+					return Ok(Confinement::UnverifiedExternal);
+				}
+				// Asked of the host that runs the command, not of the settings. An
+				// untrusted workspace starts neither.
+				self.workspace_trusted()
+					&& self
+						.environment_owner()
+						.await?
+						.exec_host()
+						.confinement()
+						.write != WriteScope::Unconfined
+			},
+			PhaseSpec::Verification(_) => {
+				native_verification_posture(&self.root)?.write != WriteScope::Unconfined
+			},
+			PhaseSpec::Prompt { .. } => {
+				if spec.external_agent().is_some() {
+					return Ok(Confinement::UnverifiedExternal);
+				}
+				let confined = self.posture()?.write != WriteScope::Unconfined;
+				// Without a requirement such a phase keeps its MCP servers and the
+				// like, which run outside the sandbox (`run_child`). With one it
+				// can still have a way past the sandbox (`beside_confined`).
+				if confined
+					&& (!self.composed_confined(phase) || !self.beside_confined(phase).await?.is_empty())
+				{
+					return Ok(Confinement::PartlyConfined);
+				}
+				confined
+			},
+		};
+		Ok(if confined {
+			Confinement::OmpConfined
+		} else {
+			Confinement::Unconfined
+		})
+	}
+
+	async fn unconfined_programs(&self, phase: &Phase) -> Result<Vec<Str>, Self::Error> {
+		if self.composed_confined(phase) {
+			return self.beside_confined(phase).await;
+		}
+		let hosts = self.extension_hosts().await?;
+		let (data_dir, root) = (self.data_dir.clone(), self.root.clone());
+		let (ctx, trust) = (Arc::clone(&self.ctx), self.workspace_trust.trust());
+		let programs = tokio::task::spawn_blocking(move || {
+			let plugins =
+				ClaudePlugins::resolve(&data_dir, &root, ClaudeCodeHome::detect().as_ref(), trust);
+			let content = omp_envd::ActiveContentInputs {
+				agent_plugin_roots: crate::plugin_commands::agent_plugin_roots(&[], &plugins),
+				command_approvals: plugins.command_approvals.clone(),
+				claude_plugins: plugins
+					.plugins
+					.iter()
+					.filter(|plugin| plugin.claude_components().is_some())
+					.cloned()
+					.collect(),
+				workspace_trust: trust,
+				..omp_envd::ActiveContentInputs::default()
+			};
+			omp_envd::unconfined::programs(&root, &ctx, &content)
+		})
+		.await
+		.map_err(io::Error::other)?
+		.map_err(omp_envd::EnvdError::from)?;
+		Ok(programs.into_iter().chain(hosts).collect())
 	}
 
 	fn posture(&self) -> Result<Posture, Self::Error> {
@@ -749,6 +1460,74 @@ impl AdwHost for ProductionAdwHost {
 		}
 	}
 
+	async fn preflight(
+		&self,
+		definition: &WorkflowDefinition,
+		phase: &Phase,
+		spec: &PhaseSpec,
+	) -> Result<Option<RefusedCommand>, Self::Error> {
+		*self.workflow.lock() = Some(definition.text_in(&self.root));
+		if let Some(executor) = spec.external_agent() {
+			self.admit(phase, spec)?;
+			if needs_isolation(phase.requires) {
+				// No authorization would let this phase run.
+				return Ok(Some(crate::refusal::isolation(
+					Confinement::UnverifiedExternal,
+					Some(executor),
+				)));
+			}
+			let registry = ExecutorRegistry::from_ctx(&self.ctx);
+			return Ok(self
+				.authorize(&registry, &ExecutorId::new(executor.as_str()))?
+				.err());
+		}
+		if !definition.needs(&phase.name).is_empty() {
+			if !self.workspace_trusted() {
+				// Trust in the project is necessary for a grant, not a part of it.
+				return Err(ProductionError::UntrustedWorkspace);
+			}
+			let places = self.places();
+			let preflight = Preflight { definition, places: &places };
+			if let Some(refused) = preflight.check(phase, &self.capabilities)? {
+				return Ok(Some(refused));
+			}
+		}
+		if let Some(held) = self.granted(phase) {
+			let hold = match self.hold_git(Some(held))? {
+				Ok(hold) => hold,
+				Err(refused) => return Ok(Some(refused)),
+			};
+			// Without a sandbox the environment below would not open at all.
+			let shared = self.environment_owner().await?.exec_host();
+			let refusal = match shared.command_refusal() {
+				Some(refusal) => Some(refusal),
+				None => self
+					.granted_environment(held, hold.as_ref().map(GitHold::directory).as_deref())
+					.await?
+					.exec_host()
+					.command_refusal(),
+			};
+			return Ok(refusal.map(|refusal| RefusedCommand {
+				refusal:  crate::refusal::record(&refusal),
+				text:     crate::refusal::explain(phase.name.as_str(), &refusal, b"", b""),
+				guidance: Some(crate::refusal::guidance(&refusal)),
+			}));
+		}
+		let PhaseSpec::Command { binary, args, .. } = spec else {
+			return Ok(None);
+		};
+		// `admit` refuses an untrusted workspace, which must start no environment.
+		if self.goes_remote(phase, binary, args) || !self.workspace_trusted() {
+			return Ok(None);
+		}
+		let host = self.environment_owner().await?.exec_host();
+		Ok(host.command_refusal().map(|refusal| RefusedCommand {
+			refusal:  crate::refusal::record(&refusal),
+			text:     crate::refusal::explain(binary, &refusal, b"", b""),
+			guidance: Some(crate::refusal::guidance(&refusal)),
+		}))
+	}
+
 	async fn dispatch(
 		&self,
 		phase: &Phase,
@@ -758,104 +1537,63 @@ impl AdwHost for ProductionAdwHost {
 		inputs: &[SelectedInput],
 		cancel: &CancellationToken,
 	) -> Result<PhaseResult, Self::Error> {
+		let gates = std::mem::take(&mut *self.fresh_gates.lock());
 		match spec {
-			PhaseSpec::Verification(spec) => {
-				if self.workspace_trust.trust() != WorkspaceTrust::Trusted {
-					return Err(ProductionError::UntrustedWorkspace);
-				}
-				let requirements = verification_requirements(phase, spec, inputs)?;
-				let state =
-					omp_env::project_state::directory(&self.data_dir, &self.root)?.join("verification");
-				let journals = state.join("sessions");
-				fs::create_dir_all(&journals)?;
-				let stem: String = phase
-					.name
-					.as_str()
-					.chars()
-					.map(|c| {
-						if c.is_ascii_alphanumeric() || c == '-' {
-							c
-						} else {
-							'_'
-						}
-					})
-					.collect();
-				let path =
-					journals.join(format!("{stem}-{attempt}-{}.oms", omp_core::Ulid::generate()));
-				let mut session = Session::create(&path, ComponentRegistry::standard())
-					.map_err(ProductionError::VerificationJournal)?;
-				match run_native_verification(
-					self.environment().await?,
-					&mut session,
-					&self.root,
-					&state.join("runtime"),
-					spec,
-					requirements,
-					cancel,
-				)
-				.await
-				{
-					Ok(report) => {
-						// Store verification evidence for subsequent phases.
-						*self.verification_observations.lock() = report.observations;
-						*self.verification_policy.lock() = report.policy;
-						Ok(PhaseResult {
-							accepted:     report.verdict == GateVerdict::Pass,
-							feedback:     sf!(
-								"{}\nVerification journal: {}",
-								report.feedback,
-								path.display()
-							),
-							verdict:      Some(match report.verdict {
-								GateVerdict::Pass => Str::new_static("accept"),
-								GateVerdict::Fail => Str::new_static("reject"),
-								GateVerdict::Inconclusive => Str::new_static("reject"),
-							}),
-							independent:  None,
-							independence: None,
-							reason:       None,
-							criteria:     None,
-							confidence:   None,
-							probability:  None,
-						})
-					},
-					Err(_) => Ok(PhaseResult {
-						accepted:     false,
-						feedback:     sf!(
-							"INCONCLUSIVE: native verification did not complete; inspect the retained \
-							 session.\nVerification journal: {}",
-							path.display()
-						),
-						verdict:      Some(Str::new_static("reject")),
-						independent:  None,
-						independence: None,
-						reason:       None,
-						criteria:     None,
-						confidence:   None,
-						probability:  None,
-					}),
-				}
-			},
+			PhaseSpec::Verification(spec) => self.verify(phase, spec, attempt, inputs, cancel).await,
 			PhaseSpec::Command { binary, args, cwd } => {
-				self
+				let result = self
 					.run_command(phase, binary.as_str(), args, cwd.as_deref(), cancel)
-					.await
+					.await?;
+				if result.accepted
+					&& let Some(rejected) = Box::pin(self.verify_again(gates, attempt, cancel)).await?
+				{
+					return Ok(rejected);
+				}
+				Ok(result)
 			},
-			PhaseSpec::Prompt { text, executor, accept_on_claim, .. } => {
+			PhaseSpec::Prompt { text, accept_on_claim, .. } => {
 				let prompt = phase_prompt(phase, text, attempt, correction, inputs);
-				let (answer, dispatched) = match executor {
-					Some(id) if id.as_str() == "native" => {
-						// Native executor routes through run_child (ADR 0052 D5).
-						self.run_child(prompt, phase.kind, cancel).await?
-					},
+				let (answer, dispatched) = match spec.external_agent() {
 					Some(id) => {
 						// A delegated executor's route is not a model, so none is recorded.
-						let answer = self
-							.run_delegated(id.as_str(), &prompt, phase, attempt, cancel)
-							.await?;
-						(answer, None)
+						match self
+							.run_delegated(id.as_str(), &prompt, correction, phase, attempt, cancel)
+							.await?
+						{
+							Ok(answer) => (answer, None),
+							Err(refused) => return Ok(unstarted(refused)),
+							Err(refused) => return Ok(unstarted(refused)),
+						}
 					},
-					None => self.run_child(prompt, phase.kind, cancel).await?,
+					// `native` names the same path (ADR 0052 D5).
+					None => {
+						let held = self.granted(phase);
+						if let Some(held) = held
+							&& let Some(refused) = self.withdrawn(held)?
+						{
+							return Ok(unstarted(refused));
+						}
+						let hold = match self.hold_git(held)? {
+							Ok(hold) => hold,
+							Err(refused) => return Ok(unstarted(refused)),
+						};
+						let private = hold.as_ref().map(GitHold::directory);
+						let answer = Box::pin(self.run_child(
+							prompt,
+							correction,
+							phase,
+							held,
+							private.as_deref(),
+							cancel,
+						))
+						.await;
+						if let Some(hold) = hold
+							&& let Some(refused) = imported(hold, cancel).await
+						{
+							return Ok(unstarted(refused));
+						}
+						answer?
+					},
 				};
 				let judge_model = dispatched.clone();
 				match dispatched {
@@ -870,6 +1608,9 @@ impl AdwHost for ProductionAdwHost {
 					None => {
 						self.dispatched_models.lock().remove(phase.name.as_str());
 					},
+				}
+				if let Some(rejected) = Box::pin(self.verify_again(gates, attempt, cancel)).await? {
+					return Ok(rejected);
 				}
 				let observations = self.verification_observations.lock().clone();
 				let policy = self.verification_policy.lock().clone();
@@ -902,6 +1643,42 @@ fn verification_requirements(
 	Ok(Hash32::sum(&bytes))
 }
 
+/// The line before the correction in a prompt.
+const CORRECTION_HEAD: &str = "Correct this rejection:\n";
+
+/// The directory of the sessions of verification phases under `state`. They
+/// hold the raw output of the gates, so nobody else can enter it.
+fn verification_sessions(state: &Path) -> io::Result<PathBuf> {
+	if let Some(parent) = state.parent() {
+		fs::create_dir_all(parent)?;
+	}
+	let sessions = state.join("sessions");
+	omp_journal::secure_directory(state)?;
+	omp_journal::secure_directory(&sessions)?;
+	Ok(sessions)
+}
+
+/// Whether judge text can be anywhere in the session of an attempt: in the
+/// answer of a judge, or in whatever an agent writes after it got a correction.
+/// An agent can repeat the correction in its own words, so no part of such a
+/// session can be told apart as safe, and none of it is written.
+fn holds_judge_text(kind: PhaseKind, correction: Option<&Str>) -> bool {
+	kind == PhaseKind::Review || correction.is_some()
+}
+
+/// The session of one attempt of an external agent.
+fn delegated_session(
+	path: &Path,
+	kind: PhaseKind,
+	correction: Option<&Str>,
+) -> Result<Session, omp_session::SessionError> {
+	let mut session = Session::create_private(path, ComponentRegistry::standard())?;
+	if holds_judge_text(kind, correction) {
+		session.withhold_everything();
+	}
+	Ok(session)
+}
+
 /// Composes the brief one model phase receives.
 ///
 /// The attempt ordinal, the rejection that caused the retry, and the producer
@@ -931,7 +1708,8 @@ fn phase_prompt(
 	text.push('\n');
 	text.push_str(instruction.as_str());
 	if let Some(correction) = correction {
-		text.push_str("\n\nCorrect this rejection:\n");
+		text.push_str("\n\n");
+		text.push_str(CORRECTION_HEAD);
 		text.push_str(correction.as_str());
 	}
 	if phase.kind == PhaseKind::Review {
@@ -963,6 +1741,9 @@ fn judge(kind: PhaseKind, answer: &str) -> PhaseResult {
 			criteria:     None,
 			confidence:   None,
 			probability:  None,
+			refusal:      None,
+			facts:        None,
+			hint:         None,
 		};
 	}
 	verdict::settle(answer, &[])
@@ -983,6 +1764,12 @@ fn judge_delegated(kind: PhaseKind, answer: &str) -> PhaseResult {
 			criteria:     None,
 			confidence:   None,
 			probability:  None,
+			refusal:      None,
+			facts:        Some(Box::new(FailureFacts {
+				host: Some(HostCause::NoResult),
+				..FailureFacts::default()
+			})),
+			hint:         None,
 		};
 	}
 	judge(kind, answer)
@@ -1045,69 +1832,15 @@ fn judge_with_verification(
 					criteria:     None,
 					confidence:   None,
 					probability:  None,
+					refusal:      None,
+					facts:        None,
+					hint:         None,
 				},
-				GateVerdict::Fail => {
-					let failed: Vec<&str> = assessment
-						.checks
-						.iter()
-						.filter(|c| matches!(c.disposition, CheckDisposition::Failed { .. }))
-						.map(|c| c.id.as_str())
-						.collect();
-					PhaseResult {
-						accepted:     false,
-						feedback:     sf!("Verification failed. Failed checks: {}", failed.join(", ")),
-						verdict:      Some(Str::new_static("reject")),
-						independent:  None,
-						independence: None,
-						reason:       None,
-						criteria:     None,
-						confidence:   None,
-						probability:  None,
-					}
-				},
-				GateVerdict::Inconclusive => {
-					let inconclusive: Vec<&str> = assessment
-						.checks
-						.iter()
-						.filter(|c| matches!(c.disposition, CheckDisposition::Inconclusive(_)))
-						.map(|c| c.id.as_str())
-						.collect();
-					PhaseResult {
-						accepted:     false,
-						feedback:     sf!(
-							"Verification inconclusive. Checks: {}",
-							inconclusive.join(", ")
-						),
-						verdict:      Some(Str::new_static("reject")),
-						independent:  None,
-						independence: None,
-						reason:       None,
-						criteria:     None,
-						confidence:   None,
-						probability:  None,
-					}
+				GateVerdict::Fail | GateVerdict::Inconclusive => {
+					rejected_by_gates(gate_facts(&assessment))
 				},
 			},
-			Err(error) => {
-				// The reason is derived from the typed error before formatting, so the
-				// error itself never passes through a formatter (ADR 0035).
-				let reason = unevaluable_reason(&error);
-				PhaseResult {
-					accepted:     false,
-					feedback:     sf!(
-						"Verification could not be evaluated: {}. A required gate that cannot be \
-						 evaluated rejects the phase (ADR 0053 D1).",
-						reason.as_str()
-					),
-					verdict:      Some(Str::new_static("reject")),
-					independent:  None,
-					independence: None,
-					reason:       None,
-					criteria:     None,
-					confidence:   None,
-					probability:  None,
-				}
-			},
+			Err(error) => rejected_by_gates(not_evaluable(&error)),
 		};
 	}
 
@@ -1131,6 +1864,9 @@ fn judge_with_verification(
 			criteria:     None,
 			confidence:   None,
 			probability:  None,
+			refusal:      None,
+			facts:        None,
+			hint:         None,
 		};
 	}
 
@@ -1148,27 +1884,67 @@ fn judge_with_verification(
 		criteria:     None,
 		confidence:   None,
 		probability:  None,
+		refusal:      None,
+		facts:        Some(Box::new(FailureFacts {
+			host: Some(HostCause::NoEvidence),
+			..FailureFacts::default()
+		})),
+		hint:         None,
 	}
 }
 
-/// Names why a policy could not be evaluated, for the rejection feedback.
-///
-/// The match is exhaustive so a new `PolicyError` variant must be given a
-/// reason here, and it carries the identifying fields without formatting the
-/// error itself into the text (ADR 0035).
-fn unevaluable_reason(error: &PolicyError) -> Str {
-	match error {
-		PolicyError::NoRequiredChecks => Str::new_static("the policy declares no required check"),
-		PolicyError::EmptyCheckId { index } => sf!("check {index} has an empty identity"),
-		PolicyError::DuplicateRequirement { id } => {
-			sf!("check `{}` is declared more than once", id.as_str())
-		},
-		PolicyError::UnknownObservation { id } => {
-			sf!("an observation names undeclared check `{}`", id.as_str())
-		},
-		PolicyError::DuplicateObservation { id } => {
-			sf!("check `{}` has more than one observation", id.as_str())
-		},
+/// The rejection of a phase by its gates alone. No judge was asked and no
+/// program is quoted, so the correction is made from the typed facts.
+fn rejected_by_gates(facts: FailureFacts) -> PhaseResult {
+	PhaseResult {
+		accepted:     false,
+		feedback:     facts.correction().unwrap_or_default(),
+		verdict:      Some(Str::new_static("reject")),
+		independent:  None,
+		independence: None,
+		reason:       None,
+		criteria:     None,
+		confidence:   None,
+		probability:  None,
+		refusal:      None,
+		facts:        Some(Box::new(facts)),
+		hint:         None,
+	}
+}
+
+/// Every required check that did not pass, the failed ones first.
+fn gate_facts(assessment: &GateAssessment) -> FailureFacts {
+	let of = |wanted: GateFactResult| {
+		assessment.checks.iter().filter_map(move |check| {
+			let result = match check.disposition {
+				CheckDisposition::Passed { .. } => return None,
+				CheckDisposition::Failed { .. } => GateFactResult::Failed,
+				CheckDisposition::Inconclusive(_) => GateFactResult::Inconclusive,
+			};
+			(check.required && result == wanted).then(|| GateFact { id: check.id.clone(), result })
+		})
+	};
+	FailureFacts {
+		gates: of(GateFactResult::Failed)
+			.chain(of(GateFactResult::Inconclusive))
+			.collect(),
+		..FailureFacts::default()
+	}
+}
+
+/// Why a policy could not be evaluated. A new `PolicyError` does not compile
+/// without a cause.
+fn not_evaluable(error: &PolicyError) -> FailureFacts {
+	let (id, cause) = match error {
+		PolicyError::NoRequiredChecks => (Str::default(), NotEvaluable::NoRequiredChecks),
+		PolicyError::EmptyCheckId { .. } => (Str::default(), NotEvaluable::EmptyCheckId),
+		PolicyError::DuplicateRequirement { id } => (id.clone(), NotEvaluable::DuplicateRequirement),
+		PolicyError::UnknownObservation { id } => (id.clone(), NotEvaluable::UnknownObservation),
+		PolicyError::DuplicateObservation { id } => (id.clone(), NotEvaluable::DuplicateObservation),
+	};
+	FailureFacts {
+		gates: vec![GateFact { id, result: GateFactResult::NotEvaluable(cause) }],
+		..FailureFacts::default()
 	}
 }
 
@@ -1734,6 +2510,9 @@ requires = { network = "disabled" }
 				criteria:     None,
 				confidence:   None,
 				probability:  None,
+				refusal:      None,
+				facts:        None,
+				hint:         None,
 			},
 			Err(error) => panic!("dispatch: {error:?}"),
 		}
@@ -2249,5 +3028,167 @@ requires = { network = "disabled" }
 			.expect("record");
 		assert_eq!(record.value, IndependenceValue::NotIndependent);
 		assert_eq!(record.cause, Some(IndependenceCause::ExplicitModel));
+	}
+
+	/// Installs an extension of the user as `omp` finds it.
+	fn install_extension(home: &Path) {
+		let root = home
+			.join(omp_core::dirs::CONFIG_DIR_NAME)
+			.join("agent/extensions/probe");
+		let module = root.join("src/probe");
+		fs::create_dir_all(&module).expect("module");
+		fs::write(root.join("omp.toml"), "id = \"probe\"\nentry = \"probe\"\n").expect("manifest");
+		fs::write(module.join("__init__.py"), "").expect("source");
+	}
+
+	/// ADR 0053 D6-G13 item 11,
+	/// `confinement_follows_the_effective_capabilities`: each way past the
+	/// sandbox makes the record partly confined and is named. None of them is
+	/// taken away, so the phase still starts.
+	#[tokio::test]
+	async fn confinement_follows_the_effective_capabilities() {
+		use omp_adw::{NetworkScope, WriteScope};
+		const WEB: &str = "web search and reads of addresses";
+		const EXTENSION: &str = "extension host probe";
+		let write = Requirement::default().writing(WriteScope::WorkspaceWrite);
+		let bounded = Requirement { network: Some(NetworkScope::Scoped), ..write };
+		for (requires, extension, beside) in [
+			(bounded, false, vec![]),
+			(write, false, vec![WEB]),
+			(bounded, true, vec![EXTENSION]),
+			(write, true, vec![EXTENSION, WEB]),
+		] {
+			let project = tempfile::tempdir().expect("project");
+			let home = tempfile::tempdir().expect("home");
+			if extension {
+				install_extension(home.path());
+			}
+			let ctx = omp_con::Ctx::builder().build();
+			SV_SANDBOX_MODE
+				.set(&ctx, ExecSandboxMode::WorkspaceWrite)
+				.expect("sandbox");
+			let host = host(project.path(), ctx).with_home(home.path().to_path_buf());
+			if host.posture().expect("posture").write == WriteScope::Unconfined {
+				assert!(
+					std::env::var_os("OMP_REQUIRE_LIVE_BUBBLEWRAP").is_none(),
+					"OMP_REQUIRE_LIVE_BUBBLEWRAP is set but no sandbox is available"
+				);
+				eprintln!("NOT EXERCISED: this host has no sandbox");
+				return;
+			}
+			let phase = Phase::new(PhaseName::new("agent"), PhaseKind::Agent).requiring(requires);
+			let spec = PhaseSpec::Prompt {
+				text:            Str::new_static("Work."),
+				executor:        None,
+				accept_on_claim: true,
+			};
+			let state = host.confinement(&phase, &spec).await.expect("confinement");
+			assert_eq!(state.isolates(), beside.is_empty(), "{beside:?}: {state}");
+			if !beside.is_empty() {
+				assert_eq!(state, Confinement::PartlyConfined);
+				assert_eq!(host.unconfined_programs(&phase).await.expect("paths"), beside);
+			}
+			assert!(host.holds_requirement(&phase, state), "the phase still starts");
+			assert!(!host.holds_requirement(&phase, Confinement::Unconfined), "control");
+			let ordinary = Phase::new(PhaseName::new("agent"), PhaseKind::Agent);
+			assert!(!host.holds_requirement(&ordinary, Confinement::PartlyConfined), "control");
+		}
+	}
+
+	/// Also where an older omp made the directories open to others.
+	#[cfg(unix)]
+	#[test]
+	fn the_output_of_the_gates_is_private() {
+		use std::os::unix::fs::PermissionsExt as _;
+		let mode = |path: &Path| fs::metadata(path).expect("directory").permissions().mode() & 0o777;
+		let dir = tempfile::tempdir().expect("dir");
+		let state = dir.path().join("project/verification");
+		fs::create_dir_all(state.join("sessions")).expect("old directories");
+		for old in [state.clone(), state.join("sessions")] {
+			fs::set_permissions(&old, fs::Permissions::from_mode(0o755)).expect("open");
+		}
+		let sessions = verification_sessions(&state).expect("sessions");
+		assert_eq!((mode(&state), mode(&sessions)), (0o700, 0o700));
+		assert_eq!(mode(state.parent().expect("project")), 0o755, "control: the parent stays");
+	}
+
+	/// ADR 0053 D6-G13 item 11: an external agent that repeats the feedback in
+	/// its own words, and a judge, leave nothing of it in their session files.
+	#[tokio::test]
+	async fn a_session_keeps_no_judge_text() {
+		use omp_agent::delegated::{
+			Capabilities, CliVersion, DelegatedEvent, DelegatedPolicy, Feature, FeatureSet,
+			LifecycleEvent, TurnId, VersionRange,
+			mock::{MockExecutor, Step},
+		};
+
+		const REPEATED: &str = "The reviewer says sk-live-1 is hard-coded.";
+		let dir = tempfile::tempdir().expect("dir");
+		let correction = Str::new_static("token sk-live-1 is hard-coded in config.rs");
+		for (name, kind, correction, kept) in [
+			("retry", PhaseKind::Agent, Some(&correction), false),
+			("judge", PhaseKind::Review, None, false),
+			("control", PhaseKind::Agent, None, true),
+		] {
+			let home = dir.path().join(name);
+			fs::create_dir(&home).expect("home");
+			let mut session =
+				delegated_session(&home.join("session.oms"), kind, correction).expect("session");
+			let executor = MockExecutor::new(Capabilities::new(
+				ExecutorId::new_static("mock"),
+				VersionRange { min_inclusive: CliVersion::new(1, 0, 0), max_exclusive: None },
+				FeatureSet::EMPTY
+					.with(Feature::WorkingDirectoryInheritance)
+					.with(Feature::StreamingText)
+					.with(Feature::UsageReporting),
+				vec![DelegatedPolicy::STRICTEST],
+			));
+			let turn = TurnId::new(Str::new_static("turn-1"));
+			executor.push_turn(vec![
+				Step::Event(DelegatedEvent::Lifecycle(LifecycleEvent::TurnStarted {
+					turn: turn.clone(),
+				})),
+				Step::Event(DelegatedEvent::AgentMessage {
+					turn: turn.clone(),
+					text: Str::new_static(REPEATED),
+				}),
+				Step::Event(DelegatedEvent::Lifecycle(LifecycleEvent::TurnCompleted {
+					turn,
+					outcome: TurnEnd::Completed,
+				})),
+			]);
+			let prompt = correction.map_or("Work.", Str::as_str);
+			let answer = crate::delegated_host::prompt_on(
+				&executor,
+				dir.path(),
+				&Str::new(prompt),
+				DenyAll,
+				&CancellationToken::new(),
+				&mut session,
+			)
+			.await
+			.expect("turn");
+			assert_eq!(answer.text, REPEATED, "the host still gets the answer");
+			session.blobs().put(REPEATED.as_bytes()).expect("blob");
+			drop(session);
+			let found = holders(&home, b"sk-live-1");
+			assert_eq!(found.len(), if kept { 2 } else { 0 }, "{name}: {found:?}");
+		}
+	}
+
+	/// The files under `root` that hold `text`.
+	fn holders(root: &Path, text: &[u8]) -> Vec<PathBuf> {
+		let mut found = Vec::new();
+		for entry in fs::read_dir(root).expect("directory") {
+			let path = entry.expect("entry").path();
+			if path.is_dir() {
+				found.extend(holders(&path, text));
+			} else if fs::read(&path)
+				.is_ok_and(|bytes| bytes.windows(text.len()).any(|part| part == text))
+			{
+				found.push(path);
+			}
+		}
+		found
 	}
 }

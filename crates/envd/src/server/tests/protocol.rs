@@ -2464,6 +2464,7 @@ async fn a_running_document_authority_admits_only_sessions_of_its_own_trust() {
 					claude_plugins:   Arc::default(),
 					workspace_trust:  trust,
 					protected_writes: Vec::new(),
+					named_reads:      Vec::new(),
 				},
 				sf!("test-build"),
 			)
@@ -2518,6 +2519,7 @@ async fn start_document_authority(
 			claude_plugins:   Arc::default(),
 			workspace_trust:  trust,
 			protected_writes: Vec::new(),
+			named_reads:      Vec::new(),
 		},
 		Str::from(server_build),
 		handoff_timeout,
@@ -3051,6 +3053,7 @@ async fn spawned_document_authority_reports_installed_plugin_lsp_servers() {
 			user_config_root: None,
 			claude_plugins:   plugins.plugins.into(),
 			protected_writes: Vec::new(),
+			named_reads:      Vec::new(),
 			workspace_trust:  WorkspaceTrust::Untrusted,
 		},
 		sf!("test-build"),
@@ -3110,6 +3113,7 @@ async fn new_build_attach_waits_for_stale_docserver_authority_to_drain() {
 				workspace_trust:  WorkspaceTrust::Untrusted,
 				shutdown:         Some(serve_shutdown),
 				protected_writes: Vec::new(),
+				named_reads:      Vec::new(),
 				server_build:     old_config.server_build().clone(),
 				connections:      None,
 			},
@@ -4092,6 +4096,48 @@ fn data_binding_carries_the_admitted_grants_to_its_policy() {
 	assert!(plain.policy().credential_grants.is_empty(), "no grant unless admission supplied one");
 }
 
+/// A session that joins a running document server hears which of its denied
+/// paths that server may not know. One with the same paths hears nothing, and
+/// neither does the session that started it.
+#[tokio::test]
+async fn a_joined_document_server_that_may_miss_denied_paths_is_told() {
+	let project = tempfile::tempdir().expect("document workspace");
+	let state = tempfile::tempdir().expect("document socket directory");
+	let socket = state.path().join("document.sock");
+	let join = async |named_reads: Vec<PathBuf>| {
+		connect_or_start_docserver(
+			project.path(),
+			&socket,
+			None,
+			false,
+			NativeLspOptions { enabled: false, ..Default::default() },
+			DocumentConfigInputs {
+				workspace_trust: WorkspaceTrust::Trusted,
+				named_reads,
+				..DocumentConfigInputs::default()
+			},
+			sf!("test-build"),
+		)
+		.await
+		.expect("document server")
+	};
+	let key = project.path().join("config/key");
+	let late = project.path().join("late/key");
+	let (owner, authority) = join(vec![key.clone()]).await;
+	assert!(authority.is_some() && owner.unchecked_moves().is_none());
+
+	let (same, authority) = join(vec![key.clone()]).await;
+	assert!(authority.is_none() && same.unchecked_moves().is_none());
+
+	let outside = state.path().join("elsewhere");
+	let (later, _) = join(vec![key.clone(), late.clone(), outside.clone()]).await;
+	let note = later.unchecked_moves().expect("a note");
+	assert!(note.contains(late.to_str().expect("a UTF-8 path")), "{note}");
+	for known in [key, outside] {
+		assert!(!note.contains(known.to_str().expect("a UTF-8 path")), "{note}");
+	}
+}
+
 /// DA7: a stale-build owner that never drains makes a newer launcher fail
 /// closed with `DocumentAuthorityHeldBy` once the handoff bound passes, rather
 /// than waiting forever or starting a second authority. A short bound keeps
@@ -4106,6 +4152,7 @@ async fn a_stale_owner_that_never_drains_fails_closed_at_the_handoff_bound() {
 		claude_plugins:   Arc::default(),
 		workspace_trust:  WorkspaceTrust::Trusted,
 		protected_writes: Vec::new(),
+		named_reads:      Vec::new(),
 	};
 
 	// The owner keeps its session alive for the whole test, so it never drains.

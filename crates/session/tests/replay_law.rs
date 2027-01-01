@@ -8,6 +8,46 @@
 use omp_core::{Hash32, Str};
 use omp_dom::{KnownTag, Op, PropId, Tag, Txn, Value};
 use omp_journal::{Journal, kind};
+#[cfg(unix)]
+#[test]
+fn private_session_journal_has_owner_only_mode() {
+	use std::os::unix::fs::PermissionsExt as _;
+	let dir = tempfile::tempdir().expect("directory");
+	let path = dir.path().join("session.oms");
+	let _session =
+		omp_session::Session::create_private(&path, omp_session::ComponentRegistry::default())
+			.expect("session");
+	let blobs = omp_journal::blob::BlobStore::open_private(dir.path()).expect("blob store");
+	let reference = blobs.put(b"private blob").expect("blob");
+	let blob = blobs.path(&reference);
+	for directory in [
+		dir.path().join("blobs"),
+		dir.path().join("tmp"),
+		blob.parent().expect("fanout").to_path_buf(),
+		blob
+			.parent()
+			.and_then(std::path::Path::parent)
+			.expect("first fanout")
+			.to_path_buf(),
+	] {
+		assert_eq!(
+			std::fs::metadata(directory)
+				.expect("directory")
+				.permissions()
+				.mode() & 0o777,
+			0o700
+		);
+	}
+	assert_eq!(
+		std::fs::metadata(path)
+			.expect("journal")
+			.permissions()
+			.mode()
+			& 0o777,
+		0o600
+	);
+}
+
 use omp_session::{ComponentRegistry, Session, ToolReceipt};
 use proptest::prelude::*;
 use serde_json::value::RawValue;
@@ -499,6 +539,10 @@ fn receipt_and_compaction_facts_materialize_and_survive_reopen() {
 			cost_nano_usd:               5,
 			cache_read:                  800,
 			cache_write:                 100,
+			cache_write_1h:              0,
+			cache_state:                 None,
+			cache_key_sent:              false,
+			cache_omissions:             Vec::new(),
 			ttft_ms:                     Some(420),
 			duration_ms:                 Some(3_100),
 			premium_requests_millionths: 330_000,

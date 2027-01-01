@@ -525,6 +525,10 @@ pub enum SpawnError {
 		/// Dotted field path.
 		field: &'static str,
 	},
+	/// A `subagent_spawn` hook changed a pool worker in a way that it cannot
+	/// carry. To drop the change would start what no hook approved.
+	#[error("a subagent_spawn hook changed more of a workpool worker than its agent class")]
+	WorkerTransform,
 }
 
 /// Runs the `subagent_spawn` gate over one child request (Python

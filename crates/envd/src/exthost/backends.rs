@@ -10,7 +10,7 @@ use std::{
 
 use async_trait::async_trait;
 use bytes::Bytes;
-use omp_core::{Hash32, Str, Ulid};
+use omp_core::{Hash32, Str, Ulid, process_files::names_process};
 use omp_sandbox::{Capability, CapabilitySet, backend_statuses};
 use omp_tool::{ArgPath, IncomingCursor, IncomingParams, PullMode, PulledKind};
 use parking_lot::Mutex;
@@ -783,9 +783,13 @@ async fn execute_filesystem(
 	};
 	match request.operation.as_str() {
 		"read" => {
-			let file = tokio::fs::File::open(&request.path)
+			let path = request.path.clone();
+			let file = tokio::task::spawn_blocking(move || omp_walker::open_file(&path))
 				.await
+				.map_err(io::Error::from)
+				.flatten()
 				.map_err(failure)?;
+			let file = tokio::fs::File::from_std(file);
 			let size = file.metadata().await.map_err(failure)?.len();
 			if size > MAX_DIRECT_FILESYSTEM_BYTES as u64 {
 				return Err(DirectFilesystemAuthorityError::Execute(
@@ -825,10 +829,14 @@ async fn execute_filesystem(
 			Ok(DirectFilesystemOutput::Stat(filesystem_stat(&metadata)))
 		},
 		"list" => {
+			omp_walker::refuse_process_path(&request.path).map_err(failure)?;
 			let mut directory = tokio::fs::read_dir(&request.path).await.map_err(failure)?;
 			let mut entries = Vec::new();
 			let mut response_bytes = 0_usize;
 			while let Some(entry) = directory.next_entry().await.map_err(failure)? {
+				if names_process(&entry.path()) {
+					continue;
+				}
 				let kind = entry.file_type().await.map_err(failure)?;
 				let path = entry.path().to_string_lossy().into_owned();
 				response_bytes =

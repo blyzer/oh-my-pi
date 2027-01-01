@@ -3,7 +3,7 @@
 use std::{
 	collections::BTreeMap,
 	fs,
-	path::PathBuf,
+	path::{Path, PathBuf},
 	sync::Arc,
 	time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -19,6 +19,7 @@ use tokio::{io::AsyncReadExt, time};
 use tokio_util::sync::CancellationToken;
 
 use super::{
+	child_env::withhold_model_credentials,
 	child_tree::ChildTree,
 	worker_child::PY_WORKER_ARG,
 	worker_pool::{
@@ -91,16 +92,7 @@ impl PythonWorkerProcesses {
 			route.generation
 		));
 		let _ = fs::remove_file(&socket_path);
-		let mut command = tokio::process::Command::new(self.executable.as_path());
-		command
-			.arg(PY_WORKER_ARG)
-			.env("OMP_WORKER_ID", route.key.name.as_str())
-			.env("OMP_WORKER_LAYER", route.key.extension.as_str())
-			.env("OMP_WORKER_TIER", "trusted")
-			.env("OMP_WORKER_POOL", "default")
-			.env("OMP_WORKER_SOCKET", &socket_path)
-			.env("OMP_WORKER_HOST_GENERATION", route.generation.to_string())
-			.env("OMP_WORKER_SESSION_GENERATION", "1");
+		let command = worker_command(&self.executable, route, &socket_path);
 		let spawned = ChildTree::spawn(command)
 			.map_err(|_| WorkerControlFailure::Process(WorkerProcessError::SpawnFailed))?;
 		let mut stdout = spawned.stdout;
@@ -286,6 +278,30 @@ impl WorkerProcessAuthority for PythonWorkerProcesses {
 	}
 }
 
+/// The command that starts the worker for `route`.
+///
+/// The worker itself reads `OMP_WORKER_*` and `OMP_PY_SITE`. It runs the user's
+/// extensions, which may need the user's credentials, so it loses only the keys
+/// of omp's model providers.
+fn worker_command(
+	executable: &Path,
+	route: &WorkerRoute,
+	socket: &Path,
+) -> tokio::process::Command {
+	let mut command = tokio::process::Command::new(executable);
+	withhold_model_credentials(command.as_std_mut());
+	command
+		.arg(PY_WORKER_ARG)
+		.env("OMP_WORKER_ID", route.key.name.as_str())
+		.env("OMP_WORKER_LAYER", route.key.extension.as_str())
+		.env("OMP_WORKER_TIER", "trusted")
+		.env("OMP_WORKER_POOL", "default")
+		.env("OMP_WORKER_SOCKET", socket)
+		.env("OMP_WORKER_HOST_GENERATION", route.generation.to_string())
+		.env("OMP_WORKER_SESSION_GENERATION", "1");
+	command
+}
+
 async fn read_worker_frame(
 	reader: &mut (impl AsyncReadExt + Unpin),
 ) -> Result<WorkerFrame, std::io::Error> {
@@ -310,4 +326,50 @@ async fn read_worker_frame(
 	reader.read_exact(&mut bytes).await?;
 	validate_worker_frame(bytes.as_slice()).map_err(std::io::Error::other)?;
 	WorkerFrame::decode(bytes.as_slice()).map_err(std::io::Error::other)
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+	use super::*;
+	use crate::worker_pool::WorkerKey;
+
+	#[tokio::test]
+	async fn a_worker_inherits_no_model_credential_but_the_users_other_ones() {
+		let root = tempfile::tempdir().expect("directory");
+		// The shell takes the role argument as the name of a script to run.
+		fs::write(root.path().join(PY_WORKER_ARG), "env > seen\n").expect("script");
+		// SAFETY: set before the child starts, and each test runs in a process of
+		// its own.
+		unsafe {
+			std::env::set_var("OPENAI_APIKEY", "must-not-leak");
+			std::env::set_var("SNOWFLAKE_PAT", "must-not-leak");
+			std::env::set_var("GITHUB_TOKEN", "for-the-extension");
+			std::env::set_var("OMP_PY_SITE", "/opt/site");
+		}
+		let route = WorkerRoute {
+			key:        WorkerKey {
+				extension: Str::new_static("extension"),
+				name:      Str::new_static("worker"),
+				site:      Str::new_static("local"),
+			},
+			generation: 7,
+		};
+		let status = worker_command(Path::new("/bin/sh"), &route, Path::new("/tmp/worker.sock"))
+			.current_dir(root.path())
+			.status()
+			.await
+			.expect("start the worker");
+		assert!(status.success());
+		let seen = fs::read_to_string(root.path().join("seen")).expect("the worker ran");
+		assert!(!seen.contains("must-not-leak"), "{seen}");
+		for entry in [
+			"GITHUB_TOKEN=for-the-extension",
+			"OMP_PY_SITE=/opt/site",
+			"OMP_WORKER_ID=worker",
+			"OMP_WORKER_SOCKET=/tmp/worker.sock",
+			"OMP_WORKER_HOST_GENERATION=7",
+		] {
+			assert!(seen.contains(entry), "{entry}: {seen}");
+		}
+	}
 }

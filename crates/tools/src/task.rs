@@ -3,16 +3,15 @@
 //! This crate owns only the typed tool contract.  Driver composition owns
 //! child kernels, convar seeding, cfg execution, journals and filesystem views.
 
-use std::borrow::Cow;
-
 use async_stream::stream;
 use futures::Stream;
 use omp_core::{Str, sf};
+pub use omp_tool::task::{BatchRequest, ChildRequest, DEFAULT_AGENT, Params, TaskEffort};
 use omp_tool::{
 	Abort, ArgIssue, ArgIssueKind, Constraint, Effects, Ev, IncomingParams, ParamError, Part,
 	PromptCaps, Rev, Tool, ToolSpec, ToolTerminal,
 };
-use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
+use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 pub use crate::output_schema::{OutputStatus, SchemaMode};
@@ -31,157 +30,6 @@ pub const STARTED_ADVISORY: &str =
 	 settles, unless a settled `hub jobs`/`hub wait` snapshot consumes it first (no duplicate \
 	 delivery). Use `hub` to `send` a running child a message by id, `wait` on it, or `cancel` a \
 	 stuck one. `completed` means the child yielded; claimed artifacts are unverified.";
-
-/// Coarse per-child reasoning effort.
-#[derive(Clone, Copy, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
-#[serde(rename_all = "lowercase")]
-pub enum TaskEffort {
-	/// Lowest reasoning level supported by the selected model.
-	Lo,
-	/// Middle reasoning level supported by the selected model.
-	Med,
-	/// Highest reasoning level supported by the selected model.
-	Hi,
-}
-
-/// One requested child run.
-#[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Eq, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct ChildRequest {
-	/// Complete child assignment.
-	pub task:          Str,
-	/// Optional stable display name.
-	pub name:          Option<Str>,
-	/// Agent class; omitted selects the configured default.
-	pub agent:         Option<Str>,
-	/// Coarse reasoning effort for this child.
-	pub effort:        Option<TaskEffort>,
-	/// Invocation-specific JSON output schema; its presence overrides the
-	/// selected agent's schema.
-	#[serde(rename = "outputSchema")]
-	pub output_schema: Option<serde_json::Value>,
-	/// Validation behavior for a caller-provided or inherited output schema.
-	#[serde(rename = "schemaMode")]
-	pub schema_mode:   Option<SchemaMode>,
-	/// Run this child in an isolated whole-workspace view. The driver isolates
-	/// every child regardless of this value; ADR 0007 records that no setting
-	/// selects an isolation mode.
-	pub isolated:      Option<bool>,
-}
-
-/// One concurrent batch request.
-#[derive(Clone, Debug, Deserialize, JsonSchema, PartialEq, Eq, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct BatchRequest {
-	/// Shared goal, constraints, and interface contract for every child.
-	pub context: Str,
-	/// Independent child assignments. The driver runs these concurrently.
-	pub tasks:   Vec<ChildRequest>,
-}
-
-/// Model arguments for `task@2`.
-///
-/// The flat form preserves the established single-child contract. The batch
-/// form adds shared context without forcing simple callers to wrap one item.
-#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
-#[serde(untagged)]
-pub enum Params {
-	/// One child request.
-	Single(ChildRequest),
-	/// Concurrent child requests.
-	Batch(BatchRequest),
-}
-
-impl JsonSchema for Params {
-	fn inline_schema() -> bool {
-		true
-	}
-
-	fn schema_name() -> Cow<'static, str> {
-		"TaskParams".into()
-	}
-
-	fn json_schema(_generator: &mut SchemaGenerator) -> Schema {
-		json_schema!({
-			"type": "object",
-			"properties": {
-				"name": {"type": "string"},
-				"agent": {"type": "string"},
-				"task": {"type": "string"},
-				"effort": {"type": "string", "enum": ["lo", "med", "hi"]},
-				"outputSchema": {
-					"oneOf": [
-						{"type": "object"},
-						{"type": "boolean"},
-						{"type": "string"},
-						{"type": "null"}
-					]
-				},
-				"schemaMode": {"type": "string", "enum": ["permissive", "strict"]},
-				"isolated": {"type": "boolean"},
-				"context": {"type": "string"},
-				"tasks": {
-					"type": "array",
-					"items": {
-						"type": "object",
-						"properties": {
-							"name": {"type": "string"},
-							"agent": {"type": "string"},
-							"task": {"type": "string"},
-							"effort": {"type": "string", "enum": ["lo", "med", "hi"]},
-							"outputSchema": {
-								"oneOf": [
-									{"type": "object"},
-									{"type": "boolean"},
-									{"type": "string"},
-									{"type": "null"}
-								]
-							},
-							"schemaMode": {
-								"type": "string",
-								"enum": ["permissive", "strict"]
-							},
-							"isolated": {"type": "boolean"}
-						},
-						"required": ["task"],
-						"additionalProperties": false
-					}
-				}
-			},
-			"oneOf": [
-				{"required": ["task"]},
-				{"required": ["context", "tasks"]}
-			],
-			"additionalProperties": false
-		})
-	}
-}
-
-impl Params {
-	/// Normalizes either wire shape for the driver scheduler.
-	#[must_use]
-	pub fn into_batch(self) -> BatchRequest {
-		match self {
-			Self::Single(child) => BatchRequest { context: Str::new_static(""), tasks: vec![child] },
-			Self::Batch(batch) => batch,
-		}
-	}
-
-	/// Returns the number of requested children without allocating.
-	#[must_use]
-	pub const fn len(&self) -> usize {
-		match self {
-			Self::Single(_) => 1,
-			Self::Batch(batch) => batch.tasks.len(),
-		}
-	}
-
-	/// Returns whether the batch form omitted every child.
-	#[must_use]
-	pub const fn is_empty(&self) -> bool {
-		matches!(self, Self::Batch(batch) if batch.tasks.is_empty())
-	}
-}
 
 /// Progress emitted while a child job is live.
 #[derive(Clone, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]

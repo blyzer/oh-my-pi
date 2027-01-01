@@ -34,6 +34,10 @@ client and framing boundary; it does not contain an alternate host.
   children; they are not a legacy Python tool-child route.
 - `policy`, `admission`, `http_egress`, `vault`, and `recovery` enforce access
   decisions and manage durable runtime state.
+- `read_guard` keeps the read, search, edit and `ast_grep` tools out of
+  `<data>/adw/runs`, which the command sandbox denies to commands. A named path
+  is refused, and a walk from above goes on without it. `adw://` reads a run
+  through the host.
 - `exec_sandbox` compiles the command sandbox (`sv_sandbox_mode`, on by
   default as `workspace-write`). `admission::effective_approval_mode` is the
   one rule that joins it to approval: the default `yolo` holds only while a
@@ -57,6 +61,62 @@ client and framing boundary; it does not contain an alternate host.
   which a long-lived daemon made when it started). The host that registers
   a tool asserts its confinement; worker, extension and MCP declarations are
   always `Host`.
+  A denied or protected file is told by device and inode in the shell's own
+  opens. External programs are held by path rules only, so hard links are
+  **not fully covered** for them. The other names of denied files are searched
+  for in the workspace and the writable places, each gets a rule, and before
+  each external command the denied files are looked at and searched for again
+  when one got or lost a name. What stays open: a program can still use a name
+  outside these places, one made while it runs, and one that a search missed.
+  A search is waited for at most 2 seconds and goes on in the background, and
+  at most 256 names get a rule. Whenever names are missing (not found, beyond
+  the limit, in a directory that cannot be read, or not searched yet), the log
+  and a note in the session say so, with the file and the number. Such a
+  search warns; it does not refuse external programs. When the denied name of
+  a file is replaced or removed, its other known names stay denied for as long
+  as the process runs, and a note names them.
+  The directories between a writable root and a denied path cannot be moved.
+  On Linux with Bubblewrap 0.8 or later those above a path you denied are held
+  by mounts outside the command's view, so files move freely in and out of
+  them; in return programs get no user namespaces while such a nested path is
+  denied (a browser's own sandbox needs them), and a program that fails because
+  of it is explained in a note. omp's own rules leave user namespaces alone, but
+  not mounts: container tools do not work in the sandbox at all where the kernel
+  has Landlock ABI 2 or later, see named pipes below. Directories above a writable root or above a location omp protects itself are
+  mounts in view, as all of them are with an older Bubblewrap, and a rename or
+  a hard link across such a directory fails with `EXDEV`. The sandbox note names the directories. A Bubblewrap that can do
+  neither starts nothing. A denied path that is a link, and each link on the
+  way to it, keeps its name too.
+  Named pipes: a read-only mount does not stop a write to a named pipe in it.
+  On Linux 5.19 or later with Landlock on, the helper that starts a command in
+  Bubblewrap also puts it in a Landlock domain (`omp_sandbox::PipeGuard`) that
+  refuses every write outside the writable places, so a command cannot send
+  anything to a host process through a named pipe it can merely see: by path,
+  through a link or `/proc`, opened for both directions, or made after the
+  start. Pipes and terminals that are open already, redirections, and named
+  pipes in writable places work as before. In return no program in the sandbox
+  can mount a file system, not even in a user namespace of its own, so bwrap,
+  podman and `unshare --mount` fail there. The owner decided this on 2026-12-28:
+  the guard is "always on where the kernel supports it. Container tools don't
+  work inside the sandbox." There is no setting. The sandbox note says so, and a
+  command that failed because of a refused mount is explained in a note. A
+  browser's own sandbox (user, PID and network namespaces, `chroot`, no mounts)
+  is not affected; Chromium itself starts only with the network enabled, because
+  the seccomp filter refuses its Unix sockets otherwise, with the guard or not. What stays open: a named pipe in a protected place *below* a writable
+  directory (such as `.git/hooks` in the workspace), or in a folder below
+  `/dev/shm` whose reading was approved, and then the plan does not claim
+  `ipc.restrict`; reading from any named pipe in view; and, with the
+  network enabled, Unix sockets. Landlock rules only add up, so a protected
+  place cannot be taken out of its parent's rule, and rules for its neighbors
+  instead would refuse every file made beside them later: git could not create
+  `.git/index.lock`.
+  Without Landlock (an older kernel, or off since boot) commands run in
+  Bubblewrap as before, the plan does not claim `ipc.restrict`, and the sandbox
+  note says that named pipes in visible folders are not blocked. What has no
+  such note says it elsewhere, once: a detached process at the top of its log,
+  eval on standard error of a session's first cell, a sandboxed extension in the
+  extension list; all of them also in omp's log. Where Landlock
+  is there and the domain cannot be made, the command does not start.
   The sandbox's in-shell path check walks each path as the kernel does
   (links followed in place, `..` applied after them) and a redirection opens
   exactly the path it judged. Under the default `host` read mode reads follow

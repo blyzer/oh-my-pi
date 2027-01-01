@@ -16,12 +16,15 @@ pub const USER_AGENT: &str = concat!("omp/", env!("CARGO_PKG_VERSION"));
 pub mod append_vec;
 pub mod cache;
 pub mod cow_bytes;
+pub mod credential_env;
 /// Stable local and UTC display-time formatting.
 pub mod dirs;
 pub mod display_time;
 pub mod encoding;
 pub mod exclusive_sync;
 pub mod fasthash;
+#[cfg(unix)]
+pub mod fd_seal;
 /// Filesystem publication helpers.
 pub mod fs;
 pub mod hash32;
@@ -33,10 +36,12 @@ pub mod open;
 pub mod path;
 pub mod phase;
 pub mod principal;
+pub mod process_files;
 /// Bounded, contained reads of project-supplied files.
 pub mod project_file;
 pub mod qr;
 pub mod secret;
+pub mod self_protect;
 pub mod semver;
 /// Tolerant JSON for malformed, partial, and streaming documents.
 pub mod slopjson;

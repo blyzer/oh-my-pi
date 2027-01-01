@@ -15,10 +15,10 @@ use omp_ai::{
 	},
 };
 use omp_core::Str;
-use omp_webview::{
-	CloseHandle, Engine, FrameConfig, SurfaceKind, WebViewBuilder, automation::ExtractFormat,
-};
+use omp_webview::{CloseHandle, Engine, FrameConfig, SurfaceKind, automation::ExtractFormat};
 use tracing::Instrument as _;
+
+use crate::browser_daemon::browser_view;
 
 /// Stateless entry to supervised, ephemeral browser fetches.
 #[derive(Clone, Copy, Debug, Default)]
@@ -96,7 +96,7 @@ fn fetch_on_driver(
 	close: &flume::Sender<CloseHandle>,
 ) -> Result<BrowserFetchResponse, BrowserFetchError> {
 	let engine = Engine::find(SurfaceKind::Frames).map_err(map_webview_error)?;
-	let mut builder = WebViewBuilder::new(engine)
+	let mut builder = browser_view(engine)
 		.url(request.url.clone())
 		.incognito(true);
 	for header in &request.headers {

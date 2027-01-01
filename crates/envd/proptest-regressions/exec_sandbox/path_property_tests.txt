@@ -1,0 +1,5 @@
+# Seeds of cases that failed before. They run first; commit this file.
+#
+# `..` at the root was refused.
+cc 7020c7fe1fb82f91d83cedeb5c6bd2ad7362152de1152bcb103fc7a4793f40cc
+cc 85b698c0423a8cc85f8162cf5afe93fea5209eca8f8597af30765869386c1426 # shrinks to Case { repository: false, nodes: [Node { parent: Index(0), name: "café", spelling: Same, kind: Directory }, Node { parent: Index(12297829382473034411), name: ".git", spelling: Same, kind: Link { to: Route { from: Index(0), ups: 0, tail: ["hooks"], spellings: [], spell_root: false }, absolute: false } }], read_deny: [Route { from: Index(14757395258967641293), ups: 0, tail: [], spellings: [Upper], spell_root: false }], write_deny: [], protected: [], later: None, requests: [Request { route: Route { from: Index(5030930201920786805), ups: 0, tail: [], spellings: [], spell_root: false }, noise: [], trailing: "", by_data_volume: false }] }

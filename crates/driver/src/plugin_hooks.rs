@@ -16,8 +16,8 @@
 //! * the JSON event payload arrives on stdin (typed serde, never `json!`);
 //! * exit 0 reads stdout as JSON output when it is one object, else as plain
 //!   text (context for `UserPromptSubmit` and `SessionStart`);
-//! * exit 2 blocks with stderr as the reason; any other exit is a non-blocking
-//!   error unless it printed valid JSON output;
+//! * exit 2 blocks with stderr as the reason; any other exit is a failure,
+//!   except beside valid JSON output of a hook that does not fail closed;
 //! * a blocked `PreToolUse` denies the call with the reason the model reads, a
 //!   blocked `Stop` continues the loop with the reason as context,
 //!   `additionalContext` becomes model-visible hook context, `systemMessage`
@@ -45,12 +45,27 @@
 //! prompt, its `additionalContext` opening the subagent's context.
 //!
 //! A hook runs only when the operator approved its command for its trigger
-//! (event and matcher) at the plugin's version, as every other command a
+//! (event and matcher), failure policy and timeout at the plugin's version, as
+//! every other command a
 //! plugin launches ([`omp_ext::plugin_command`]); an unapproved hook is
 //! never registered.
 //!
 //! A failing hook is a typed [`PluginHookError`] rendered into a notice; it
-//! never fails the turn.
+//! never fails the turn. What it does to the action is the hook's failure
+//! policy ([`HookFailurePolicy`], Claude Code's `onFailure`), which the
+//! operator approved with the command:
+//!
+//! * `block`, the default of `PreToolUse`: the action is refused
+//!   ([`HookRefusal`]), as by exit 2. Declared on `UserPromptSubmit`,
+//!   `PreCompact`, `PostToolUse` or `PostToolUseFailure` it does what exit 2
+//!   does there; on any other event it has no effect;
+//! * `continue`: the action goes ahead with a warning;
+//! * an event other than `PreToolUse` that declares nothing: only the notice.
+//!
+//! A mandatory hook the session cannot find as approved
+//! ([`ClaudePlugins::missing_hooks`]) refuses the calls it guards. A cancelled
+//! turn drops its hooks with no reply, and a failure after the session's end
+//! is not reported.
 
 use std::{
 	collections::BTreeMap,
@@ -65,20 +80,22 @@ use std::{
 
 use bytes::Bytes;
 use omp_agent::{
-	BoxFut, EnvEvent, HookContext, HookGate, ModelChangeReason, NativeHookHost, NativeReply,
-	NativeVerdict, SessionSwitched, ShutdownReason, SwitchReason, Up,
+	BoxFut, CallOrigin, EnvEvent, HookContext, HookGate, ModelChangeReason, NativeHookHost,
+	NativeReply, NativeVerdict, SessionSwitched, ShutdownReason, SwitchReason, Up,
 };
 use omp_ai::ErrorKind;
-use omp_core::{EnvPath, Str, sf};
+use omp_core::{EnvPath, Hash32, Str, sf};
 use omp_env::{ClientError, EnvClient, ExecEvent};
 use omp_ext::{
-	claude_hooks::{ClaudeHookEvent, HookSeam, NotificationType, PluginHook, claude_tool_name},
-	claude_plugin::{ClaudePlugins, expand_plugin_vars, plugin_data_dir},
+	claude_hooks::{
+		ClaudeHookEvent, HookFailurePolicy, HookSeam, NotificationType, PluginHook, claude_tool_name,
+	},
+	claude_plugin::{ClaudePlugins, MissingHook, expand_plugin_vars, plugin_data_dir},
 };
 use omp_proto::{
 	env::v1::{
 		CloseSessionRequest, EnvironmentDelta, ExecOutcome, ExecRequest, OpenSessionRequest,
-		OutputChannel, Script,
+		OutputChannel, ProtocolErrorCode, Script,
 	},
 	toolhost::v1::HookEventId,
 };
@@ -109,6 +126,28 @@ const OUTPUT_CAP: usize = 1 << 20;
 /// (the spec's default cap).
 const STOP_CONTINUATION_CAP: u32 = 8;
 
+/// How many hook commands lead to this process. A hook command gets the next
+/// number, and an `omp` it starts, directly or through other programs,
+/// inherits it.
+const HOOK_DEPTH_VAR: &str = "OMP_PLUGIN_HOOK_DEPTH";
+
+/// The depth from which hooks no longer run. The user's own session is 0, so a
+/// hook whose command starts `omp` can lead to sessions 1, 2 and 3; in session
+/// 3 each hook fails without running, under its own failure policy.
+const HOOK_DEPTH_LIMIT: u32 = 3;
+
+/// The hook depth of this process: 0 unless a plugin hook started it. A value
+/// omp did not write counts as the limit.
+#[must_use]
+pub fn inherited_hook_depth() -> u32 {
+	std::env::var_os(HOOK_DEPTH_VAR).map_or(0, |depth| {
+		depth
+			.to_str()
+			.and_then(|depth| depth.parse().ok())
+			.unwrap_or(HOOK_DEPTH_LIMIT)
+	})
+}
+
 /// A plugin hook that could not produce a decision; rendered once into a
 /// `<notice kind=hook>` and never fatal to the turn.
 #[derive(Debug, thiserror::Error)]
@@ -116,6 +155,29 @@ pub enum PluginHookError {
 	/// The environment could not open a shell session or start the command.
 	#[error("plugin `{plugin}` {event} hook could not start")]
 	Start {
+		/// Plugin id.
+		plugin: Str,
+		/// Hook event.
+		event:  ClaudeHookEvent,
+		/// Environment failure.
+		#[source]
+		source: ClientError,
+	},
+	/// The session was itself started by a chain of plugin hooks.
+	#[error(
+		"plugin `{plugin}` {event} hook did not run, because plugin hooks started this omp through \
+		 {HOOK_DEPTH_LIMIT} levels of hooks"
+	)]
+	TooDeep {
+		/// Plugin id.
+		plugin: Str,
+		/// Hook event.
+		event:  ClaudeHookEvent,
+	},
+	/// The command did not get the event payload; it was terminated and its
+	/// output discarded.
+	#[error("plugin `{plugin}` {event} hook did not get its input")]
+	Input {
 		/// Plugin id.
 		plugin: Str,
 		/// Hook event.
@@ -146,9 +208,20 @@ pub enum PluginHookError {
 		/// The environment's outcome.
 		outcome: ExecOutcome,
 	},
-	/// A non-zero, non-2 exit without valid JSON output.
-	#[error("plugin `{plugin}` {event} hook failed with non-blocking status code {code}: {stderr}")]
-	NonBlocking {
+	/// The event could not be written as the hook's input.
+	#[error("plugin `{plugin}` {event} hook was not run: its input cannot be encoded")]
+	Encode {
+		/// Plugin id.
+		plugin: Str,
+		/// Hook event.
+		event:  ClaudeHookEvent,
+		/// Encoding failure, shared by the event's hooks.
+		#[source]
+		source: Arc<serde_json::Error>,
+	},
+	/// An exit other than 0 and 2, which is no decision.
+	#[error("plugin `{plugin}` {event} hook failed with status code {code}: {stderr}")]
+	ExitCode {
 		/// Plugin id.
 		plugin: Str,
 		/// Hook event.
@@ -171,13 +244,44 @@ pub enum PluginHookError {
 	},
 }
 
+/// The refusal a failed hook leaves when it fails closed.
+#[derive(Debug, thiserror::Error)]
+#[error(
+	"{cause}. This {event} hook (`{trigger}` of plugin `{plugin}`) must succeed, so the action was \
+	 refused. Only the user can change that, in a terminal: `omp ext trust {plugin} \
+	 --revoke-command {digest}` turns this hook off, `omp ext trust {plugin} --approve-command \
+	 {digest} --on-failure continue` lets the action go ahead when it fails; then `/restart`"
+)]
+pub struct HookRefusal {
+	/// Plugin id.
+	plugin:  Str,
+	/// The hook's event and matcher.
+	trigger: Str,
+	/// Hook event.
+	event:   ClaudeHookEvent,
+	/// The rendered [`PluginHookError`].
+	cause:   Str,
+	/// The hook's approval digest.
+	digest:  Hash32,
+}
+
 /// One loaded hook with its plugin's identity and directories.
 #[derive(Clone)]
 struct LoadedHook {
-	plugin: Str,
-	root:   PathBuf,
-	data:   PathBuf,
-	hook:   PluginHook,
+	plugin:     Str,
+	root:       PathBuf,
+	data:       PathBuf,
+	hook:       PluginHook,
+	/// The approved failure policy; `None` only reports a failure.
+	on_failure: Option<HookFailurePolicy>,
+	/// The approval digest, which a refusal names.
+	digest:     Hash32,
+}
+
+impl LoadedHook {
+	fn fails_closed(&self) -> bool {
+		self.on_failure == Some(HookFailurePolicy::Block)
+	}
 }
 
 /// Session facts every hook input carries.
@@ -195,6 +299,8 @@ pub struct PluginHookSession {
 	/// `SubagentStart` runs on its first prompt, and prompt/session events
 	/// stay with the main session.
 	pub subagent:        bool,
+	/// How many plugin hooks lead to this session ([`inherited_hook_depth`]).
+	pub hook_depth:      u32,
 	/// The agent class this kernel runs (`SubagentStart`'s `agent_type`);
 	/// `None` is the default `task` class.
 	pub agent:           Option<crate::subagent::AgentName>,
@@ -234,6 +340,12 @@ pub struct PluginHookHost {
 	session:            PluginHookSession,
 	live:               RwLock<LiveSession>,
 	hooks:              Box<[LoadedHook]>,
+	/// Mandatory hooks this session cannot run as approved.
+	missing:            Box<[MissingHook]>,
+	/// Which hooks are mandatory is unknown: the grant file is unreadable.
+	approvals_unknown:  bool,
+	/// The session has ended; a hook its end took down did not fail.
+	ended:              AtomicBool,
 	mailbox:            OnceLock<flume::Sender<Up>>,
 	stop_continuations: AtomicU32,
 	session_context:    Mutex<Vec<HookContext>>,
@@ -252,7 +364,9 @@ impl PluginHookHost {
 	/// ([`omp_ext::claude_plugin::ClaudePlugin::admit_launch`] over
 	/// [`PluginHook::launch`]) is never registered, so it never runs; each
 	/// refusal is logged here, and the launching host names it to the operator
-	/// through [`crate::plugin_commands::blocked_launches`].
+	/// through [`crate::plugin_commands::blocked_launches`]. A mandatory hook
+	/// that is missing as approved still builds the host, which refuses the
+	/// calls the hook guards.
 	#[must_use]
 	pub fn new(
 		client: EnvClient,
@@ -269,6 +383,8 @@ impl PluginHookHost {
 					if !runs_in(hook.event, subagent) {
 						return None;
 					}
+					let digest = plugin.command_digest(&launch);
+					let on_failure = plugin.failure_policy(&launch);
 					if let Err(blocked) = plugin.admit_launch(launch) {
 						tracing::warn!(
 							error = &blocked as &(dyn std::error::Error + 'static),
@@ -278,14 +394,18 @@ impl PluginHookHost {
 					}
 					Some(LoadedHook {
 						plugin: plugin.id.clone().into(),
-						root:   plugin.root.clone(),
-						data:   plugin_data_dir(data_dir, &plugin.id),
-						hook:   hook.clone(),
+						root: plugin.root.clone(),
+						data: plugin_data_dir(data_dir, &plugin.id),
+						hook: hook.clone(),
+						on_failure,
+						digest,
 					})
 				})
 			})
 			.collect::<Box<[_]>>();
-		(!hooks.is_empty()).then(|| {
+		let missing = plugins.missing_hooks.clone().into_boxed_slice();
+		let approvals_unknown = plugins.approvals_unknown;
+		(!hooks.is_empty() || !missing.is_empty() || approvals_unknown).then(|| {
 			Arc::new_cyclic(|this| Self {
 				this: this.clone(),
 				client,
@@ -295,6 +415,9 @@ impl PluginHookHost {
 				}),
 				session,
 				hooks,
+				missing,
+				approvals_unknown,
+				ended: AtomicBool::new(false),
 				mailbox: OnceLock::new(),
 				stop_continuations: AtomicU32::new(0),
 				session_context: Mutex::new(Vec::new()),
@@ -323,6 +446,9 @@ impl PluginHookHost {
 				events.push(event);
 			}
 		};
+		if !self.missing.is_empty() || self.approvals_unknown {
+			push(HookEventId::HookEventToolCall);
+		}
 		for loaded in &*self.hooks {
 			push(seam_event(loaded.hook.seam));
 			// Stop's continuation cap resets, and SessionStart context is
@@ -355,6 +481,11 @@ impl PluginHookHost {
 			loaded.hook.event == event
 				&& match subject {
 					Subject::Tool(tool) => loaded.hook.matcher.matches_tool(tool),
+					Subject::NestedTool(tool) => {
+						loaded.fails_closed()
+							&& !loaded.hook.command.detached
+							&& loaded.hook.matcher.matches_tool(tool)
+					},
 					Subject::Value(value) => loaded.hook.matcher.matches(value),
 					Subject::None => true,
 				}
@@ -399,10 +530,10 @@ impl PluginHookHost {
 					hook_event_name: event.into(),
 					fields:          &fields,
 				};
-				let Ok(bytes) = serde_json::to_vec(&payload).map(Bytes::from) else {
-					return Vec::new();
-				};
-				input.insert(bytes).clone()
+				match serde_json::to_vec(&payload).map(Bytes::from) {
+					Ok(bytes) => input.insert(bytes).clone(),
+					Err(source) => return self.unencodable(event, subject, &Arc::new(source)),
+				}
 			};
 			let declared = loaded.hook.command.timeout;
 			if let Some(cap) = cap {
@@ -424,14 +555,81 @@ impl PluginHookHost {
 		futures::future::join_all(foreground).await
 	}
 
+	/// The effects of every matching hook when their input cannot be encoded:
+	/// each fails.
+	fn unencodable(
+		&self,
+		event: ClaudeHookEvent,
+		subject: Subject<'_>,
+		source: &Arc<serde_json::Error>,
+	) -> Vec<HookEffect> {
+		self
+			.hooks_for(event, subject)
+			.filter(|loaded| !loaded.hook.command.detached)
+			.map(|loaded| {
+				let plugin = loaded.plugin.clone();
+				let mut effect = HookEffect::new(plugin.clone());
+				let source = Arc::clone(source);
+				self.fail(loaded, &mut effect, &PluginHookError::Encode { plugin, event, source });
+				effect
+			})
+			.collect()
+	}
+
 	async fn effect_of(&self, loaded: &LoadedHook, input: Bytes, timeout: Duration) -> HookEffect {
 		let event = loaded.hook.event;
 		let mut effect = HookEffect::new(loaded.plugin.clone());
-		match self.run(loaded, input, timeout).await {
-			Ok(finished) => effect.interpret(event, finished),
-			Err(error) => effect.notices.push(render(&error)),
+		let failure = match self.run(loaded, input, timeout).await {
+			Ok(finished) => effect.interpret(event, finished, loaded.fails_closed()),
+			Err(error) => Some(error),
+		};
+		if let Some(error) = failure {
+			self.fail(loaded, &mut effect, &error);
 		}
 		effect
+	}
+
+	/// Applies the failure policy of `loaded` to its failure `error`. A
+	/// decision the hook still gave stands.
+	fn fail(&self, loaded: &LoadedHook, effect: &mut HookEffect, error: &PluginHookError) {
+		let event = loaded.hook.event;
+		if self.ended.load(Ordering::Relaxed) {
+			// The session's end took the hook down: the action must not run,
+			// and the hook is not at fault.
+			if loaded.fails_closed() && effect.block.is_none() {
+				effect.block = Some(Str::new_static("the session ended"));
+			}
+			return;
+		}
+		let cause = render(error);
+		let refuses = loaded.fails_closed() && failure_can_block(event);
+		if effect.block.is_none() && refuses {
+			let refusal = HookRefusal {
+				plugin: loaded.plugin.clone(),
+				trigger: loaded.hook.trigger(),
+				event,
+				cause: cause.clone(),
+				digest: loaded.digest,
+			};
+			effect.block = Some(sf!("{refusal}"));
+		} else if effect.block.is_none() && loaded.on_failure == Some(HookFailurePolicy::Continue) {
+			tracing::warn!(
+				plugin = %loaded.plugin,
+				hook = %loaded.hook.trigger(),
+				%event,
+				cause = %cause,
+				on_failure = "continue",
+				"plugin hook failed open"
+			);
+			effect.notices.push(sf!(
+				"{cause}. This did not stop the action: hook `{}` of plugin `{}` is approved as \
+				 `onFailure: continue`",
+				loaded.hook.trigger(),
+				loaded.plugin
+			));
+			return;
+		}
+		effect.notices.push(cause);
 	}
 
 	/// Runs one hook command in its own in-process shell session, terminated
@@ -443,6 +641,9 @@ impl PluginHookHost {
 		timeout: Duration,
 	) -> Result<Finished, PluginHookError> {
 		let event = loaded.hook.event;
+		if self.session.hook_depth >= HOOK_DEPTH_LIMIT {
+			return Err(PluginHookError::TooDeep { plugin: loaded.plugin.clone(), event });
+		}
 		let start = |source| PluginHookError::Start { plugin: loaded.plugin.clone(), event, source };
 		let _ = std::fs::create_dir_all(&loaded.data);
 		let script = self.script(loaded);
@@ -457,6 +658,7 @@ impl PluginHookHost {
 		] {
 			set.insert(name.to_owned(), value.to_string_lossy().into_owned());
 		}
+		set.insert(HOOK_DEPTH_VAR.to_owned(), (self.session.hook_depth + 1).to_string());
 		let opened = self
 			.client
 			.open_session(&cwd, OpenSessionRequest {
@@ -476,10 +678,20 @@ impl PluginHookHost {
 			.await
 		{
 			Ok(mut run) => {
-				// Dropping the run on timeout tears the command's process
-				// groups down TERM-then-KILL in the environment.
+				// Dropping the run on timeout, or when its input fails, tears the
+				// command's process groups down TERM-then-KILL in the environment.
 				match tokio::time::timeout(timeout, drive(&self.client, &mut run, input)).await {
-					Ok(result) => result.map_err(start),
+					Ok(Err(DriveError::Input(source))) => {
+						tracing::warn!(
+							plugin = %loaded.plugin,
+							%event,
+							error = &source as &dyn std::error::Error,
+							"plugin hook ended because it did not get its input"
+						);
+						Err(PluginHookError::Input { plugin: loaded.plugin.clone(), event, source })
+					},
+					Ok(Err(DriveError::Run(source))) => Err(start(source)),
+					Ok(Ok(finished)) => Ok(finished),
 					Err(_) => {
 						Err(PluginHookError::TimedOut { plugin: loaded.plugin.clone(), event, timeout })
 					},
@@ -563,14 +775,68 @@ impl PluginHookHost {
 		effects.iter().find_map(|effect| effect.halt.clone())
 	}
 
+	/// Why a call must not run before any hook is asked: approvals nobody can
+	/// read, or a mandatory hook this session cannot find as approved.
+	fn unguarded(&self, tool: &str) -> Option<Str> {
+		if self.approvals_unknown {
+			return Some(sf!(
+				"the plugin approvals in {} cannot be read, so omp cannot tell which hooks must check \
+				 this call; it was refused. Only the user can repair or remove that file; then \
+				 `/restart`",
+				omp_ext::trust::grants_path(&self.session.data_dir).display()
+			));
+		}
+		self
+			.missing
+			.iter()
+			.find(|missing| missing.matcher.matches_tool(tool))
+			.map(|MissingHook { plugin, trigger, digest, .. }| {
+				sf!(
+					"the approved hook `{trigger}` of plugin `{plugin}` was changed, removed or could \
+					 not load, so this call was refused. Only the user can decide, in a terminal: `omp \
+					 ext trust {plugin} --approve-commands` approves the plugin's current commands and \
+					 asks whether its hooks replace this one (`--show` lists them), `omp ext trust \
+					 {plugin} --revoke-command {digest}` stops requiring this one; then `/restart`"
+				)
+			})
+	}
+
 	async fn tool_call(&self, payload: &JsonValue) -> NativeReply {
-		let Ok(call) = ToolCallView::deserialize(payload) else {
-			return NativeReply::defer();
+		let deny = |reason| NativeReply { verdict: NativeVerdict::Deny(reason), context: Vec::new() };
+		let call = match ToolCallView::deserialize(payload) {
+			Ok(call) => call,
+			Err(error) => {
+				let guarded = !self.missing.is_empty()
+					|| self.approvals_unknown
+					|| self.hooks.iter().any(|loaded| {
+						loaded.hook.event == ClaudeHookEvent::PreToolUse && loaded.fails_closed()
+					});
+				tracing::warn!(
+					error = &error as &dyn std::error::Error,
+					guarded,
+					"plugin hooks cannot read a tool call"
+				);
+				if guarded {
+					return deny(Str::new_static(
+						"plugin hooks could not read this call; it was refused",
+					));
+				}
+				return NativeReply::defer();
+			},
 		};
-		let tool = call.target.name.as_str();
+		let tool = tool_family(&call.target.name);
+		if let Some(reason) = self.unguarded(tool) {
+			return deny(reason);
+		}
+		let nested = call.origin == CallOrigin::Eval;
+		let subject = if nested {
+			Subject::NestedTool(tool)
+		} else {
+			Subject::Tool(tool)
+		};
 		let input = ToolInput::of(tool, &call.args, &self.session.project_root);
 		let effects = self
-			.run_all(ClaudeHookEvent::PreToolUse, Subject::Tool(tool), EventFields::PreTool {
+			.run_all(ClaudeHookEvent::PreToolUse, subject, EventFields::PreTool {
 				tool_name:   claude_tool_name(tool),
 				tool_input:  input,
 				tool_use_id: &call.call_id,
@@ -578,20 +844,39 @@ impl PluginHookHost {
 			.await;
 		self.publish(&effects);
 		// PreToolUse context lands next to the tool result: the mailbox is
-		// drained into the turn before the next inference.
-		for effect in &effects {
+		// drained into the turn before the next inference. A nested call has no
+		// result of its own there.
+		for effect in effects.iter().filter(|_| !nested) {
 			for body in &effect.context {
 				self.post(Up::Env(EnvEvent::CustomMessage(hook_message(&effect.plugin, body))));
 			}
 		}
 		if let Some(reason) = Self::halted(&effects) {
 			self.post(Up::Interrupt);
-			return NativeReply { verdict: NativeVerdict::Deny(reason), context: Vec::new() };
+			return deny(reason);
 		}
-		match effects.into_iter().find_map(|effect| effect.block) {
-			Some(reason) => NativeReply { verdict: NativeVerdict::Deny(reason), context: Vec::new() },
-			None => NativeReply::defer(),
-		}
+		effects
+			.into_iter()
+			.find_map(|effect| {
+				let HookEffect { plugin, block, ask, .. } = effect;
+				// The cell sees only this text.
+				if let Some(reason) = block {
+					return Some(if nested && !reason.contains(plugin.as_str()) {
+						sf!("PreToolUse hook of plugin `{plugin}`: {reason}")
+					} else {
+						reason
+					});
+				}
+				// The approval policy asks about the model's own calls. A nested
+				// call cannot open a prompt.
+				ask.filter(|_| nested).map(|reason| {
+					sf!(
+						"PreToolUse hook of plugin `{plugin}` asked for an approval, which a nested \
+						 call cannot open: {reason}"
+					)
+				})
+			})
+			.map_or_else(NativeReply::defer, deny)
 	}
 
 	async fn tool_result(&self, payload: &JsonValue) -> NativeReply {
@@ -757,6 +1042,7 @@ impl PluginHookHost {
 	/// [`NativeHookHost::session_switched`].
 	async fn session_end(&self, payload: &JsonValue) -> NativeReply {
 		self.idle.fetch_add(1, Ordering::Relaxed);
+		self.ended.store(true, Ordering::Relaxed);
 		let Ok(view) = SessionShutdownView::deserialize(payload) else {
 			return NativeReply::defer();
 		};
@@ -1053,6 +1339,7 @@ impl NativeHookHost for PluginHookHost {
 
 	fn session_switched(&self, next: &SessionSwitched) {
 		self.idle.fetch_add(1, Ordering::Relaxed);
+		self.ended.store(false, Ordering::Relaxed);
 		*self.live.write() = LiveSession::at(next.transcript_path.clone());
 	}
 }
@@ -1068,6 +1355,29 @@ const fn runs_in(event: ClaudeHookEvent, subagent: bool) -> bool {
 		| ClaudeHookEvent::SessionEnd => !subagent,
 		ClaudeHookEvent::SubagentStop | ClaudeHookEvent::SubagentStart => subagent,
 		_ => true,
+	}
+}
+
+/// Whether a failure under `onFailure: "block"` does what exit 2 does on
+/// `event`. Exit 2 on the stop events only sends the model back to work, which
+/// cannot repair a hook; the other events cannot be refused.
+const fn failure_can_block(event: ClaudeHookEvent) -> bool {
+	matches!(
+		event,
+		ClaudeHookEvent::PreToolUse
+			| ClaudeHookEvent::UserPromptSubmit
+			| ClaudeHookEvent::PreCompact
+			| ClaudeHookEvent::PostToolUse
+			| ClaudeHookEvent::PostToolUseFailure
+	)
+}
+
+/// The tool a call target names: `bash@core`, which an extension may select,
+/// is the `bash` owned by `core`.
+fn tool_family(target: &str) -> &str {
+	match target.rsplit_once('@') {
+		Some((name, owner)) if !name.is_empty() && !owner.is_empty() => name,
+		_ => target,
 	}
 }
 
@@ -1201,6 +1511,9 @@ fn render(error: &PluginHookError) -> Str {
 enum Subject<'a> {
 	/// An omp tool family (tool events).
 	Tool(&'a str),
+	/// The tool family of a call that a cell makes: only hooks that must
+	/// succeed judge it.
+	NestedTool(&'a str),
 	/// A session source or compaction trigger.
 	Value(&'a str),
 	/// Events without matcher support.
@@ -1215,6 +1528,13 @@ struct Finished {
 	stderr:  Vec<u8>,
 }
 
+/// Why a command has no exit status to read.
+enum DriveError {
+	Run(ClientError),
+	/// The command still waits for its input, or has only a part of it.
+	Input(ClientError),
+}
+
 /// Reads the command's events to its exit while stdin is written out of
 /// band: a hook that never reads stdin (or exits first) must not fail the
 /// event stream, and a large payload must not stall output.
@@ -1222,21 +1542,58 @@ async fn drive(
 	client: &EnvClient,
 	run: &mut omp_env::ExecRun,
 	input: Bytes,
-) -> Result<Finished, ClientError> {
+) -> Result<Finished, DriveError> {
 	let (started_tx, started_rx) = flume::bounded::<Bytes>(1);
 	let writer = async {
 		// The reader drops the sender without an id when the command never
 		// started; there is then nothing to write to.
-		if let Ok(exec) = started_rx.recv_async().await {
-			let control = client.active_exec_control(exec);
-			if control.stdin(input).await.is_ok() {
-				let _ = control.eof().await;
-			}
+		let Ok(exec) = started_rx.recv_async().await else {
+			return Ok(());
+		};
+		let control = client.active_exec_control(exec);
+		let sent = async {
+			control.stdin(input).await?;
+			control.eof().await
+		};
+		match sent.await {
+			Ok(_) => Ok(()),
+			Err(error) if is_unread(&error) => {
+				tracing::debug!(
+					error = &error as &dyn std::error::Error,
+					"plugin hook did not read its input"
+				);
+				Ok(())
+			},
+			Err(error) => Err(error),
 		}
 	};
 	let reader = read_events(run, started_tx);
-	let ((), finished) = tokio::join!(writer, reader);
-	finished
+	tokio::pin!(writer, reader);
+	tokio::select! {
+		biased;
+		finished = &mut reader => {
+			// The hook ended by itself, whatever became of its input.
+			let _ = writer.await;
+			finished
+		},
+		written = &mut writer => {
+			written.map_err(DriveError::Input)?;
+			reader.await
+		},
+	}
+	.map_err(DriveError::Run)
+}
+
+/// Whether input failed only because the command has ended or closed its stdin.
+/// Its exit status counts all the same.
+fn is_unread(error: &ClientError) -> bool {
+	let ClientError::Protocol(error) = error else {
+		return false;
+	};
+	matches!(
+		ProtocolErrorCode::try_from(error.code),
+		Ok(ProtocolErrorCode::NotFound | ProtocolErrorCode::PreconditionFailed)
+	)
 }
 
 async fn read_events(
@@ -1284,6 +1641,8 @@ struct HookEffect {
 	plugin:   Str,
 	/// A blocking reason: exit 2's stderr, or a JSON block/deny reason.
 	block:    Option<Str>,
+	/// Why the hook wants the user to decide (`permissionDecision: "ask"`).
+	ask:      Option<Str>,
 	/// Model-visible context.
 	context:  Vec<Str>,
 	/// `continue: false` with its stop reason.
@@ -1299,6 +1658,7 @@ impl HookEffect {
 		Self {
 			plugin,
 			block: None,
+			ask: None,
 			context: Vec::new(),
 			halt: None,
 			notices: Vec::new(),
@@ -1306,22 +1666,32 @@ impl HookEffect {
 		}
 	}
 
-	fn interpret(&mut self, event: ClaudeHookEvent, finished: Finished) {
-		let Some(code) = finished.code else {
-			return;
-		};
+	/// Reads the hook's decision; returns its failure when it gave none.
+	/// `strict` (the hook fails closed) also counts what Claude Code's
+	/// `onFailure: "block"` does: another exit code beside valid JSON, a JSON
+	/// object that is cut off, and a decision omp does not know.
+	fn interpret(
+		&mut self,
+		event: ClaudeHookEvent,
+		finished: Finished,
+		strict: bool,
+	) -> Option<PluginHookError> {
+		let code = finished.code?;
 		let stdout = String::from_utf8_lossy(&finished.stdout);
 		let stderr = String::from_utf8_lossy(&finished.stderr);
 		let trimmed = stdout.trim();
-		let output = if trimmed.starts_with('{') && trimmed.ends_with('}') {
-			match serde_json::from_str::<HookOutputWire>(trimmed) {
+		let mut malformed = None;
+		let output = if trimmed.starts_with('{') && (strict || trimmed.ends_with('}')) {
+			match serde_json::from_str::<HookOutputWire>(trimmed)
+				.and_then(|output| if strict { output.known() } else { Ok(output) })
+			{
 				Ok(output) => Some(output),
 				Err(source) => {
-					self.notices.push(render(&PluginHookError::MalformedOutput {
+					malformed = Some(PluginHookError::MalformedOutput {
 						plugin: self.plugin.clone(),
 						event,
 						source,
-					}));
+					});
 					None
 				},
 			}
@@ -1346,14 +1716,16 @@ impl HookEffect {
 					Str::new(reason)
 				});
 			}
-		} else if code != 0 && output.is_none() {
-			self.notices.push(render(&PluginHookError::NonBlocking {
+		} else if code != 0 && (output.is_none() || strict) {
+			self.notices.extend(malformed.as_ref().map(render));
+			return Some(PluginHookError::ExitCode {
 				plugin: self.plugin.clone(),
 				event,
 				code,
 				stderr: Str::new(stderr.lines().next().unwrap_or_default()),
-			}));
+			});
 		}
+		malformed
 	}
 
 	fn apply(&mut self, output: &HookOutputWire) {
@@ -1369,9 +1741,14 @@ impl HookEffect {
 			self.messages.push(message.clone());
 		}
 		let specific = output.hook_specific_output.as_ref();
-		let permission_deny = specific
-			.and_then(|specific| specific.permission_decision)
-			.is_some_and(|decision| decision == PermissionWire::Deny);
+		let permission = specific.and_then(|specific| specific.permission_decision);
+		let permission_deny = permission == Some(PermissionWire::Deny);
+		if permission == Some(PermissionWire::Ask) {
+			self.ask = specific
+				.and_then(|specific| specific.permission_decision_reason.clone())
+				.or_else(|| output.reason.clone())
+				.or_else(|| Some(Str::new_static("it gave no reason")));
+		}
 		let blocked = output.decision == Some(DecisionWire::Block) || permission_deny;
 		if blocked {
 			let reason = specific
@@ -1405,6 +1782,20 @@ struct HookOutputWire {
 	hook_specific_output: Option<SpecificWire>,
 }
 
+impl HookOutputWire {
+	/// This output, unless it spells a decision omp does not know.
+	fn known(self) -> Result<Self, serde_json::Error> {
+		let permission = self
+			.hook_specific_output
+			.as_ref()
+			.and_then(|specific| specific.permission_decision);
+		if self.decision == Some(DecisionWire::Other) || permission == Some(PermissionWire::Other) {
+			return Err(serde::de::Error::custom("unknown decision"));
+		}
+		Ok(self)
+	}
+}
+
 /// Top-level `decision`; `PreToolUse`'s deprecated `approve`/`block` too.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq)]
 #[serde(rename_all = "lowercase")]
@@ -1427,7 +1818,8 @@ struct SpecificWire {
 }
 
 /// `permissionDecision`: `deny` blocks; `allow`, `ask`, and `defer` leave
-/// the call to omp's own approval policy.
+/// the call to omp's own approval policy. That policy never asks about a call
+/// that `eval` code makes, so there `ask` blocks too.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq)]
 #[serde(rename_all = "lowercase")]
 enum PermissionWire {
@@ -1616,6 +2008,8 @@ struct ToolCallView {
 	target:  TargetView,
 	#[serde(default)]
 	args:    JsonValue,
+	#[serde(default)]
+	origin:  CallOrigin,
 }
 
 #[derive(Deserialize, Serialize)]

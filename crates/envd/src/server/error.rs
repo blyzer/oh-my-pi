@@ -107,6 +107,19 @@ pub enum EnvdError {
 		/// The workspace trust the running authority reported.
 		served:   ServedWorkspaceTrust,
 	},
+	/// A session that must keep every program in omp's sandbox was given an
+	/// extension that runs outside it.
+	#[error(
+		"extension `{extension}` runs outside omp's sandbox, and this session requires isolation"
+	)]
+	UnconfinedExtension {
+		/// The extension.
+		extension: Str,
+	},
+	/// A session that is not confined was given a grant beyond the sandbox
+	/// settings.
+	#[error("only a confined session can be granted more than the sandbox settings allow")]
+	UnconfinedGrant,
 	/// The project daemon on the environment socket enforces a different
 	/// sandbox and approval policy than the client resolved, so the client
 	/// must not run its tools there.

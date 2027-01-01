@@ -17,7 +17,10 @@ mod runtime;
 mod spec;
 
 pub use accept::{AcceptBackoff, AcceptFailure};
-pub use backends::landlock::{HIDDEN_CHILD_ARG, abi as landlock_abi, run_child_entry};
+pub use backends::{
+	landlock::{HIDDEN_CHILD_ARG, abi as landlock_abi, run_child_entry},
+	pipe_guard::PipeGuard,
+};
 
 /// Lets this crate's unit-test binary act as the sandbox helper it launches.
 /// The loopback probe and the scoped relay re-execute `current_exe` with the

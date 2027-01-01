@@ -27,6 +27,7 @@ ashpd.workspace = true
 atspi.workspace = true
 futures.workspace = true
 libc.workspace = true
+omp-core.workspace = true
 pipewire = { workspace = true, optional = true }
 reis.workspace = true
 x11rb.workspace = true

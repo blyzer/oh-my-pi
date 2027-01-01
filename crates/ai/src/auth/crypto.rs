@@ -12,7 +12,8 @@ use zeroize::Zeroize;
 
 use super::key::{EncryptionKey, KeyId};
 
-const NONCE_BYTES: usize = 12;
+/// Length of the nonce stored beside each ciphertext.
+pub const NONCE_BYTES: usize = 12;
 const AAD_DOMAIN: &[u8] = b"omp-inference/credential/v1";
 
 /// Non-secret record identity authenticated with an encrypted blob.
@@ -34,13 +35,13 @@ pub(crate) struct SecretContext<'a> {
 }
 
 /// Authenticated-encrypted bytes and the key needed to open them.
-pub(crate) struct EncryptedBlob {
+pub struct EncryptedBlob {
 	/// Identifier of the encryption key.
-	pub(crate) key_id:     KeyId,
+	pub key_id:     KeyId,
 	/// Unique nonce generated for this encryption operation.
-	pub(crate) nonce:      [u8; NONCE_BYTES],
+	pub nonce:      [u8; NONCE_BYTES],
 	/// Ciphertext with its authentication tag.
-	pub(crate) ciphertext: Vec<u8>,
+	pub ciphertext: Vec<u8>,
 }
 
 impl fmt::Debug for EncryptedBlob {
@@ -80,16 +81,32 @@ pub(crate) fn encrypt<S>(
 where
 	S: AsRef<[u8]> + Zeroize + ?Sized,
 {
+	seal(key, &authenticated_metadata(context)?, plaintext.expose_secret().as_ref())
+}
+
+/// Seals `plaintext` using AES-256-GCM and a fresh random nonce. `aad` is
+/// authenticated and not stored: [`open`] needs the same bytes again.
+///
+/// The caller starts `aad` with a domain string of its own, so a blob of one
+/// store never opens as a blob of another that shares the key.
+///
+/// # Errors
+///
+/// [`CryptoError`] when no nonce can be generated or the key is not usable.
+pub fn seal(
+	key: &EncryptionKey,
+	aad: &[u8],
+	plaintext: &[u8],
+) -> Result<EncryptedBlob, CryptoError> {
 	let key_id = key.id().clone();
 	let mut nonce = [0_u8; NONCE_BYTES];
 	SystemRandom::new()
 		.fill(&mut nonce)
 		.map_err(|_| CryptoError::Random)?;
-	let aad = authenticated_metadata(context)?;
 	let unbound = aead::UnboundKey::new(&aead::AES_256_GCM, key.bytes())
 		.map_err(|_| CryptoError::InvalidKey)?;
 	let sealing_key = aead::LessSafeKey::new(unbound);
-	let mut ciphertext = plaintext.expose_secret().as_ref().to_vec();
+	let mut ciphertext = plaintext.to_vec();
 	if sealing_key
 		.seal_in_place_append_tag(
 			aead::Nonce::assume_unique_for_key(nonce),
@@ -110,10 +127,23 @@ pub(crate) fn decrypt(
 	context: SecretContext<'_>,
 	blob: &EncryptedBlob,
 ) -> Result<SecretBox<Vec<u8>>, CryptoError> {
+	open(key, &authenticated_metadata(context)?, blob)
+}
+
+/// Opens and authenticates what [`seal`] returned for the same `aad`.
+///
+/// # Errors
+///
+/// [`CryptoError::AuthenticationFailed`] when the key, the nonce, the
+/// ciphertext or `aad` differs from the sealed one.
+pub fn open(
+	key: &EncryptionKey,
+	aad: &[u8],
+	blob: &EncryptedBlob,
+) -> Result<SecretBox<Vec<u8>>, CryptoError> {
 	if blob.key_id != *key.id() {
 		return Err(CryptoError::AuthenticationFailed);
 	}
-	let aad = authenticated_metadata(context)?;
 	let unbound = aead::UnboundKey::new(&aead::AES_256_GCM, key.bytes())
 		.map_err(|_| CryptoError::InvalidKey)?;
 	let key = aead::LessSafeKey::new(unbound);

@@ -43,6 +43,9 @@ command-fds.workspace = true
 libc.workspace = true
 nix.workspace = true
 
+[target.'cfg(target_os = "linux")'.dependencies]
+tempfile.workspace = true
+
 [target.'cfg(windows)'.dependencies]
 windows-sys.workspace = true
 
@@ -51,5 +54,6 @@ anyhow.workspace = true
 insta.workspace = true
 parking_lot.workspace = true
 pretty_assertions.workspace = true
+proptest.workspace = true
 serde.workspace = true
 tempfile.workspace = true

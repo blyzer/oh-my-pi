@@ -241,6 +241,11 @@ pub trait ReadSources: web::types::HttpClient + Send + Sync + 'static {
 		path: Str,
 		max_depth: usize,
 	) -> impl Future<Output = Result<DirectorySource, Fault>> + Send + '_;
+	/// Whether a read must change nothing on disk, not even the files that
+	/// SQLite keeps beside a database. True in a confined session.
+	fn leaves_files_untouched(&self) -> bool {
+		false
+	}
 	/// Atomically commits extracted document media and rewrites conversion
 	/// links.
 	///
@@ -1629,7 +1634,9 @@ impl<S: ReadSources, B: ReadBlobs, R: resolver::Resolve> ReadTool<S, B, R> {
 		let result = if hinted_format == Some(archive::ArchiveFormat::Asar) {
 			match archive::read_archive_path(stat.canonical_path.as_str(), target) {
 				Ok(result) => result,
-				Err(archive::ArchiveError::Io { .. }) => {
+				Err(archive::ArchiveError::Io { source, .. })
+					if omp_walker::process_refusal(&source).is_none() =>
+				{
 					let bytes = self.sources.read_bytes(stat.canonical_path.clone()).await?;
 					archive::read_archive_bytes(bytes, archive::ArchiveFormat::Asar, target)
 						.map_err(Fault::source)?
@@ -1698,8 +1705,10 @@ impl<S: ReadSources, B: ReadBlobs, R: resolver::Resolve> ReadTool<S, B, R> {
 		let authored = authored.to_owned();
 		let interrupt = Arc::new(sqlite::QueryInterrupt::default());
 		let task_interrupt = interrupt.clone();
-		let operation =
-			task::spawn_blocking(move || sqlite::read_interruptible(&path, &authored, task_interrupt));
+		let untouched = self.sources.leaves_files_untouched();
+		let operation = task::spawn_blocking(move || {
+			sqlite::read_interruptible(&path, &authored, untouched, task_interrupt)
+		});
 		let mut interrupt_on_drop = InterruptSqliteOnDrop(Some(interrupt));
 		let result = operation.await;
 		interrupt_on_drop.disarm();

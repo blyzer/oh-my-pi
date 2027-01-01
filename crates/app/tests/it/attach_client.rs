@@ -35,6 +35,26 @@ fn registered(sessions: &SessionRegistry, id: &'static str, root: &Path) {
 	});
 }
 
+/// Waits until a host answers on `socket`.
+///
+/// The socket file appears at `bind`, before `listen`, and a dial in that gap
+/// is refused, so the file's existence says nothing about readiness. A dial
+/// that succeeds does. The probe connection is dropped at once.
+async fn host_answers(socket: &Path) {
+	let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+	loop {
+		let Err(error) = tokio::net::UnixStream::connect(socket).await else {
+			return;
+		};
+		assert!(
+			tokio::time::Instant::now() < deadline,
+			"no host answered {} within 10s: {error}",
+			socket.display()
+		);
+		tokio::time::sleep(Duration::from_millis(10)).await;
+	}
+}
+
 fn args(session: Option<&str>) -> AttachArgs {
 	AttachArgs {
 		session:       session.map(Str::new),
@@ -46,6 +66,39 @@ fn args(session: Option<&str>) -> AttachArgs {
 		via:           None,
 		remote_socket: None,
 	}
+}
+
+/// The cause of the old flake, held in one place. A socket that is bound but
+/// not yet listening already exists on disk and refuses a dial, so waiting for
+/// the file let a client dial a host that was not ready. `host_answers` must
+/// return only once the socket listens.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_bound_socket_is_not_a_host_until_it_listens() {
+	use std::sync::atomic::{AtomicBool, Ordering};
+
+	let dir = tempfile::tempdir().expect("a directory");
+	let socket = dir.path().join("late.sock");
+	let bound = tokio::net::UnixSocket::new_stream().expect("a socket");
+	bound.bind(&socket).expect("the socket binds");
+	assert!(socket.exists(), "the file exists from bind");
+	assert!(
+		tokio::net::UnixStream::connect(&socket).await.is_err(),
+		"a bound socket that does not listen refuses a dial"
+	);
+
+	// Set before `listen`, so a dial that succeeds can only come after it.
+	let listening = Arc::new(AtomicBool::new(false));
+	let late = tokio::spawn({
+		let listening = Arc::clone(&listening);
+		async move {
+			tokio::time::sleep(Duration::from_millis(150)).await;
+			listening.store(true, Ordering::SeqCst);
+			bound.listen(16).expect("the socket listens")
+		}
+	});
+	host_answers(&socket).await;
+	assert!(listening.load(Ordering::SeqCst), "the wait returned before the socket listened");
+	drop(late.await.expect("the listener task"));
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -66,12 +119,7 @@ async fn the_command_lists_what_the_local_host_serves() {
 		async move { wire.serve(&data_dir).await }
 	});
 	let socket = omp_driver::session_wire::socket_path(data_dir.path());
-	for _ in 0..200 {
-		if socket.exists() {
-			break;
-		}
-		tokio::time::sleep(Duration::from_millis(25)).await;
-	}
+	host_answers(&socket).await;
 
 	attach_cmd::run(args(None), data_dir.path())
 		.await
@@ -112,12 +160,7 @@ async fn attach_over_an_ssh_forward_lists_the_host_sessions() {
 		async move { wire.serve(&data_dir).await }
 	});
 	let socket = omp_driver::session_wire::socket_path(data_dir.path());
-	for _ in 0..200 {
-		if socket.exists() {
-			break;
-		}
-		tokio::time::sleep(Duration::from_millis(25)).await;
-	}
+	host_answers(&socket).await;
 
 	let ssh = omp_ssh::test_support::spawn()
 		.await
@@ -176,12 +219,7 @@ async fn an_attachment_must_be_declared_read_only() {
 		async move { wire.serve(&data_dir).await }
 	});
 	let socket = omp_driver::session_wire::socket_path(data_dir.path());
-	for _ in 0..200 {
-		if socket.exists() {
-			break;
-		}
-		tokio::time::sleep(Duration::from_millis(25)).await;
-	}
+	host_answers(&socket).await;
 
 	let mut bare = args(Some("live"));
 	bare.observe = false;

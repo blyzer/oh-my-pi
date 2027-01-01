@@ -702,6 +702,16 @@ pub enum WriteScopeDenied {
 		/// The refused target.
 		target: Str,
 	},
+	/// The session must stay within the exec sandbox, and the sandbox does not
+	/// let a command write the target either.
+	#[error(
+		"this session may only write what omp's sandbox allows its commands to write: the \
+		 environment refused to change {target}; no action was taken"
+	)]
+	OutsideSandbox {
+		/// The refused target.
+		target: Str,
+	},
 }
 
 #[cfg(test)]

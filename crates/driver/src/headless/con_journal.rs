@@ -1135,6 +1135,51 @@ mod tests {
 		);
 	}
 
+	/// ADR 0084 R1: the session prompt-cache value is journaled with the
+	/// session, restored into the session layer on reopen, and never archived.
+	#[test]
+	fn cache_session_variable_round_trips_through_resume() {
+		use omp_ai::settings::{AI_CACHE_RETENTION_SESSION, CacheRetentionSessionSetting};
+
+		let directory = tempfile::tempdir().expect("tempdir");
+		let path = directory.path().join("cache.oms");
+		let ctx = Arc::new(Ctx::new());
+		let mut session = open(&path);
+		let journal =
+			ConJournal::attach(Arc::clone(&ctx), session.dom(), ClassScope::Composed, TRUST);
+		ctx.run("ai_cache_retention_session short")
+			.expect("session write");
+		journal
+			.flush(&mut session)
+			.expect("flush journals the value");
+		let names = con_writes(session.dom())
+			.into_iter()
+			.map(|write| (write.name, write.value))
+			.collect::<Vec<_>>();
+		assert!(names.contains(&("ai_cache_retention_session".into(), "short".into())), "{names:?}");
+		drop(session);
+
+		let restored = Arc::new(Ctx::new());
+		let reopened = open(&path);
+		let _rejournal =
+			ConJournal::attach(Arc::clone(&restored), reopened.dom(), ClassScope::Composed, TRUST);
+		assert_eq!(AI_CACHE_RETENTION_SESSION.get(&restored), CacheRetentionSessionSetting::Short);
+		assert!(
+			restored
+				.session_writes()
+				.any(|(name, _)| name == "ai_cache_retention_session"),
+			"restored into the session layer, not the archive"
+		);
+		let flags = restored
+			.vars()
+			.find(|var| var.name == "ai_cache_retention_session")
+			.expect("the convar is registered")
+			.flags;
+		assert!(flags.contains(omp_con::VarFlags::SESSION));
+		assert!(!flags.contains(omp_con::VarFlags::ARCHIVE));
+		assert!(!flags.contains(omp_con::VarFlags::PROJECT));
+	}
+
 	type Replies = Arc<parking_lot::Mutex<Vec<String>>>;
 
 	fn console() -> (Arc<Ctx>, Replies) {

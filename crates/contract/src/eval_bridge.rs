@@ -8,6 +8,7 @@ use std::{collections::BTreeMap, fmt, path::PathBuf, sync::Arc};
 
 use async_trait::async_trait;
 use omp_core::{IntoStr, Str, Ulid, sf};
+use omp_tool::ToolIdentity;
 use parking_lot::Mutex;
 use serde_json::Value;
 use thiserror::Error;
@@ -38,6 +39,14 @@ pub enum BridgeHostError {
 	/// refuse this nested call.
 	#[error("nested tool call refused: {0}")]
 	RosterRestricted(omp_tool::RosterDenial),
+	/// A hook that must judge this nested call refused it, or did not answer.
+	#[error("nested call to `{tool}` refused: {reason}")]
+	HookRefused {
+		/// Refused tool.
+		tool:   Str,
+		/// The hook and its reason.
+		reason: Str,
+	},
 }
 
 impl BridgeHostError {
@@ -58,6 +67,10 @@ impl BridgeHostError {
 		Self::Message(sf!("{operation}: {cause}"))
 	}
 }
+
+/// The environment's own rules for one nested call: the explicit deny list and
+/// the invocation's roster.
+pub type NestedRules<'a> = dyn crate::CallRules<BridgeHostError> + 'a;
 
 /// Correlated, ordered progress destination for one bridge request.
 pub trait BridgeProgressSink: Send + Sync {
@@ -91,6 +104,15 @@ pub trait BridgeHost: Send + Sync {
 	) -> Result<Value, BridgeHostError>;
 }
 
+/// What every agent of a workpool starts with, besides its own item.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct WorkpoolTerms {
+	/// The agent class of the pool.
+	pub agent:   Str,
+	/// The context that the pool shares, when it has one.
+	pub context: Option<Str>,
+}
+
 /// Optional capabilities owned by the live parent agent session.
 ///
 /// The environment never synthesizes these operations. A session composition
@@ -105,6 +127,20 @@ pub trait ParentSessionHost: Send + Sync {
 	/// Releases process-local child schedulers when this authenticated parent
 	/// binding is retired or replaced. Durable observations remain journaled.
 	fn release_eval_owner(&self) {}
+
+	/// Decides whether a tool call that a cell makes may run, through
+	/// [`crate::LifecycleHooks::authorize_call`] like the model's own calls:
+	/// `rules`, then the hooks that must judge the call. Returns the call to
+	/// run.
+	///
+	/// There is no default, so that no host and no decorator can leave the
+	/// hooks out by accident.
+	async fn authorize_call(
+		&self,
+		identity: ToolIdentity,
+		args: Value,
+		rules: &NestedRules<'_>,
+	) -> Result<(ToolIdentity, Value), BridgeHostError>;
 
 	/// Whether this parent owns a completion implementation.
 	fn completion_available(&self) -> bool {
@@ -136,6 +172,14 @@ pub trait ParentSessionHost: Send + Sync {
 	/// advertisement is withheld until this returns true.
 	fn workpool_available(&self) -> bool {
 		false
+	}
+
+	/// The terms of pool `name`, which the hooks that judge a push must see.
+	/// `None` when this parent has no such pool: a push to it is refused, so a
+	/// decorator that does not forward this refuses every push.
+	fn workpool_terms(&self, name: &str) -> Option<WorkpoolTerms> {
+		let _ = name;
+		None
 	}
 
 	/// Creates or operates a parent-owned persistent subagent workpool.

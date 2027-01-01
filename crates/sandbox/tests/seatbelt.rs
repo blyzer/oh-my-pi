@@ -58,6 +58,20 @@ fn deny_default_base_has_process_platform_ipc_and_terminal_allowances() {
 	]);
 }
 
+/// `(deny default)` does not cover `process-info*`, so the profile names it.
+/// The last matching rule wins, so the sandbox's own processes come after.
+#[test]
+fn process_info_is_denied_by_name_before_the_sandbox_reopens_its_own() {
+	let program = std::env::current_exe().expect("test executable");
+	let plan = compile(&caveated_spec(program));
+	assert_ordered(plan.profile().expect("Seatbelt profile"), &[
+		"(deny default)",
+		"(deny process-info*)",
+		"(allow process-info-listpids)",
+		"(allow process-info* (target same-sandbox))",
+	]);
+}
+
 #[test]
 fn profile_orders_mach_network_and_tls_trust_rules() {
 	let program = std::env::current_exe().expect("test executable");
@@ -298,6 +312,7 @@ fn sbpl_path(path: &Path) -> String {
 mod live {
 	use std::{
 		fs::{self, File},
+		io::{self, BufRead as _, BufReader},
 		net::{TcpListener, TcpStream, ToSocketAddrs as _},
 		os::{
 			fd::AsRawFd as _,
@@ -308,7 +323,7 @@ mod live {
 			},
 		},
 		path::PathBuf,
-		process::{Command, Output},
+		process::{Child, Command, Output, Stdio},
 	};
 
 	use omp_sandbox::{
@@ -604,6 +619,97 @@ mod live {
 		assert_success(&command.output().expect("run signal-scope probe"));
 	}
 
+	const STARTUP_SECRET: &str = "OMP_STARTUP_SECRET=in-the-environment";
+
+	/// A process that waits with `STARTUP_SECRET` in its startup environment. It
+	/// is this test binary: macOS returns no environment for its own programs.
+	struct Holder(Child);
+
+	impl Holder {
+		fn spawn() -> Self {
+			let (name, value) = STARTUP_SECRET.split_once('=').expect("name and value");
+			let mut child = Command::new(std::env::current_exe().expect("test executable"))
+				.args(["--exact", "live::seatbelt_probe_entry", "--ignored", "--nocapture"])
+				.env("OMP_SEATBELT_PROBE", "hold")
+				.env(name, value)
+				.stdin(Stdio::piped())
+				.stdout(Stdio::piped())
+				.spawn()
+				.expect("start the holder");
+			let output = BufReader::new(child.stdout.take().expect("holder output"));
+			let holder = Self(child);
+			// Before this line the process may still be the image that spawned it.
+			assert!(
+				output
+					.lines()
+					.map_while(Result::ok)
+					.any(|line| line.ends_with("holding")),
+				"the holder ended early"
+			);
+			holder
+		}
+
+		fn startup_environment_is_visible(&self) -> io::Result<bool> {
+			startup_block(self.0.id().cast_signed()).map(|block| {
+				block
+					.windows(STARTUP_SECRET.len())
+					.any(|window| window == STARTUP_SECRET.as_bytes())
+			})
+		}
+	}
+
+	impl Drop for Holder {
+		fn drop(&mut self) {
+			let _ = self.0.kill();
+			let _ = self.0.wait();
+		}
+	}
+
+	/// Reads the arguments and environment `pid` was started with.
+	fn startup_block(pid: libc::pid_t) -> io::Result<Vec<u8>> {
+		let mut name = [libc::CTL_KERN, libc::KERN_PROCARGS2, pid];
+		let mut block = vec![0_u8; 1 << 20];
+		let mut length = block.len();
+		// SAFETY: `name` holds three integers, and `length` is the size of the
+		// writable buffer `block`. No new value is passed.
+		let result = unsafe {
+			libc::sysctl(
+				name.as_mut_ptr(),
+				3,
+				block.as_mut_ptr().cast(),
+				&raw mut length,
+				std::ptr::null_mut(),
+				0,
+			)
+		};
+		if result != 0 {
+			return Err(io::Error::last_os_error());
+		}
+		block.truncate(length);
+		Ok(block)
+	}
+
+	#[test]
+	fn startup_environment_of_a_host_process_is_refused() {
+		let Some(runner) = runner() else { return };
+		let holder = Holder::spawn();
+		assert!(
+			holder
+				.startup_environment_is_visible()
+				.expect("read without the sandbox"),
+			"the control must see the environment"
+		);
+		for network in [NetworkMode::Disabled, NetworkMode::Outbound, NetworkMode::Enabled] {
+			let mut spec = probe_spec();
+			spec.set_network(network);
+			let mut command = command_for(runner, &spec, "startup-environment");
+			command
+				.command
+				.env("OMP_HOLDER_PID", holder.0.id().to_string());
+			assert_success(&command.output().expect("run startup-environment probe"));
+		}
+	}
+
 	#[test]
 	fn outbound_unix_socket_requires_an_explicit_allowance() {
 		let Some(runner) = runner() else { return };
@@ -782,6 +888,24 @@ mod live {
 				assert_eq!(unsafe { libc::kill(child.id().cast_signed(), 0) }, 0);
 				assert_eq!(unsafe { libc::kill(child.id().cast_signed(), libc::SIGTERM) }, 0);
 				child.wait().expect("reap sandbox child");
+			},
+			"hold" => {
+				println!("holding");
+				io::copy(&mut io::stdin(), &mut io::sink()).expect("wait for the end of input");
+			},
+			"startup-environment" => {
+				let holder = std::env::var("OMP_HOLDER_PID")
+					.expect("holder pid")
+					.parse::<libc::pid_t>()
+					.expect("numeric holder pid");
+				let refused = startup_block(holder).expect_err("a host process's environment");
+				assert_eq!(refused.raw_os_error(), Some(libc::EPERM));
+
+				let own = Holder::spawn();
+				assert!(
+					own.startup_environment_is_visible()
+						.expect("a process of this sandbox")
+				);
 			},
 			"dns-resolve" => {
 				assert!(

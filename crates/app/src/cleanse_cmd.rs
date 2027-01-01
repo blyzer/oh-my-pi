@@ -4,9 +4,12 @@ use std::{env, future::Future, pin::Pin, sync::Arc};
 
 use miette::IntoDiagnostic as _;
 use omp_core::Str;
-use omp_driver::cleanse::{
-	Checker, CleanseArgs, CleanseStatus, TargetChoice,
-	production::{CleansePresentation, PresentationError, ProductionCleanseHost},
+use omp_driver::{
+	cleanse::{
+		Checker, CleanseArgs, CleanseStatus, TargetChoice,
+		production::{CleansePresentation, PresentationError, ProductionCleanseHost},
+	},
+	workspace_trust::evaluate_workspace,
 };
 use tokio_util::sync::CancellationToken;
 
@@ -41,6 +44,10 @@ impl CleansePresentation for TerminalCleansePresentation {
 			pickers::prompt_cleanse_request().map_err(|error| Box::new(error) as PresentationError)
 		})
 	}
+
+	fn notice(&self, text: Str) {
+		eprintln!("{text}");
+	}
 }
 
 /// Runs the driver-owned cleanse workflow through terminal pickers.
@@ -48,9 +55,15 @@ pub async fn run(args: CleanseArgs) -> miette::Result<()> {
 	let root = env::current_dir().into_diagnostic()?;
 	let data_dir = omp_core::dirs::data_dir(None).into_diagnostic()?;
 	let ctx = Arc::new(process_ctx_with(&root, omp_con::Ctx::builder())?);
-	let host =
-		ProductionCleanseHost::open(root, data_dir, ctx, Arc::new(TerminalCleansePresentation))
-			.into_diagnostic()?;
+	let workspace_trust = evaluate_workspace(&data_dir, &root);
+	let host = ProductionCleanseHost::open(
+		root,
+		data_dir,
+		ctx,
+		workspace_trust,
+		Arc::new(TerminalCleansePresentation),
+	)
+	.into_diagnostic()?;
 	let cancel = CancellationToken::new();
 	let exit = omp_driver::cleanse::run(&args, &host, &cancel)
 		.await

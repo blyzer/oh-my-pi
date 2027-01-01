@@ -1,5 +1,7 @@
 //! Worker-device and prelude bridges into the extension host.
 
+use omp_proto::toolhost::v1::HookEventId;
+
 use super::{
 	ExtHostError, PRELUDE_CALL_DEADLINE,
 	forward::{materialize_worker_completion, materialize_worker_details},
@@ -253,7 +255,11 @@ impl DeviceCatalogObserver for ProductionDeviceCatalogObserver {
 	}
 }
 
-pub(in crate::server) struct ProductionDeviceInvocationAdmission;
+/// Admits a device that an extension invokes: the caller's capability first,
+/// then the hooks that must judge a tool call.
+pub(in crate::server) struct ProductionDeviceInvocationAdmission {
+	pub(in crate::server) hooks: Arc<HookGate>,
+}
 
 #[async_trait::async_trait]
 impl DeviceInvocationAdmission for ProductionDeviceInvocationAdmission {
@@ -261,17 +267,143 @@ impl DeviceInvocationAdmission for ProductionDeviceInvocationAdmission {
 		&self,
 		caller: &ControlRequestContext,
 		target: &DynamicDeviceCatalogEntry,
-		_arguments: &serde_json::Map<String, serde_json::Value>,
-	) -> Result<(), ControlProtocolError> {
-		if caller.connection.extension == target.claimant
-			|| caller.connection.capabilities.contains("devices.invoke")
+		arguments: serde_json::Map<String, serde_json::Value>,
+	) -> Result<serde_json::Map<String, serde_json::Value>, ControlProtocolError> {
+		if caller.connection.extension != target.claimant
+			&& !caller.connection.capabilities.contains("devices.invoke")
 		{
-			Ok(())
-		} else {
-			Err(ControlProtocolError::new(
+			return Err(ControlProtocolError::new(
 				"AccessDenied",
 				"cross-extension device invocation requires devices.invoke",
-			))
+			));
+		}
+		let refused = |reason: Str| ControlProtocolError::new("AccessDenied", reason);
+		let invocation = caller.invocation.as_ref();
+		// To ask the guard about its own device call would never end.
+		if self.hooks.guarded(HookEventId::HookEventToolCall)
+			&& invocation.and_then(|call| call.event.as_deref()) == Some("tool_call")
+		{
+			return Err(refused(sf!(
+				"a tool_call hook cannot invoke a device while a guard judges tool calls"
+			)));
+		}
+		let root = target
+			.path
+			.split_once('/')
+			.map_or(target.path.as_str(), |(root, _)| root);
+		let device = omp_tool::ToolIdentity {
+			name: Str::new(root),
+			rev:  omp_tool::Rev { family: target.family.clone(), n: target.rev.into() },
+		};
+		let session = invocation.map_or("", |call| call.session.as_str());
+		let arguments = crate::devices_host::authorize_device(
+			&self.hooks,
+			session,
+			device,
+			serde_json::Value::Object(arguments),
+		)
+		.await
+		.map_err(refused)?;
+		match arguments {
+			serde_json::Value::Object(arguments) => Ok(arguments),
+			_ => Err(refused(sf!("a hook replaced the device arguments by something else"))),
+		}
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use std::collections::BTreeSet;
+
+	use serde_json::json;
+
+	use super::*;
+	use crate::exthost::control::{ControlConnectionIdentity, ControlInvocationAuthority};
+
+	/// An extension reaches no device past the hooks of a tool call, its own
+	/// device neither. The control is the same call without a guard.
+	#[tokio::test]
+	async fn a_guard_judges_the_devices_that_an_extension_invokes() {
+		let gate = Arc::new(HookGate::channel().0);
+		let admission = ProductionDeviceInvocationAdmission { hooks: Arc::clone(&gate) };
+		let context = |event: Option<&'static str>| ControlRequestContext {
+			connection: Arc::new(ControlConnectionIdentity {
+				extension:          sf!("ext"),
+				principal:          omp_core::Principal::new(sf!("test"), sf!("Test")),
+				artifact_digest:    sf!("sha256:test"),
+				layer:              sf!("project"),
+				tier:               sf!("trusted"),
+				trust:              sf!("trusted"),
+				host_generation:    1,
+				session_generation: 1,
+				capabilities:       Arc::new(BTreeSet::new()),
+			}),
+			request_id: 1,
+			invocation: Some(ControlInvocationAuthority {
+				invocation:        sf!("test"),
+				phase:             omp_core::InvocationPhase::EffectsAuthorized,
+				session:           sf!("s1"),
+				turn:              None,
+				event:             event.map(Str::new_static),
+				call:              None,
+				device:            None,
+				effects:           Box::new([]),
+				place_kind:        sf!("host"),
+				lifecycle:         omp_core::LifecyclePhase::Active,
+				roots:             Box::new([]),
+				remote:            false,
+				has_ui:            false,
+				headless:          true,
+				settings:          Default::default(),
+				secret_settings:   Box::new([]),
+				data:              None,
+				direct_filesystem: None,
+				admitted_device:   None,
+			}),
+		};
+		let device = DynamicDeviceCatalogEntry {
+			path:       sf!("deploy/now"),
+			family:     sf!("deploy"),
+			rev:        1,
+			claimant:   sf!("ext"),
+			place:      sf!("host"),
+			summary:    sf!("deploys"),
+			schema:     json!({}),
+			docs:       None,
+			mounted:    true,
+			reason:     None,
+			provenance: omp_core::Provenance::new(
+				sf!("test"),
+				sf!("ext"),
+				sf!("1.0.0"),
+				omp_core::ArtifactDigest::new([9; 32]),
+				sf!("project"),
+				sf!("trusted"),
+				1,
+			),
+		};
+		let arguments = serde_json::Map::from_iter([("force".to_owned(), json!(true))]);
+		for event in [None, Some("tool_call")] {
+			let admitted = admission
+				.admit(&context(event), &device, arguments.clone())
+				.await
+				.expect("control: nothing guards the call");
+			assert_eq!(admitted, arguments);
+		}
+		gate.close_guards(
+			sf!("acme"),
+			Box::new([omp_contract::ClosedGuard {
+				event:   HookEventId::HookEventToolCall,
+				refusal: sf!("acme is down"),
+			}]),
+		);
+		for (event, reason) in [(None, "acme is down"), (Some("tool_call"), "cannot invoke a device")]
+		{
+			let refused = admission
+				.admit(&context(event), &device, arguments.clone())
+				.await
+				.expect_err("the guard refuses it");
+			assert!(refused.message.contains(reason), "{refused:?}");
 		}
 	}
 }

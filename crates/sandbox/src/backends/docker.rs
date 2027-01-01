@@ -16,8 +16,8 @@ use crate::{
 	Backend, BackendStatus, Capability, CapabilitySet, Caveat, DegradationPolicy, EnvironmentSource,
 	FilesystemVirtualizationKind, NetworkMode, Plan, PreparedSandbox, ProbeFailure, SandboxError,
 	SandboxOperation, SandboxSpec, WriteMode,
-	paths::{os_string_bytes, path_under_any},
-	runtime::docker::{DockerArtifact, DockerPrepared},
+	paths::{create_artifact, os_string_bytes, path_under_any},
+	runtime::docker::DockerPrepared,
 };
 
 const DOCKER_ENV: &str = "OMP_SANDBOX_DOCKER";
@@ -421,14 +421,14 @@ pub fn prepare(
 	let mut artifacts = Vec::new();
 	if prepared.args.iter().any(|arg| arg == ENV_FILE_PLACEHOLDER) {
 		let entries = prepared.environment.take().unwrap_or_default();
-		let mut file = secure_temp_file("omp-sandbox-docker-env-")?;
+		let mut file = secure_artifact_file(backend, &spec.writable, "omp-sandbox-docker-env-")?;
 		write_env_file(file.as_file_mut(), &entries).map_err(|source| SandboxError::Artifact {
 			operation: SandboxOperation::Prepare,
 			path: file.path().to_path_buf(),
 			source,
 		})?;
 		replace_arg(&mut prepared.args, ENV_FILE_PLACEHOLDER, file.path().as_os_str());
-		artifacts.push(DockerArtifact::File(Some(file)));
+		artifacts.push(file);
 		prepared.environment = None;
 	}
 	if prepared
@@ -436,7 +436,7 @@ pub fn prepare(
 		.iter()
 		.any(|arg| arg.to_string_lossy().contains(SECCOMP_PLACEHOLDER))
 	{
-		let mut file = secure_temp_file("omp-sandbox-docker-seccomp-")?;
+		let mut file = secure_artifact_file(backend, &spec.writable, "omp-sandbox-docker-seccomp-")?;
 		file
 			.write_all(OUTBOUND_SECCOMP)
 			.map_err(|source| SandboxError::Artifact {
@@ -445,9 +445,9 @@ pub fn prepare(
 				source,
 			})?;
 		replace_substring(&mut prepared.args, SECCOMP_PLACEHOLDER, file.path().as_os_str());
-		artifacts.push(DockerArtifact::File(Some(file)));
+		artifacts.push(file);
 	}
-	materialize_read_deny(backend, &mut prepared.args, &spec.read_deny, &mut artifacts)?;
+	materialize_read_deny(backend, &mut prepared.args, &spec.read_deny)?;
 
 	Ok(DockerPrepared::new(backend, docker, name, artifacts))
 }
@@ -538,27 +538,23 @@ fn push_mount(
 	destination: &Path,
 	readonly: bool,
 ) -> Result<(), SandboxError> {
-	let Some(source_text) = source.to_str() else {
-		return Err(SandboxError::InvalidMountPath { backend, path: source.to_path_buf() });
-	};
-	let Some(destination_text) = destination.to_str() else {
-		return Err(SandboxError::InvalidMountPath { backend, path: destination.to_path_buf() });
-	};
-	if source_text.contains(',')
-		|| source_text.contains('\r')
-		|| source_text.contains('\n')
-		|| destination_text.contains(',')
-		|| destination_text.contains('\r')
-		|| destination_text.contains('\n')
-	{
-		return Err(SandboxError::InvalidMountPath { backend, path: source.to_path_buf() });
-	}
-	let mut mount = format!("type=bind,src={source_text},dst={destination_text}");
+	let source = mount_path_text(backend, source)?;
+	let destination = mount_path_text(backend, destination)?;
+	let mut mount = format!("type=bind,src={source},dst={destination}");
 	if readonly {
 		mount.push_str(",readonly");
 	}
 	push_pair(argv, "--mount", OsStr::new(&mount));
 	Ok(())
+}
+
+/// Returns `path` as it stands in a `--mount` value, refusing the characters
+/// that would end the field.
+fn mount_path_text(backend: Backend, path: &Path) -> Result<&str, SandboxError> {
+	path
+		.to_str()
+		.filter(|text| !text.contains([',', '\r', '\n']))
+		.ok_or_else(|| SandboxError::InvalidMountPath { backend, path: path.to_path_buf() })
 }
 
 fn option_value<'a>(argv: &'a [OsString], option: &str) -> Option<&'a OsStr> {
@@ -696,16 +692,15 @@ fn path_under_scopes(path: &str, scopes: &[String]) -> bool {
 	})
 }
 
-fn secure_temp_file(prefix: &str) -> Result<NamedTempFile, SandboxError> {
+/// Creates a private file that the Docker client reads at launch, where no
+/// sandboxed process can change it first.
+fn secure_artifact_file(
+	backend: Backend,
+	writable: &[PathBuf],
+	prefix: &str,
+) -> Result<NamedTempFile, SandboxError> {
 	let file =
-		Builder::new()
-			.prefix(prefix)
-			.tempfile()
-			.map_err(|source| SandboxError::Artifact {
-				operation: SandboxOperation::Prepare,
-				path: env::temp_dir(),
-				source,
-			})?;
+		create_artifact(backend, writable, |root| Builder::new().prefix(prefix).tempfile_in(root))?;
 	#[cfg(unix)]
 	{
 		use std::os::unix::fs::PermissionsExt as _;
@@ -752,25 +747,15 @@ fn replace_substring(argv: &mut [OsString], placeholder: &str, value: &OsStr) {
 	}
 }
 
+/// Covers denied paths with sources that have no content on the host, so
+/// nothing planted there can show up at a denied path.
 fn materialize_read_deny(
 	backend: Backend,
 	argv: &mut Vec<OsString>,
 	read_deny: &[PathBuf],
-	artifacts: &mut Vec<DockerArtifact>,
 ) -> Result<(), SandboxError> {
-	if read_deny.is_empty() {
-		return Ok(());
-	}
-	let directory = Builder::new()
-		.prefix("omp-sandbox-docker-read-deny-")
-		.tempdir()
-		.map_err(|source| SandboxError::Artifact {
-			operation: SandboxOperation::Prepare,
-			path: env::temp_dir(),
-			source,
-		})?;
 	let mut mounts = Vec::new();
-	for (index, denied) in read_deny.iter().enumerate() {
+	for denied in read_deny {
 		let metadata = match fs::symlink_metadata(denied) {
 			Ok(metadata) => metadata,
 			Err(source) if source.kind() == io::ErrorKind::NotFound => continue,
@@ -782,48 +767,13 @@ fn materialize_read_deny(
 				});
 			},
 		};
-		let mask = directory.path().join(format!("mask-{index}"));
 		if metadata.is_dir() {
-			fs::create_dir(&mask).map_err(|source| SandboxError::Artifact {
-				operation: SandboxOperation::Prepare,
-				path: mask.clone(),
-				source,
-			})?;
-			#[cfg(unix)]
-			{
-				use std::os::unix::fs::PermissionsExt as _;
-				fs::set_permissions(&mask, fs::Permissions::from_mode(0o700)).map_err(|source| {
-					SandboxError::Artifact {
-						operation: SandboxOperation::Prepare,
-						path: mask.clone(),
-						source,
-					}
-				})?;
-			}
+			let destination = mount_path_text(backend, denied)?;
+			let mount = format!("type=tmpfs,dst={destination},readonly,tmpfs-mode=0700");
+			push_pair(&mut mounts, "--mount", OsStr::new(&mount));
 		} else {
-			let file = fs::OpenOptions::new()
-				.create_new(true)
-				.write(true)
-				.open(&mask)
-				.map_err(|source| SandboxError::Artifact {
-					operation: SandboxOperation::Prepare,
-					path: mask.clone(),
-					source,
-				})?;
-			drop(file);
-			#[cfg(unix)]
-			{
-				use std::os::unix::fs::PermissionsExt as _;
-				fs::set_permissions(&mask, fs::Permissions::from_mode(0o600)).map_err(|source| {
-					SandboxError::Artifact {
-						operation: SandboxOperation::Prepare,
-						path: mask.clone(),
-						source,
-					}
-				})?;
-			}
+			push_mount(&mut mounts, backend, Path::new("/dev/null"), denied, true)?;
 		}
-		push_mount(&mut mounts, backend, &mask, denied, true)?;
 	}
 	if mounts.is_empty() {
 		return Ok(());
@@ -831,6 +781,5 @@ fn materialize_read_deny(
 	let image = run_image_index(argv)
 		.ok_or(SandboxError::MissingPlanPlaceholder { backend, placeholder: "<docker-image>" })?;
 	argv.splice(image..image, mounts);
-	artifacts.push(DockerArtifact::Directory(Some(directory)));
 	Ok(())
 }

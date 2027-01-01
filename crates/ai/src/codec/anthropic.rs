@@ -22,14 +22,15 @@ use crate::{
 	auth::AuthScheme,
 	body::BodySource,
 	call::{
-		CacheRetention, ChatRequest, ContentPart as CanonicalPart, CountTokensRequest, HostedTool,
-		MediaInput, OperationCall, ProviderProof, ReasoningRequest, ReasoningVisibility, Role,
-		Setting, StructuredOutput, ToolChoice, ToolDefinition, ToolResultContent,
+		CacheLimit, CacheRetention, CacheTtlLiteral, ChatRequest, ContentPart as CanonicalPart,
+		CountTokensRequest, HostedTool, MediaInput, OperationCall, ProviderProof, ReasoningRequest,
+		ReasoningVisibility, Role, Setting, StructuredOutput, ToolChoice, ToolDefinition,
+		ToolResultContent,
 	},
 	error::{Error, ErrorDetail, ErrorKind, ErrorPhase, RetryAction},
 	event::{BlockKind, ChatEvent, FinishReason, UsageUpdate},
 	id::ToolCallId,
-	receipt::{ExecutionReceipt, ReasonId, Usage, UsageSource},
+	receipt::{Adjustment, ExecutionReceipt, PromptCacheReport, ReasonId, Usage, UsageSource},
 	transport::{EventStreamMessage, Frame, FramingProtocol},
 };
 
@@ -185,16 +186,30 @@ pub enum CacheControlKind {
 	Ephemeral,
 }
 
-/// Cache-control retention accepted by Anthropic prompt cache markers.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
-pub enum CacheTtl {
-	/// Cache marker with short retention.
-	#[serde(rename = "5m")]
-	FiveMinutes,
-	/// Cache marker with long retention.
-	#[serde(rename = "1h")]
-	OneHour,
+#[allow(
+	missing_docs,
+	reason = "strum generates the public string-conversion method in this private module"
+)]
+mod cache_ttl {
+	use serde::{Deserialize, Serialize};
+
+	/// Cache-control retention accepted by Anthropic prompt cache markers.
+	#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize, strum::IntoStaticStr)]
+	#[strum(const_into_str)]
+	pub enum CacheTtl {
+		/// Cache marker with short retention.
+		#[serde(rename = "5m")]
+		#[strum(serialize = "5m")]
+		FiveMinutes,
+		/// Cache marker with long retention.
+		#[serde(rename = "1h")]
+		#[strum(serialize = "1h")]
+		OneHour,
+	}
 }
+
+#[doc(inline)]
+pub use cache_ttl::CacheTtl;
 
 /// Prompt-cache directive accepted on cacheable Anthropic objects.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -210,6 +225,11 @@ pub struct CacheControl {
 }
 
 impl CacheTtl {
+	/// The wire spelling, derived by `strum`.
+	const fn as_str(self) -> &'static str {
+		self.into_str()
+	}
+
 	/// Maps canonical retention buckets to wire representation.
 	#[inline]
 	const fn from_retention(retention: CacheRetention) -> Self {
@@ -1369,6 +1389,32 @@ pub fn lower_chat(
 	catalog_max_output_tokens: Option<u64>,
 	request: &ChatRequest,
 ) -> Result<MessagesRequest, Error> {
+	lower_chat_budgeted(
+		model,
+		provider,
+		codec,
+		policy,
+		thinking_mode,
+		thinking_selection,
+		catalog_max_output_tokens,
+		request,
+	)
+	.map(|(body, _)| body)
+}
+
+/// [`lower_chat`], also returning the explicit cache markers the marker budget
+/// removed from the body, in wire order (ADR 0084 R4). The budget is
+/// [`cache_marker_cap`] of `policy`.
+fn lower_chat_budgeted(
+	model: Str,
+	provider: &ProviderId<str>,
+	codec: &CodecId<str>,
+	policy: &WirePolicy,
+	thinking_mode: Option<ThinkingMode>,
+	thinking_selection: Option<&ThinkingSelection>,
+	catalog_max_output_tokens: Option<u64>,
+	request: &ChatRequest,
+) -> Result<(MessagesRequest, SmallVec<Anchor, MAX_CACHE_BREAKPOINTS>), Error> {
 	if !matches!(request.reasoning, Setting::Unset) && thinking_selection.is_none() {
 		return Err(capability_error("anthropic.thinking.selection_required"));
 	}
@@ -1387,7 +1433,11 @@ pub fn lower_chat(
 	if !matches!(request.verbosity, Setting::Unset) {
 		return Err(capability_error("anthropic.verbosity_unsupported"));
 	}
-	let automatic_ttl = automatic_cache_ttl(&request.cache_retention);
+	let automatic_ttl = if request.cache_limit == CacheLimit::Off {
+		None
+	} else {
+		automatic_cache_ttl(&request.cache_retention)
+	};
 	// The Messages API requires `max_tokens`; use the route output limit or
 	// `CLAUDE_CODE_MAX_OUTPUT_TOKENS` when the catalog
 	// carries no output limit for the route.
@@ -1529,8 +1579,16 @@ pub fn lower_chat(
 	if let Some(tier) = setting_value(&request.service_tier) {
 		lower_service_tier(&mut body, tier)?;
 	}
-	budget_cache_breakpoints(&mut body, automatic_ttl);
-	Ok(body)
+	// Off removes explicit markers before the cap, so they are not budget
+	// overflow. A cap of zero clears every one; the caller records them as
+	// PolicyDisabled (ADR 0084 M3).
+	let cap = if request.cache_limit == CacheLimit::Off {
+		0
+	} else {
+		cache_marker_cap(policy)
+	};
+	let over_budget = budget_cache_breakpoints(&mut body, automatic_ttl, cap);
+	Ok((body, over_budget))
 }
 fn lower_service_tier(body: &mut MessagesRequest, tier: &ServiceTier) -> Result<(), Error> {
 	if tier.name.is_empty() {
@@ -1769,6 +1827,16 @@ fn apply_cache(block: &mut ContentBlock, marker: CacheControl) -> Result<(), Err
 /// (tools, system, and message blocks together).
 const MAX_CACHE_BREAKPOINTS: usize = 4;
 
+/// The marker cap of one route (ADR 0084 R4 item 3): the catalog's
+/// `maximum_checkpoints`, never above [`MAX_CACHE_BREAKPOINTS`]. A route
+/// without a catalog value gets [`MAX_CACHE_BREAKPOINTS`].
+fn cache_marker_cap(policy: &WirePolicy) -> usize {
+	policy
+		.cache
+		.maximum_checkpoints
+		.map_or(MAX_CACHE_BREAKPOINTS, |maximum| usize::from(maximum).min(MAX_CACHE_BREAKPOINTS))
+}
+
 const fn ephemeral(ttl: CacheTtl) -> CacheControl {
 	CacheControl { kind: CacheControlKind::Ephemeral, ttl, scope: None }
 }
@@ -1777,13 +1845,67 @@ const fn ephemeral(ttl: CacheTtl) -> CacheControl {
 /// asks for no cross-request caching.
 ///
 /// `ai_cache_retention auto` is resolved by [`InferenceSettings`] to
-/// [`Setting::Prefer`] [`CacheRetention::Short`] for this codec. `none` lowers
-/// to [`CacheRetention::Request`] and produces no automatic breakpoints.
-/// Explicit [`CanonicalPart::CachePoint`] parts are honoured regardless.
+/// [`Setting::Prefer`] [`CacheRetention::Short`] for this codec.
+/// [`CacheRetention::Request`] produces no automatic breakpoints; so does
+/// [`CacheLimit::Off`] (`none` or the route flag), checked by the caller.
+/// Explicit [`CanonicalPart::CachePoint`] parts are honoured unless the limit
+/// is [`CacheLimit::Off`] (ADR 0084 M3).
 fn automatic_cache_ttl(setting: &Setting<CacheRetention>) -> Option<CacheTtl> {
 	setting_value(setting)
 		.filter(|retention| !matches!(retention, CacheRetention::Request))
 		.map(|retention| CacheTtl::from_retention(*retention))
+}
+
+/// The prompt-cache records of one encoded request (ADR 0084 R3, R5, R8, M3),
+/// in order: the TTL substitution, then one `BudgetExceeded` omission for each
+/// explicit marker the cap removed, then one `PolicyDisabled` omission for each
+/// explicit marker Off removed before the cap.
+///
+/// `request` is the caller's request and `limited` the copy
+/// [`limit_prompt_cache`](super::limit_prompt_cache) returned for it. Under a
+/// short ceiling, preferred long retention places `5m` markers in place of
+/// `1h` ones, and that substitution is recorded.
+fn cache_adjustments(
+	request: &ChatRequest,
+	limited: &ChatRequest,
+	over_budget: usize,
+	policy_disabled: usize,
+) -> Vec<Adjustment> {
+	let mut adjustments = cache_ttl_adjustments(limited);
+	adjustments.extend(super::retention_ceiling_substitution(
+		request,
+		limited,
+		CacheTtl::OneHour.as_str(),
+		CacheTtl::FiveMinutes.as_str(),
+	));
+	adjustments.extend(std::iter::repeat_n(
+		super::cache_omission(super::CACHE_BUDGET_EXCEEDED),
+		over_budget,
+	));
+	adjustments.extend(std::iter::repeat_n(
+		super::cache_omission(super::CACHE_POLICY_DISABLED),
+		policy_disabled,
+	));
+	adjustments
+}
+
+/// ADR 0084 R3: Messages accepts the `5m` and `1h` literals. For any other
+/// literal the automatic markers carry its class value, and the substitution is
+/// recorded. Off places no automatic marker, so nothing is recorded.
+fn cache_ttl_adjustments(request: &ChatRequest) -> Vec<Adjustment> {
+	if request.cache_limit == CacheLimit::Off {
+		return Vec::new();
+	}
+	automatic_cache_ttl(&request.cache_retention)
+		.and_then(|ttl| {
+			super::ttl_literal_substitution(
+				request,
+				&[CacheTtlLiteral::FiveMinutes, CacheTtlLiteral::OneHour],
+				ttl.as_str(),
+			)
+		})
+		.into_iter()
+		.collect()
 }
 
 /// The `cache_control` slot of a block that may carry one.
@@ -1834,7 +1956,11 @@ impl Anchor {
 	}
 }
 
-/// Enforces the four-breakpoint ceiling and places automatic breakpoints.
+/// Enforces the marker cap and places automatic breakpoints.
+///
+/// `cap` is the route's [`cache_marker_cap`]: four, or a lower catalog
+/// maximum. With a lower cap the positions below are filled in the same order
+/// until the cap is reached, and a cap of zero leaves no marker in the body.
 ///
 /// Anthropic caches the prefix `tools -> system -> messages` up to each
 /// marked block and documents at most four markers per request. Stamping every
@@ -1854,7 +1980,15 @@ impl Anchor {
 /// consume budget; if they alone exceed it the earliest are dropped.
 /// Placement is a pure function of the lowered body, so two encodings of the
 /// same request carry identical markers. `ttl == None` places none.
-fn budget_cache_breakpoints(body: &mut MessagesRequest, ttl: Option<CacheTtl>) {
+///
+/// Returns the explicit markers it dropped, in wire order, for the
+/// `BudgetExceeded` records (ADR 0084 R4, R8); empty when the explicit markers
+/// fit the budget.
+fn budget_cache_breakpoints(
+	body: &mut MessagesRequest,
+	ttl: Option<CacheTtl>,
+	cap: usize,
+) -> SmallVec<Anchor, MAX_CACHE_BREAKPOINTS> {
 	let mut marked: SmallVec<Anchor, MAX_CACHE_BREAKPOINTS> = SmallVec::new();
 	for (index, tool) in body.tools.iter_mut().enumerate() {
 		if tool_cache_slot(tool).is_some() {
@@ -1874,18 +2008,17 @@ fn budget_cache_breakpoints(body: &mut MessagesRequest, ttl: Option<CacheTtl>) {
 		}
 	}
 	// `marked` holds every explicit marker in wire order; clear the earliest
-	// beyond the ceiling.
-	let overflow = marked.len().saturating_sub(MAX_CACHE_BREAKPOINTS);
+	// beyond the cap.
+	let overflow = marked.len().saturating_sub(cap);
 	for anchor in &marked[..overflow] {
 		if let Some(slot) = anchor.slot(body) {
 			*slot = None;
 		}
 	}
-	marked.drain(..overflow);
-	let Some(ttl) = ttl else { return };
-	let free = MAX_CACHE_BREAKPOINTS - marked.len();
-	if free == 0 {
-		return;
+	let dropped: SmallVec<Anchor, MAX_CACHE_BREAKPOINTS> = marked.drain(..overflow).collect();
+	let Some(ttl) = ttl else { return dropped };
+	if marked.len() >= cap {
+		return dropped;
 	}
 	let mut candidates: SmallVec<Anchor, MAX_CACHE_BREAKPOINTS> = SmallVec::new();
 	let mut user_blocks = body
@@ -1917,7 +2050,7 @@ fn budget_cache_breakpoints(body: &mut MessagesRequest, ttl: Option<CacheTtl>) {
 	}
 	candidates.extend(previous);
 	for anchor in candidates {
-		if marked.contains(&anchor) || marked.len() >= MAX_CACHE_BREAKPOINTS {
+		if marked.contains(&anchor) || marked.len() >= cap {
 			continue;
 		}
 		if let Some(slot) = anchor.slot(body).filter(|slot| slot.is_none()) {
@@ -1925,6 +2058,25 @@ fn budget_cache_breakpoints(body: &mut MessagesRequest, ttl: Option<CacheTtl>) {
 			marked.push(anchor);
 		}
 	}
+	dropped
+}
+
+/// What the finished body carries for prompt caching (ADR 0084 R7): `sent`
+/// when at least one marker, automatic or explicit, is left in it. Messages
+/// has no cache key.
+fn cache_report(body: &mut MessagesRequest) -> PromptCacheReport {
+	let block_marked =
+		|block: &mut ContentBlock| block_cache_slot(block).is_some_and(|slot| slot.is_some());
+	let sent = body
+		.tools
+		.iter_mut()
+		.any(|tool| tool_cache_slot(tool).is_some())
+		|| body.system.iter_mut().any(block_marked)
+		|| body
+			.messages
+			.iter_mut()
+			.any(|message| message.content.iter_mut().any(block_marked));
+	PromptCacheReport { sent, key_sent: false }
 }
 
 fn lower_tool_choice(setting: &Setting<ToolChoice>) -> Option<WireToolChoice> {
@@ -2235,19 +2387,20 @@ fn encoded_count_tokens(
 			.push(RequestHeader { name: sf!("anthropic-beta"), value: merged_betas.header_value() });
 	}
 	Ok(EncodedRequest {
-		operation:   OperationKind::CountTokens,
-		method:      RequestMethod::Post,
-		uri:         count_tokens_uri(target.endpoint.base_url.as_str()),
-		headers:     headers.into_boxed_slice(),
-		body:        BodySource::Bytes(body),
-		framing:     FramingProtocol::Raw,
-		bounds:      SizeBounds {
+		operation:    OperationKind::CountTokens,
+		method:       RequestMethod::Post,
+		uri:          count_tokens_uri(target.endpoint.base_url.as_str()),
+		headers:      headers.into_boxed_slice(),
+		body:         BodySource::Bytes(body),
+		framing:      FramingProtocol::Raw,
+		bounds:       SizeBounds {
 			request_body: 32 * 1024 * 1024,
 			frame:        1024 * 1024,
 			response:     1024 * 1024,
 		},
-		sealed_body: None,
-		adjustments: Vec::new(),
+		sealed_body:  None,
+		adjustments:  Vec::new(),
+		prompt_cache: None,
 	})
 }
 
@@ -2263,10 +2416,11 @@ impl Codec for AnthropicCodec {
 		let OperationCall::Chat(request) = operation else {
 			return Err(capability_error("anthropic.operation.unsupported"));
 		};
+		let limited = super::limit_prompt_cache(request, context.route)?;
 		let target = context
 			.target
 			.ok_or_else(|| encoding_error("anthropic.target.required"))?;
-		let mut body = lower_chat(
+		let (mut body, over_budget) = lower_chat_budgeted(
 			Str::new(target.wire_model.as_str()),
 			&context.route.provider,
 			&target.codec,
@@ -2276,8 +2430,15 @@ impl Codec for AnthropicCodec {
 			context
 				.policy_model
 				.and_then(|model| model.limits.maximum_output_tokens),
-			request,
+			&limited,
 		)?;
+		let stripped = over_budget.len();
+		let (budget_dropped, policy_disabled) = if limited.cache_limit == CacheLimit::Off {
+			(0, stripped)
+		} else {
+			(stripped, 0)
+		};
+		let adjustments = cache_adjustments(request, &limited, budget_dropped, policy_disabled);
 		let claude_code_oauth = is_claude_code_oauth(context, self.adapter);
 		let has_context_management = body.context_management.is_some();
 		let has_output_effort = body
@@ -2318,6 +2479,7 @@ impl Codec for AnthropicCodec {
 		if has_output_effort {
 			betas.insert(sf!(CLAUDE_CODE_EFFORT_BETA));
 		}
+		let prompt_cache = cache_report(&mut body);
 		let projected = project(MessagesIntent { body, fallbacks: Vec::new(), betas }, self.adapter)?;
 		let mut headers =
 			vec![RequestHeader { name: sf!("content-type"), value: sf!("application/json") }];
@@ -2351,7 +2513,8 @@ impl Codec for AnthropicCodec {
 				response:     256 * 1024 * 1024,
 			},
 			sealed_body: None,
-			adjustments: Vec::new(),
+			adjustments,
+			prompt_cache: Some(prompt_cache),
 		})
 	}
 
@@ -3557,6 +3720,8 @@ mod tests {
 			reasoning:         Setting::Unset,
 			verbosity:         Setting::Unset,
 			cache_retention:   Setting::Unset,
+			cache_limit:       Default::default(),
+			cache_scope:       Default::default(),
 			service_tier:      Setting::Unset,
 			sampling:          Sampling::default(),
 			max_output_tokens: Some(100_000),
@@ -4039,7 +4204,6 @@ mod tests {
 		settings.model.cache_retention = CacheRetentionSetting::None;
 		let mut none = agent_chat(40, 60, Setting::Unset);
 		settings.apply_chat_request(&mut none, ProviderFamily::Other, Some("anthropic"));
-		assert!(matches!(none.cache_retention, Setting::Require(CacheRetention::Request)));
 		let none_body = lower_with_policy(&none, &WirePolicy::baseline(), None, None);
 		assert_eq!(wire_marker_count(&none_body), 0);
 
@@ -4119,7 +4283,57 @@ mod tests {
 				assert_eq!(wire_marker_count(&body), 0);
 				serde_json::to_vec(&body).unwrap()
 			});
-		assert_eq!(unset, off, "`none` sends the same bytes as an unset retention");
+		assert_eq!(unset, off, "request-only retention sends the same bytes as an unset one");
+	}
+
+	/// ADR 0084 R2: under `CacheLimit::Off` no automatic marker is placed, so
+	/// the body is byte-identical to an unset retention.
+	#[test]
+	fn anthropic_cache_off_body_equals_unset_body() {
+		let policy = WirePolicy::baseline();
+		let unset = serde_json::to_vec(&lower_with_policy(
+			&agent_chat(10, 20, Setting::Unset),
+			&policy,
+			None,
+			None,
+		))
+		.unwrap();
+		for retention in [
+			Setting::Unset,
+			Setting::Require(CacheRetention::Request),
+			Setting::Prefer(CacheRetention::Short),
+			Setting::Prefer(CacheRetention::Session),
+			Setting::Prefer(CacheRetention::Long),
+		] {
+			let mut request = agent_chat(10, 20, retention.clone());
+			request.cache_limit = CacheLimit::Off;
+			let body = lower_with_policy(&request, &policy, None, None);
+			assert_eq!(serde_json::to_vec(&body).unwrap(), unset, "retention {retention:?}");
+		}
+	}
+
+	/// ADR 0084 R7: the report is read from the finished body. `sent` holds
+	/// exactly when a marker is left in it, and Messages never sends a key.
+	#[test]
+	fn anthropic_cache_report_follows_the_markers_in_the_body() {
+		let policy = WirePolicy::baseline();
+		for (retention, limit, sent) in [
+			(Setting::Unset, CacheLimit::Unlimited, false),
+			(Setting::Require(CacheRetention::Request), CacheLimit::Unlimited, false),
+			(Setting::Prefer(CacheRetention::Short), CacheLimit::Unlimited, true),
+			(Setting::Prefer(CacheRetention::Long), CacheLimit::Short, true),
+			(Setting::Prefer(CacheRetention::Short), CacheLimit::Off, false),
+		] {
+			let mut request = agent_chat(10, 20, retention.clone());
+			request.cache_limit = limit;
+			let mut body = lower_with_policy(&request, &policy, None, None);
+			assert_eq!(wire_marker_count(&body) > 0, sent, "{retention:?} under {limit:?}");
+			assert_eq!(
+				cache_report(&mut body),
+				PromptCacheReport { sent, key_sent: false },
+				"{retention:?} under {limit:?}"
+			);
+		}
 	}
 
 	#[test]
@@ -4457,6 +4671,28 @@ mod tests {
 		system: &[&str],
 		affinity: &CallAffinity,
 	) -> EncodedRequest {
+		encode_anthropic_request(kind, canonical_chat(system), affinity, false)
+			.expect("Anthropic request encodes")
+	}
+
+	fn encode_anthropic_request(
+		kind: CredentialKind,
+		request: ChatRequest,
+		affinity: &CallAffinity,
+		disable_prompt_caching: bool,
+	) -> Result<EncodedRequest, Error> {
+		encode_anthropic_request_with_policy(kind, request, affinity, disable_prompt_caching, |_| {})
+	}
+
+	/// [`encode_anthropic_request`] over a copy of the embedded route's wire
+	/// policy that `adjust_policy` has changed.
+	fn encode_anthropic_request_with_policy(
+		kind: CredentialKind,
+		request: ChatRequest,
+		affinity: &CallAffinity,
+		disable_prompt_caching: bool,
+		adjust_policy: impl FnOnce(&mut WirePolicy),
+	) -> Result<EncodedRequest, Error> {
 		let catalog = Catalog::embedded();
 		let model = catalog
 			.models()
@@ -4477,6 +4713,8 @@ mod tests {
 				route.provider.as_str() == "anthropic" && route.codec.as_str() == "anthropic"
 			})
 			.expect("embedded Anthropic route");
+		let mut route = route.clone();
+		route.capability_limits.disable_prompt_caching = disable_prompt_caching;
 		let wire_model = model
 			.wire_ids
 			.iter()
@@ -4490,9 +4728,11 @@ mod tests {
 			endpoint: route.endpoint.clone(),
 			wire_model,
 		};
-		let policy = catalog
+		let mut policy = catalog
 			.wire_policy(&model.wire_policy)
-			.expect("Anthropic wire policy");
+			.expect("Anthropic wire policy")
+			.clone();
+		adjust_policy(&mut policy);
 		let request_id = RequestId::new("anthropic-oauth-fingerprint");
 		let context = EncodeContext {
 			request_id: &request_id,
@@ -4501,16 +4741,520 @@ mod tests {
 				CredentialKind::ApiKey => AuthAuthScheme::ApiKey,
 				_ => panic!("unsupported test credential kind"),
 			}),
-			route,
+			route: &route,
 			target: Some(&target),
-			policy,
+			policy: &policy,
 			affinity,
 			..EncodeContext::default()
 		};
 		let codec = AnthropicCodec::direct().with_betas([sf!("route-beta")]);
-		codec
-			.encode(&context, &OperationCall::Chat(Arc::new(canonical_chat(system))))
-			.expect("Anthropic request encodes")
+		codec.encode(&context, &OperationCall::Chat(Arc::new(request)))
+	}
+
+	fn encoded_body_text(encoded: &EncodedRequest) -> String {
+		match &encoded.body {
+			BodySource::Bytes(body) => String::from_utf8(body.to_vec()).expect("UTF-8 body"),
+			_ => panic!("Anthropic body must be bytes"),
+		}
+	}
+
+	fn cacheable_chat(retention: Setting<CacheRetention>) -> ChatRequest {
+		let mut request = canonical_chat(&["stable system"]);
+		request.cache_retention = retention;
+		request
+	}
+
+	/// ADR 0084 R2: the route flag `disable_prompt_caching` turns caching off
+	/// on the Anthropic codec too, so the body equals an unset retention.
+	#[test]
+	fn anthropic_disabled_route_places_no_markers() {
+		let none = CallAffinity::none();
+		let short = || cacheable_chat(Setting::Prefer(CacheRetention::Short));
+		let open = encode_anthropic_request(CredentialKind::ApiKey, short(), &none, false)
+			.expect("open route encodes");
+		assert!(encoded_body_text(&open).contains("\"cache_control\""), "open route places markers");
+		let disabled = encode_anthropic_request(CredentialKind::ApiKey, short(), &none, true)
+			.expect("disabled route encodes");
+		let unset = encode_anthropic_request(
+			CredentialKind::ApiKey,
+			cacheable_chat(Setting::Unset),
+			&none,
+			false,
+		)
+		.expect("unset retention encodes");
+		assert!(!encoded_body_text(&disabled).contains("\"cache_control\""));
+		assert_eq!(encoded_body_text(&disabled), encoded_body_text(&unset));
+	}
+
+	/// ADR 0084 R2 and R5: a caller requirement for cross-request retention is
+	/// rejected before sending under `Off`, whether the request or the route set
+	/// it. `Prefer` and request-only retention are sent without markers.
+	#[test]
+	fn anthropic_require_short_under_off_rejects_before_send() {
+		let none = CallAffinity::none();
+		for retention in [CacheRetention::Short, CacheRetention::Session, CacheRetention::Long] {
+			for route_flag in [false, true] {
+				let mut request = cacheable_chat(Setting::Require(retention));
+				if !route_flag {
+					request.cache_limit = CacheLimit::Off;
+				}
+				let Err(error) =
+					encode_anthropic_request(CredentialKind::ApiKey, request, &none, route_flag)
+				else {
+					panic!("{retention:?} with route flag {route_flag} is rejected before sending");
+				};
+				assert_eq!(error.kind, ErrorKind::CapabilityMismatch, "{retention:?} {route_flag}");
+			}
+		}
+		for retention in
+			[Setting::Prefer(CacheRetention::Short), Setting::Require(CacheRetention::Request)]
+		{
+			let mut request = cacheable_chat(retention);
+			request.cache_limit = CacheLimit::Off;
+			let encoded = encode_anthropic_request(CredentialKind::ApiKey, request, &none, false)
+				.expect("sent under Off");
+			assert!(!encoded_body_text(&encoded).contains("\"cache_control\""));
+		}
+	}
+
+	/// ADR 0084 R3: Messages accepts the `5m` and `1h` literals. Any other
+	/// literal places markers with its class value, byte-identical to the class
+	/// alone, and records one substitution. Off places no marker and records
+	/// nothing.
+	#[test]
+	fn anthropic_ttl_literal_outside_route_set_is_substituted() {
+		use crate::receipt::FeatureId;
+
+		let none = CallAffinity::none();
+		let encode = |retention: CacheRetention, ttl: Option<CacheTtlLiteral>, limit: CacheLimit| {
+			let mut request = cacheable_chat(Setting::Prefer(retention));
+			request.cache_scope.ttl = ttl;
+			request.cache_limit = limit;
+			encode_anthropic_request(CredentialKind::ApiKey, request, &none, false)
+				.expect("request encodes")
+		};
+		for (literal, sent) in [
+			(CacheTtlLiteral::ThirtyMinutes, "5m"),
+			(CacheTtlLiteral::InMemory, "5m"),
+			(CacheTtlLiteral::TwelveHours, "1h"),
+			(CacheTtlLiteral::TwentyFourHours, "1h"),
+		] {
+			let class = literal.class();
+			let substituted = encode(class, Some(literal), CacheLimit::Unlimited);
+			let plain = encode(class, None, CacheLimit::Unlimited);
+			assert_eq!(encoded_body_text(&substituted), encoded_body_text(&plain), "{literal:?}");
+			assert!(
+				encoded_body_text(&substituted).contains(&format!("\"ttl\":\"{sent}\"")),
+				"{literal:?} sends {sent}"
+			);
+			assert_eq!(
+				substituted.adjustments,
+				[Adjustment::Substituted {
+					feature: FeatureId::new_static("chat.prompt_cache"),
+					from:    Str::new_static(literal.as_str()),
+					to:      Str::new_static(sent),
+				}],
+				"{literal:?}"
+			);
+			assert!(plain.adjustments.is_empty());
+			let off = encode(class, Some(literal), CacheLimit::Off);
+			assert!(!encoded_body_text(&off).contains("\"cache_control\""));
+			assert!(off.adjustments.is_empty(), "{literal:?} under Off");
+		}
+		for literal in [CacheTtlLiteral::FiveMinutes, CacheTtlLiteral::OneHour] {
+			let accepted = encode(literal.class(), Some(literal), CacheLimit::Unlimited);
+			assert!(accepted.adjustments.is_empty(), "{literal:?} is accepted");
+			assert_eq!(
+				encoded_body_text(&accepted),
+				encoded_body_text(&encode(literal.class(), None, CacheLimit::Unlimited))
+			);
+		}
+	}
+
+	/// ADR 0084 R5: under a short ceiling, preferred long retention, by class or
+	/// by a long TTL literal, places `5m` markers byte-identical to preferred
+	/// short retention and records one substitution. Short and session retention
+	/// pass the ceiling unchanged and unrecorded.
+	#[test]
+	fn anthropic_long_under_short_ceiling_substitutes_5m_and_records() {
+		use crate::receipt::FeatureId;
+
+		let none = CallAffinity::none();
+		let encode =
+			|retention: Setting<CacheRetention>, ttl: Option<CacheTtlLiteral>, limit: CacheLimit| {
+				let mut request = cacheable_chat(retention);
+				request.cache_scope.ttl = ttl;
+				request.cache_limit = limit;
+				encode_anthropic_request(CredentialKind::ApiKey, request, &none, false)
+					.expect("request encodes")
+			};
+		let substituted = |from: &'static str| Adjustment::Substituted {
+			feature: FeatureId::new_static("chat.prompt_cache"),
+			from:    Str::new_static(from),
+			to:      Str::new_static("5m"),
+		};
+		let short = encode(Setting::Prefer(CacheRetention::Short), None, CacheLimit::Unlimited);
+		let short_body = encoded_body_text(&short);
+		assert!(short_body.contains("\"ttl\":\"5m\""));
+		assert!(!short_body.contains("\"ttl\":\"1h\""));
+		let long = encode(Setting::Prefer(CacheRetention::Long), None, CacheLimit::Unlimited);
+		assert!(encoded_body_text(&long).contains("\"ttl\":\"1h\""), "no ceiling sends 1h");
+		assert!(long.adjustments.is_empty());
+
+		for (ttl, from) in [
+			(None, "1h"),
+			(Some(CacheTtlLiteral::OneHour), "1h"),
+			(Some(CacheTtlLiteral::TwelveHours), "12h"),
+			(Some(CacheTtlLiteral::TwentyFourHours), "24h"),
+		] {
+			let clamped = encode(Setting::Prefer(CacheRetention::Long), ttl, CacheLimit::Short);
+			assert_eq!(encoded_body_text(&clamped), short_body, "{ttl:?}");
+			assert_eq!(clamped.adjustments, [substituted(from)], "{ttl:?}");
+		}
+		for retention in [
+			Setting::Prefer(CacheRetention::Short),
+			Setting::Prefer(CacheRetention::Session),
+			Setting::Require(CacheRetention::Short),
+			Setting::Require(CacheRetention::Session),
+		] {
+			let sent = encode(retention, None, CacheLimit::Short);
+			assert_eq!(encoded_body_text(&sent), short_body);
+			assert!(sent.adjustments.is_empty());
+		}
+		// A short literal outside the route's set keeps its own record.
+		let literal = encode(
+			Setting::Prefer(CacheRetention::Short),
+			Some(CacheTtlLiteral::ThirtyMinutes),
+			CacheLimit::Short,
+		);
+		assert_eq!(encoded_body_text(&literal), short_body);
+		assert_eq!(literal.adjustments, [substituted("30m")]);
+	}
+
+	/// ADR 0084 R5: required long retention under a short ceiling is rejected
+	/// before sending with the typed error `prompt_cache.retention_ceiling`.
+	/// Without the ceiling the same request is sent with `1h` markers.
+	#[test]
+	fn anthropic_require_long_under_ceiling_rejects_before_send() {
+		let none = CallAffinity::none();
+		let mut request = cacheable_chat(Setting::Require(CacheRetention::Long));
+		let open = encode_anthropic_request(CredentialKind::ApiKey, request.clone(), &none, false)
+			.expect("sent without a ceiling");
+		assert!(encoded_body_text(&open).contains("\"ttl\":\"1h\""));
+		request.cache_limit = CacheLimit::Short;
+		let Err(error) = encode_anthropic_request(CredentialKind::ApiKey, request, &none, false)
+		else {
+			panic!("required long retention is rejected under a short ceiling");
+		};
+		assert_eq!(error.kind, ErrorKind::CapabilityMismatch);
+		let Some(ErrorDetail::Capability { feature, reason }) = error.detail_ref() else {
+			panic!("the rejection carries a capability detail");
+		};
+		assert_eq!(feature.as_str(), "chat.prompt_cache");
+		assert_eq!(reason.0.as_str(), "prompt_cache.retention_ceiling");
+	}
+
+	/// ADR 0084 R4, R8 and R10 row 11: explicit markers beyond the four-marker
+	/// budget are still dropped, earliest first, and each dropped marker is
+	/// recorded as one `BudgetExceeded` omission on `chat.prompt_cache`.
+	/// Markers that fit the budget record nothing.
+	#[test]
+	fn anthropic_markers_over_budget_are_recorded() {
+		use crate::receipt::FeatureId;
+
+		let none = CallAffinity::none();
+		let encode = |explicit: usize, retention: Setting<CacheRetention>| {
+			let mut request = cacheable_chat(retention);
+			let mut messages = request.messages.to_vec();
+			for n in 0..explicit {
+				messages.push(message(Role::User, vec![
+					text_part(&format!("turn {n}")),
+					CanonicalContentPart::CachePoint(CacheRetention::Short),
+				]));
+				messages.push(message(Role::Assistant, vec![text_part("ok")]));
+			}
+			messages.push(message(Role::User, vec![text_part("next")]));
+			request.messages = messages.into();
+			encode_anthropic_request(CredentialKind::ApiKey, request, &none, false)
+				.expect("request encodes")
+		};
+		// Texts of the message blocks that carry a marker, in wire order.
+		let marked = |encoded: &EncodedRequest| -> Vec<String> {
+			let body: Value = serde_json::from_str(&encoded_body_text(encoded)).expect("body is JSON");
+			body["messages"]
+				.as_array()
+				.expect("messages")
+				.iter()
+				.filter_map(|message| message["content"].as_array())
+				.flatten()
+				.filter(|block| block.get("cache_control").is_some())
+				.map(|block| {
+					block["text"]
+						.as_str()
+						.expect("marked text block")
+						.to_owned()
+				})
+				.collect()
+		};
+		let over_budget = Adjustment::Dropped {
+			feature: FeatureId::new_static("chat.prompt_cache"),
+			reason:  ReasonId::new_static("prompt_cache.budget_exceeded"),
+		};
+
+		let four = encode(4, Setting::Unset);
+		assert_eq!(marked(&four), ["turn 0", "turn 1", "turn 2", "turn 3"]);
+		assert!(four.adjustments.is_empty(), "four explicit markers fit the budget");
+
+		let five = encode(5, Setting::Unset);
+		assert_eq!(marked(&five), ["turn 1", "turn 2", "turn 3", "turn 4"]);
+		assert_eq!(five.adjustments, std::slice::from_ref(&over_budget));
+
+		for retention in [Setting::Unset, Setting::Prefer(CacheRetention::Short)] {
+			let six = encode(6, retention);
+			assert_eq!(marked(&six), ["turn 2", "turn 3", "turn 4", "turn 5"]);
+			assert_eq!(
+				encoded_body_text(&six).matches("\"cache_control\"").count(),
+				MAX_CACHE_BREAKPOINTS
+			);
+			assert_eq!(six.adjustments, [over_budget.clone(), over_budget.clone()]);
+		}
+	}
+
+	/// ADR 0084 M3: Off, including the route flag, removes explicit markers
+	/// before the cap. Each one records `PolicyDisabled`, never
+	/// `BudgetExceeded`, and none of them remain in the body.
+	#[test]
+	fn anthropic_off_strips_explicit_markers_before_the_cap() {
+		use crate::receipt::FeatureId;
+
+		let none = CallAffinity::none();
+		let with_markers = |limit: CacheLimit, explicit: usize| {
+			let mut request = cacheable_chat(Setting::Unset);
+			request.cache_limit = limit;
+			let mut messages = request.messages.to_vec();
+			for n in 0..explicit {
+				messages.push(message(Role::User, vec![
+					text_part(&format!("turn {n}")),
+					CanonicalContentPart::CachePoint(CacheRetention::Short),
+				]));
+				messages.push(message(Role::Assistant, vec![text_part("ok")]));
+			}
+			messages.push(message(Role::User, vec![text_part("next")]));
+			request.messages = messages.into();
+			request
+		};
+		let policy_disabled = Adjustment::Dropped {
+			feature: FeatureId::new_static("chat.prompt_cache"),
+			reason:  ReasonId::new_static("prompt_cache.policy_disabled"),
+		};
+		let off = encode_anthropic_request(
+			CredentialKind::ApiKey,
+			with_markers(CacheLimit::Off, 6),
+			&none,
+			false,
+		)
+		.expect("Off encodes");
+		assert_eq!(
+			encoded_body_text(&off).matches("\"cache_control\"").count(),
+			0,
+			"Off sends no explicit marker",
+		);
+		assert_eq!(off.adjustments, vec![policy_disabled.clone(); 6]);
+
+		let flagged = encode_anthropic_request(
+			CredentialKind::ApiKey,
+			with_markers(CacheLimit::Unlimited, 2),
+			&none,
+			true,
+		)
+		.expect("a disabled route encodes");
+		assert_eq!(
+			encoded_body_text(&flagged)
+				.matches("\"cache_control\"")
+				.count(),
+			0
+		);
+		assert_eq!(flagged.adjustments, vec![policy_disabled; 2]);
+
+		let short = encode_anthropic_request(
+			CredentialKind::ApiKey,
+			with_markers(CacheLimit::Short, 1),
+			&none,
+			false,
+		)
+		.expect("a short ceiling encodes");
+		assert!(
+			encoded_body_text(&short).contains("\"cache_control\""),
+			"a short ceiling does not strip an explicit marker",
+		);
+		assert!(short.adjustments.iter().all(|adjustment| !matches!(
+			adjustment,
+			Adjustment::Dropped { reason, .. } if reason.0.as_str() == "prompt_cache.policy_disabled"
+		)));
+	}
+
+	/// The automatic markers of `request` under a catalog marker maximum, in
+	/// wire order.
+	fn anchors_under_maximum(request: &ChatRequest, maximum: Option<u8>) -> Vec<Anchor> {
+		let mut policy = WirePolicy::baseline();
+		policy.cache.maximum_checkpoints = maximum;
+		let mut body = lower_with_policy(request, &policy, None, None);
+		markers(&mut body)
+			.into_iter()
+			.map(|(anchor, _)| anchor)
+			.collect()
+	}
+
+	/// ADR 0084 R4 item 3 and R10 row 14: the marker cap is
+	/// `min(catalog maximum, 4)`. A lower catalog maximum keeps the automatic
+	/// positions in budget order (tip, system tail, tool tail, previous turn)
+	/// until the cap is reached, and a higher one still stops at four.
+	/// Explicit markers beyond a lowered cap are dropped, earliest first, and
+	/// each is recorded as one `BudgetExceeded` omission.
+	#[test]
+	fn anthropic_marker_cap_follows_catalog_maximum() {
+		use crate::receipt::FeatureId;
+
+		let request = agent_chat(5, 7, Setting::Prefer(CacheRetention::Short));
+		let full = anchors_under_maximum(&request, None);
+		let [tool, system, previous, tip] = full[..] else {
+			panic!("an agent history fills the four positions: {full:?}");
+		};
+		assert!(matches!(tool, Anchor::Tool(_)), "{full:?}");
+		assert!(matches!(system, Anchor::System(_)), "{full:?}");
+		assert_ne!(previous, tip);
+		for (maximum, expected) in [
+			(0, vec![]),
+			(1, vec![tip]),
+			(2, vec![system, tip]),
+			(3, vec![tool, system, tip]),
+			(4, full.clone()),
+			(5, full.clone()),
+			(u8::MAX, full),
+		] {
+			assert_eq!(
+				anchors_under_maximum(&request, Some(maximum)),
+				expected,
+				"catalog maximum {maximum}"
+			);
+		}
+
+		// Three explicit markers, through the codec, under lowered caps.
+		let none = CallAffinity::none();
+		let encode = |maximum: u8, retention: Setting<CacheRetention>| {
+			let mut request = cacheable_chat(retention);
+			let mut messages = request.messages.to_vec();
+			for n in 0..3 {
+				messages.push(message(Role::User, vec![
+					text_part(&format!("turn {n}")),
+					CanonicalContentPart::CachePoint(CacheRetention::Short),
+				]));
+				messages.push(message(Role::Assistant, vec![text_part("ok")]));
+			}
+			messages.push(message(Role::User, vec![text_part("next")]));
+			request.messages = messages.into();
+			encode_anthropic_request_with_policy(
+				CredentialKind::ApiKey,
+				request,
+				&none,
+				false,
+				|policy| policy.cache.maximum_checkpoints = Some(maximum),
+			)
+			.expect("request encodes")
+		};
+		// Texts of the message blocks that carry a marker, in wire order.
+		let marked = |encoded: &EncodedRequest| -> Vec<String> {
+			let body: Value = serde_json::from_str(&encoded_body_text(encoded)).expect("body is JSON");
+			body["messages"]
+				.as_array()
+				.expect("messages")
+				.iter()
+				.filter_map(|message| message["content"].as_array())
+				.flatten()
+				.filter(|block| block.get("cache_control").is_some())
+				.map(|block| {
+					block["text"]
+						.as_str()
+						.expect("marked text block")
+						.to_owned()
+				})
+				.collect()
+		};
+		let over_budget = Adjustment::Dropped {
+			feature: FeatureId::new_static("chat.prompt_cache"),
+			reason:  ReasonId::new_static("prompt_cache.budget_exceeded"),
+		};
+		let cases: [(u8, &[&str]); 4] = [
+			(3, &["turn 0", "turn 1", "turn 2"]),
+			(2, &["turn 1", "turn 2"]),
+			(1, &["turn 2"]),
+			(0, &[]),
+		];
+		for retention in [Setting::Unset, Setting::Prefer(CacheRetention::Short)] {
+			for (maximum, kept) in cases {
+				let encoded = encode(maximum, retention.clone());
+				assert_eq!(marked(&encoded), kept, "catalog maximum {maximum}, {retention:?}");
+				// The explicit markers fill the cap, so no automatic marker is
+				// added anywhere in the body.
+				assert_eq!(
+					encoded_body_text(&encoded)
+						.matches("\"cache_control\"")
+						.count(),
+					kept.len(),
+					"catalog maximum {maximum}, {retention:?}"
+				);
+				assert_eq!(
+					encoded.adjustments,
+					vec![over_budget.clone(); 3 - kept.len()],
+					"catalog maximum {maximum}, {retention:?}"
+				);
+			}
+		}
+	}
+
+	/// ADR 0084 R4 item 3 and R10 row 14: without a catalog maximum the cap is
+	/// four, so the body is byte-identical to the one under a catalog maximum
+	/// of four. No direct Anthropic model carries a catalog maximum today, so
+	/// none of them changes.
+	#[test]
+	fn anthropic_marker_cap_is_four_without_catalog_value() {
+		let absent = WirePolicy::baseline();
+		assert_eq!(absent.cache.maximum_checkpoints, None);
+		assert_eq!(cache_marker_cap(&absent), MAX_CACHE_BREAKPOINTS);
+		let mut four = WirePolicy::baseline();
+		four.cache.maximum_checkpoints = Some(4);
+		for retention in [CacheRetention::Short, CacheRetention::Long] {
+			let request = agent_chat(40, 60, Setting::Prefer(retention));
+			let body = lower_with_policy(&request, &absent, None, None);
+			assert_eq!(wire_marker_count(&body), MAX_CACHE_BREAKPOINTS, "{retention:?}");
+			assert_eq!(
+				serde_json::to_vec(&body).unwrap(),
+				serde_json::to_vec(&lower_with_policy(&request, &four, None, None)).unwrap(),
+				"{retention:?}"
+			);
+		}
+
+		let catalog = Catalog::embedded();
+		let mut direct = 0_usize;
+		for model in catalog.models() {
+			let is_direct = model
+				.routes
+				.iter()
+				.filter_map(|id| catalog.route(id))
+				.any(|route| {
+					route.provider.as_str() == "anthropic" && route.codec.as_str() == "anthropic"
+				});
+			if !is_direct {
+				continue;
+			}
+			let policy = catalog
+				.wire_policy(&model.wire_policy)
+				.expect("Anthropic wire policy");
+			assert_eq!(policy.cache.maximum_checkpoints, None, "{:?}", model.key);
+			assert_eq!(cache_marker_cap(policy), MAX_CACHE_BREAKPOINTS, "{:?}", model.key);
+			direct += 1;
+		}
+		assert!(direct > 0, "the embedded catalog has direct Anthropic models");
 	}
 
 	#[test]

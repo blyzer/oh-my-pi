@@ -12,7 +12,7 @@ use std::{
 	borrow::Cow,
 	ffi::{OsStr, OsString},
 	fmt::{self, Display},
-	fs::{self, File},
+	fs,
 	io::{self, Error, ErrorKind},
 	path::{self, Path, PathBuf},
 	time::SystemTime,
@@ -25,7 +25,7 @@ use clap::{
 use jiff::{Timestamp, ToSpan, Zoned, civil::Time, fmt::strtime, tz::TimeZone};
 #[cfg(unix)]
 use libc::O_NONBLOCK;
-use omp_shell::{ShellExtensions, builtins::Registration};
+use omp_shell::{PathAccess, ShellExtensions, builtins::Registration};
 #[cfg(unix)]
 use rustix::fs::Timestamps;
 #[cfg(unix)]
@@ -33,8 +33,8 @@ use rustix::fs::futimens;
 use thiserror::Error as ThisError;
 
 use crate::{
-	host::{Host, Utility, format_usage, matches_parser, util},
-	support::{clap_ext::ShortcutValueParser, quote::Quotable},
+	host::{Host, Utility, follow_links, format_usage, matches_parser, util},
+	support::{clap_ext::ShortcutValueParser, place::Place, quote::Quotable},
 };
 
 #[derive(Debug, Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
@@ -611,12 +611,22 @@ fn touch_file(
 			return Ok(());
 		}
 
-		let writable = host
+		host
 			.ensure_writable(path)
 			.map_err(|error| io_context(error, format!("cannot touch {}", filename.quote())))?;
-		if let Err(error) = File::create(&writable) {
-			// A trailing separator denotes a directory, but `File::create`
-			// cannot create one.
+		// Under a policy a name that was taken meanwhile is left as it is: opening
+		// it could wait on a FIFO.
+		let created = if host.path_policy().is_some() {
+			match host.open_output(path, PathAccess::CreateNew) {
+				Err(error) if error.kind() == ErrorKind::AlreadyExists => Ok(()),
+				result => result.map(drop),
+			}
+		} else {
+			host.open_output(path, PathAccess::Write).map(drop)
+		};
+		if let Err(error) = created {
+			// A trailing separator denotes a directory, but an open cannot
+			// create one.
 			let is_directory = path
 				.to_string_lossy()
 				.chars()
@@ -644,12 +654,24 @@ fn touch_file(
 		}
 	}
 
-	if !is_stdout {
-		host
-			.ensure_writable(path)
+	let place = if is_stdout {
+		None
+	} else {
+		let place = reach(host, &resolved, opts.no_deref)
 			.map_err(|error| io_context(error, format!("setting times of {}", filename.quote())))?;
+		Some(place)
+	};
+	update_times(path, &resolved, place.as_ref(), opts, atime, mtime)
+}
+
+/// Reaches the entry whose times change: a link itself with `no_deref`, or else
+/// what it leads to, resolved once.
+fn reach(host: &Host, resolved: &Path, no_deref: bool) -> io::Result<Place> {
+	if no_deref || host.path_policy().is_none() {
+		return Place::reach(host, resolved);
 	}
-	update_times(path, &resolved, is_stdout, opts, atime, mtime)
+	host.ensure_writable(resolved)?;
+	Place::reach(host, follow_links(resolved)?)
 }
 
 /// Returns which of the times (access, modification) are to be changed.
@@ -683,13 +705,13 @@ fn determine_atime_mtime_change(matches: &ArgMatches) -> ChangeTimes {
 
 /// Updating file access and modification times based on user-specified options
 ///
-/// If the file is not stdout (`!is_stdout`) and `-h`/`--no-dereference` was
-/// passed, then, if the given file is a symlink, its own times will be updated,
-/// rather than the file it points to.
+/// If the file is not stdout, which has no `place`, and `-h`/`--no-dereference`
+/// was passed, then, if the given file is a symlink, its own times will be
+/// updated, rather than the file it points to.
 fn update_times(
 	path: &Path,
 	resolved: &Path,
-	is_stdout: bool,
+	place: Option<&Place>,
 	opts: &Options,
 	atime: FileTime,
 	mtime: FileTime,
@@ -714,6 +736,15 @@ fn update_times(
 		),
 		ChangeTimes::Both => (atime, mtime),
 	};
+
+	let is_stdout = place.is_none();
+	#[cfg(unix)]
+	if let Some(Place::Held(site)) = place {
+		return site
+			.dir
+			.set_times_at(&site.name, &timestamps(atime, mtime))
+			.map_err(|error| io_context(error, format!("setting times of {}", path.quote())));
+	}
 
 	if opts.no_deref && !is_stdout {
 		return set_path_times(resolved, atime, mtime, false)
@@ -1093,7 +1124,7 @@ mod tests {
 	#[cfg(unix)]
 	use super::try_futimens_via_write_fd;
 	use super::{
-		ChangeTimes, FileTime, Options, Source, Touch, Utility, determine_atime_mtime_change,
+		ChangeTimes, FileTime, Options, Place, Source, Touch, Utility, determine_atime_mtime_change,
 		set_file_times, set_path_times, update_times, uu_app,
 	};
 	use crate::host::{Capture, Host, run_util};
@@ -1250,7 +1281,8 @@ mod tests {
 		let atime = FileTime::from_unix_time(1_000_000, 0);
 		let mtime = FileTime::from_unix_time(2_000_000, 0);
 		assert_stamps_read_back("update_times(Both)", &root, "both", (atime, mtime), |path| {
-			update_times(path, path, false, &opts(ChangeTimes::Both), atime, mtime)
+			let place = Place::Named(path.to_path_buf());
+			update_times(path, path, Some(&place), &opts(ChangeTimes::Both), atime, mtime)
 		});
 
 		// The `-m` shape: `update_times` re-reads the access stamp itself and is
@@ -1268,7 +1300,9 @@ mod tests {
 			(old_atime, new_mtime),
 			|path| {
 				set_file_times(path, old_atime, old_mtime).expect("baseline stamps");
-				update_times(path, path, false, &opts(ChangeTimes::MtimeOnly), new_mtime, new_mtime)
+				let place = Place::Named(path.to_path_buf());
+				let opts = opts(ChangeTimes::MtimeOnly);
+				update_times(path, path, Some(&place), &opts, new_mtime, new_mtime)
 			},
 		);
 	}

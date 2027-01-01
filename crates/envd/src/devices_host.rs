@@ -4,7 +4,9 @@ use std::{collections::BTreeSet, future::Future, sync::Arc};
 
 use bytes::Bytes;
 use futures::StreamExt as _;
-use omp_contract::{ApprovalRoute, GateEvent, GateOutcome, HookGate};
+use omp_contract::{
+	ApprovalRoute, CallRefusal, CallRules, GateEvent, GateOutcome, HookGate, LifecycleHooks,
+};
 use omp_core::{Duration, DurationUnit, Hash32, Str, sf};
 use omp_proto::toolhost::v1::HookEventId;
 use omp_shell_builtins::{
@@ -12,12 +14,15 @@ use omp_shell_builtins::{
 };
 use omp_tool::{
 	Confinement, DevicePath, Diag, DiagEnvelope, DiagKind, ErasedEv, ErasedOutcome, ErasedStream,
-	IncomingParams, InvocationPins, Part, PromptCaps, Registry, RegistryError, ToolIdentity,
+	IncomingParams, InvocationPins, Part, PromptCaps, Registry, RegistryError, Rev, ToolIdentity,
 	ToolRoute,
 };
 use omp_tools::{
 	device::{DeviceCatalog, DeviceInvokeRequest, ErasedDeviceInvoker},
-	staging::{ProposalDecision, ProposalRejection, StagedProposalRegistry},
+	staging::{
+		ProposalActionError, ProposalDecision, ProposalError, ProposalRejection,
+		StagedProposalRegistry,
+	},
 };
 use parking_lot::Mutex;
 use serde_json::{Map, Value, json};
@@ -141,6 +146,61 @@ impl ShellDynHost for CommandDevices {
 			.host
 			.call_issued(name, args, cancellation, self.issuer.current(), self.gate)
 	}
+}
+
+/// The arguments with which a device may run that code calls and not the model:
+/// a shell command through `dyn`, or an extension. The hooks that must judge a
+/// tool call judge it under the name of its root device. A device has no slot,
+/// so a hook cannot turn it into another tool.
+pub(crate) async fn authorize_device(
+	gate: &Arc<HookGate>,
+	session: &str,
+	device: ToolIdentity,
+	args: Value,
+) -> Result<Value, Str> {
+	authorize_target(gate, session, omp_contract::TargetKind::Device, device, args).await
+}
+
+/// Judges an MCP endpoint under its server and original tool name.
+pub(crate) async fn authorize_mcp(
+	gate: &Arc<HookGate>,
+	session: &str,
+	server: &str,
+	tool: &str,
+	args: Value,
+) -> Result<Value, Str> {
+	let identity =
+		ToolIdentity { name: sf!("{server}/{tool}"), rev: Rev { family: sf!("mcp"), n: 1 } };
+	authorize_target(gate, session, omp_contract::TargetKind::Mcp, identity, args).await
+}
+
+async fn authorize_target(
+	gate: &Arc<HookGate>,
+	session: &str,
+	kind: omp_contract::TargetKind,
+	device: ToolIdentity,
+	args: Value,
+) -> Result<Value, Str> {
+	/// The device's own admission follows, on the arguments that hooks approved.
+	struct AdmissionFollows;
+
+	impl CallRules<std::convert::Infallible> for AdmissionFollows {
+		fn check(&self, _: &str, _: &Value) -> Result<(), std::convert::Infallible> {
+			Ok(())
+		}
+	}
+
+	let name = device.name.clone();
+	LifecycleHooks::new(Arc::clone(gate))
+		.authorize_nested(&Registry::new(), session, kind, device, args, &AdmissionFollows)
+		.await
+		.map(|(_, args)| args)
+		.map_err(|refusal| match refusal {
+			CallRefusal::Rules { denial, .. } => match denial {},
+			CallRefusal::Hook(reason) | CallRefusal::Arguments(reason) => {
+				sf!("a hook refused device `{name}`: {reason}")
+			},
+		})
 }
 
 /// Envd-owned loopback bridge behind the `dyn` shell builtin.
@@ -267,14 +327,49 @@ impl DynHost {
 		))
 	}
 
+	/// [`authorize_device`] for a command of the session `owner`.
+	async fn authorize(
+		&self,
+		owner: Option<&Str>,
+		device: ToolIdentity,
+		args: Value,
+		cancellation: &CancellationToken,
+	) -> Result<Value, DynFault> {
+		let session = owner.map_or("", Str::as_str);
+		cancellation
+			.run_until_cancelled(authorize_device(&self.hooks, session, device, args))
+			.await
+			.ok_or_else(|| DynFault::new("dynamic device invocation was cancelled"))?
+			.map_err(DynFault::new)
+	}
+
 	async fn call_mcp(
 		&self,
 		name: Str,
-		args: Value,
+		mut args: Value,
 		cancellation: CancellationToken,
+		owner: Option<&Str>,
 		approvals: Option<&OwnedApprovals>,
 	) -> Result<DynCallOutput, DynFault> {
 		if let Some((effects, server)) = self.mcp.dynamic_effects(name.as_str()) {
+			let tool = name
+				.strip_prefix(server.as_str())
+				.and_then(|name| {
+					name
+						.as_str()
+						.strip_prefix('/')
+						.map(|rest| name.slice_ref(rest))
+				})
+				.ok_or_else(|| DynFault::new("MCP target does not belong to its server"))?;
+			args = crate::devices_host::authorize_mcp(
+				&self.hooks,
+				owner.map_or("", Str::as_str),
+				&server,
+				tool.as_str(),
+				args,
+			)
+			.await
+			.map_err(DynFault::new)?;
 			// MCP servers run outside the sandbox: stdio servers are spawned
 			// unconfined and HTTP servers are reached from this host. A fetch
 			// is asked per server.
@@ -352,7 +447,13 @@ impl DynHost {
 		let outcome = self
 			.proposals
 			.finalize(id, decision)
-			.map_err(|error| DynFault::new(fault(error)))?;
+			.map_err(|error| match error {
+				// The model can act on this one: it names the file it may not change.
+				ProposalError::Action(ProposalActionError::Denied(denied)) => {
+					DynFault::new(fault(denied))
+				},
+				error => DynFault::new(fault(error)),
+			})?;
 		let diags = recovery_snapshot_diag(&outcome.payload)
 			.into_iter()
 			.collect();
@@ -503,6 +604,11 @@ impl DynHost {
 					if cancellation.is_cancelled() {
 						return Err(DynFault::new("staged proposal finalization was cancelled"));
 					}
+					let device =
+						ToolIdentity { name: name.clone(), rev: Rev { family: sf!("dyn"), n: 1 } };
+					let args = self
+						.authorize(owner.as_ref(), device, args, &cancellation)
+						.await?;
 					// Finalization is the foreground mutation boundary: once the
 					// exact transaction starts, it runs through commit or rollback.
 					return self.finalize_proposal(name.as_str(), &args);
@@ -513,13 +619,13 @@ impl DynHost {
 					.ok_or_else(|| DynFault::new("device catalog is not available in this session"))?;
 				let Ok(path) = DevicePath::parse(name.as_str()) else {
 					return self
-						.call_mcp(name, args, cancellation, approvals.as_ref())
+						.call_mcp(name, args, cancellation, owner.as_ref(), approvals.as_ref())
 						.await;
 				};
 				// A hidden root takes the route an unknown one does: it is not named.
 				if !gate.admits(path.root()) {
 					return self
-						.call_mcp(name, args, cancellation, approvals.as_ref())
+						.call_mcp(name, args, cancellation, owner.as_ref(), approvals.as_ref())
 						.await;
 				}
 				let target = match registry.resolve_device(&path) {
@@ -535,11 +641,19 @@ impl DynHost {
 					},
 					Err(_) => {
 						return self
-							.call_mcp(name, args, cancellation, approvals.as_ref())
+							.call_mcp(name, args, cancellation, owner.as_ref(), approvals.as_ref())
 							.await;
 					},
 				};
 				let identity = target.identity();
+				// A client's frame carries out a tool call that was judged already.
+				let args = if source == DynamicInvocationSource::ShellDyn {
+					self
+						.authorize(owner.as_ref(), identity.clone(), args, &cancellation)
+						.await?
+				} else {
+					args
+				};
 				let raw = Str::new(args.to_string());
 				// A call is judged by its arguments, as a slot's is at commit: a
 				// device that scopes its effects to them is admitted on that
@@ -1338,6 +1452,73 @@ mod tests {
 			"{refused:?}"
 		);
 		assert_eq!(calls.load(Ordering::Relaxed), 0);
+	}
+
+	/// `dyn` reaches no device past the hooks of a tool call, and runs what they
+	/// approved. The control is the same call without a guard.
+	#[tokio::test]
+	async fn a_guard_judges_the_devices_that_a_command_calls() {
+		struct Guard;
+
+		impl omp_contract::NativeHookHost for Guard {
+			fn decide<'a>(
+				&'a self,
+				_: HookEventId,
+				payload: &'a Value,
+			) -> omp_contract::BoxFut<'a, omp_contract::NativeReply> {
+				let verdict = if payload["target"]["kind"] == "device"
+					&& payload["target"]["name"] == "danger"
+					&& payload["target"]["family"].is_string()
+					&& payload["origin"] == "eval"
+				{
+					omp_contract::NativeVerdict::Deny(sf!("not this device"))
+				} else {
+					omp_contract::NativeVerdict::Defer
+				};
+				Box::pin(std::future::ready(omp_contract::NativeReply { verdict, context: Vec::new() }))
+			}
+		}
+
+		let scratch = tempfile::tempdir().expect("scratch");
+		let calls = Arc::new(AtomicUsize::new(0));
+		let (host, _registry) = dyn_host(
+			scratch.path(),
+			[counting_device("danger", commands_and_network(), Confinement::Host, &calls)],
+			admission(ApprovalMode::Yolo),
+		);
+		let call = |name: &'static str| {
+			host.call_issued(
+				name,
+				json!({}),
+				CancellationToken::new(),
+				CommandIssuer::default(),
+				crate::device_gate::DeviceGate::CLOSED,
+			)
+		};
+		call("danger")
+			.await
+			.expect("control: nothing guards the call");
+		assert_eq!(calls.load(Ordering::Relaxed), 1);
+		host
+			.hooks
+			.attach_native(Arc::new(Guard), &[HookEventId::HookEventToolCall]);
+		let refused = call("danger").await.expect_err("the guard refuses it");
+		assert!(refused.message.contains("not this device"), "{refused:?}");
+		assert_eq!(calls.load(Ordering::Relaxed), 1);
+
+		// A guard that cannot answer refuses the end of a staged proposal too.
+		host.hooks.close_guards(
+			sf!("acme"),
+			Box::new([omp_contract::ClosedGuard {
+				event:   HookEventId::HookEventToolCall,
+				refusal: sf!("acme is down"),
+			}]),
+		);
+		for name in ["resolve", "reject"] {
+			let refused = call(name).await.expect_err("a closed guard refuses it");
+			assert!(refused.message.contains("acme is down"), "{name}: {refused:?}");
+		}
+		assert_eq!(calls.load(Ordering::Relaxed), 1);
 	}
 
 	/// Under the shipped (defaulted) `yolo` with an active sandbox, a `dyn`

@@ -33,7 +33,6 @@ use omp_core::{IntoStr, Str, encoding::base64, sf};
 use rustls::crypto::ring;
 use serde_json::{Value, json};
 use tokio::{
-	process,
 	process::Child,
 	time::{sleep, timeout},
 };
@@ -44,8 +43,8 @@ use crate::{
 	input::{Input, Key, Modifiers},
 	options::{FrameConfig, FrameFormat, PageOptions, WindowConfig},
 	remote::{
-		Command, DriverCtx, ProfileDir, damage_rect, data_url, decode_frame, resolve_profile,
-		ws::WsLink,
+		Command, DriverCtx, ProfileDir, browser_command, damage_rect, data_url, decode_frame,
+		resolve_profile, ws::WsLink,
 	},
 };
 
@@ -385,7 +384,7 @@ fn spawn_browser(
 ) -> Result<Child> {
 	let mut user_data = OsString::from("--user-data-dir=");
 	user_data.push(profile);
-	let mut cmd = process::Command::new(binary);
+	let mut cmd = browser_command(binary, page);
 	cmd.arg("--remote-debugging-port=0").arg(user_data).args([
 		"--no-first-run",
 		"--no-default-browser-check",

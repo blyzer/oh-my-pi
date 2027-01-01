@@ -18,7 +18,9 @@ pub(super) mod vault;
 // driver.
 use std::{fmt::Display, path::PathBuf, sync::Arc};
 
-pub use adw::{InvalidRunId, RUN_EXTENSION, recorded_run_ids, runs_dir, validate_run_id};
+pub use adw::{
+	InvalidRunId, RUN_EXTENSION, evidence_view, recorded_run_ids, runs_dir, validate_run_id,
+};
 use omp_cache::forge_cache::ForgeCache;
 use omp_contract::{SessionAuthority, SessionEndpoint};
 use omp_core::{CowBytes, Str, sf};
@@ -563,6 +565,9 @@ pub(super) fn adw_scheme_entry() -> SchemeEntry {
 }
 
 /// Builds the production internal URL table and shared conflict registry.
+///
+/// An `offline` table leaves out the schemes whose reads always reach another
+/// machine: `ssh://`, `issue://` and `pr://`.
 pub(super) fn production_url_resolvers(
 	conflicts: Arc<ConflictRegistry>,
 	blob_store: BlobStore,
@@ -579,6 +584,7 @@ pub(super) fn production_url_resolvers(
 	#[cfg(feature = "cap-ssh")] ssh: SshService,
 	security: SecurityScanService,
 	vault: VaultService,
+	offline: bool,
 ) -> Arc<ResolverTable<UrlResolver>> {
 	let mut builder = ResolverTable::builder();
 	if let Some(resources) = host_resources.as_ref() {
@@ -599,14 +605,16 @@ pub(super) fn production_url_resolvers(
 			.expect("memory URL resolver is unique");
 	}
 	#[cfg(feature = "cap-ssh")]
-	builder
-		.register(
-			SchemeEntry::new(Scheme::Ssh, true, false, "configured native SSH/SFTP hosts")
-				.with_capabilities(true, false, true)
-				.with_stamp(false, 1),
-			UrlResolver::Ssh(ssh::SshResolver::new(ssh)),
-		)
-		.expect("ssh URL resolver is unique");
+	if !offline {
+		builder
+			.register(
+				SchemeEntry::new(Scheme::Ssh, true, false, "configured native SSH/SFTP hosts")
+					.with_capabilities(true, false, true)
+					.with_stamp(false, 1),
+				UrlResolver::Ssh(ssh::SshResolver::new(ssh)),
+			)
+			.expect("ssh URL resolver is unique");
+	}
 	builder
 		.register(
 			SchemeEntry::new(
@@ -636,7 +644,7 @@ pub(super) fn production_url_resolvers(
 		)
 		.expect("mcp URL resolver is unique");
 	#[cfg(feature = "cap-forge")]
-	{
+	if !offline {
 		builder
 			.register(
 				SchemeEntry::new(Scheme::Issue, true, false, "cached forge issues"),

@@ -18,15 +18,22 @@ use cap_std::{
 };
 #[cfg(test)]
 use omp_core::Hash32;
-use omp_core::{Str, sf};
+use omp_core::{
+	Str,
+	process_files::{ProcessFileRefused, names_process},
+	sf,
+};
 #[cfg(test)]
 use parking_lot::Mutex;
 #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
 use rustix::fs::RenameFlags;
 use xutf::IntoAnsiStripped as _;
 
-use crate::docserver::{
-	Error, FileFingerprint, FileMetadata, Result, ServerConfig, error::InvalidContentReason,
+use crate::{
+	docserver::{
+		Error, FileFingerprint, FileMetadata, Result, ServerConfig, error::InvalidContentReason,
+	},
+	write_boundary::{SharedBoundary, WriteBoundary},
 };
 
 const STABLE_READ_ATTEMPTS: usize = 4;
@@ -333,6 +340,8 @@ struct LocalFsInner {
 	root_path:          PathBuf,
 	max_document_bytes: u64,
 	protected_writes:   Arc<[PathBuf]>,
+	named_reads:        Arc<[PathBuf]>,
+	write_boundary:     SharedBoundary,
 	temp_sequence:      AtomicU64,
 	#[cfg(test)]
 	mutation_hook:      Mutex<Option<MutationHook>>,
@@ -505,6 +514,8 @@ impl LocalFs {
 				root_path,
 				max_document_bytes: config.max_document_bytes().get(),
 				protected_writes: config.protected_writes(),
+				named_reads: config.named_reads(),
+				write_boundary: config.write_boundary(),
 				temp_sequence: AtomicU64::new(0),
 				#[cfg(test)]
 				mutation_hook: Mutex::new(None),
@@ -578,7 +589,7 @@ impl LocalFs {
 		self.refuse_protected_entry(&resolved.absolute)?;
 		let (parent_relative, _) = Self::split_relative(&resolved.relative)
 			.ok_or_else(|| Self::invalid_argument(&resolved.absolute, "path has no parent entry"))?;
-		let (parent, destination_name) = self.open_parent(&resolved)?;
+		let (parent, destination_name) = self.open_write_parent(&resolved)?;
 		let parent_identity = Self::directory_identity(&parent).map_err(|source| {
 			Self::io_error("identify prepared-write parent", &resolved.absolute, source)
 		})?;
@@ -654,9 +665,8 @@ impl LocalFs {
 		{
 			use cap_std::fs::PermissionsExt;
 
-			let file = prepared
-				.parent
-				.open(&prepared.temporary_name)
+			let file = self
+				.open_for_permissions(&prepared.parent, &prepared.temporary_name)
 				.map_err(|source| Self::persistence_error(&prepared.destination_path, source))?;
 			let mut permissions = file
 				.metadata()
@@ -861,6 +871,7 @@ impl LocalFs {
 			));
 		}
 		let source = self.prepare_entry(source.as_ref(), source_expected, "prepare move source")?;
+		self.refuse_named_move(&source.path)?;
 		let destination = self.prepare_entry(
 			destination.as_ref(),
 			destination_expected,
@@ -1111,6 +1122,9 @@ impl LocalFs {
 			};
 			let child_relative = resolved.relative.join(&file_name);
 			let child_absolute = resolved.absolute.join(&file_name);
+			if names_process(&child_absolute) {
+				continue;
+			}
 			let metadata = self
 				.inner
 				.root
@@ -1161,7 +1175,16 @@ impl LocalFs {
 			Err(source) if source.kind() == io::ErrorKind::NotFound => {},
 			Err(source) => return Err(Self::io_error("inspect directory destination", path, source)),
 		}
-		let result = if recursive {
+		let result = if let Some(boundary) = self.write_boundary() {
+			if recursive {
+				boundary
+					.create_parents(&absolute)
+					.map_err(|source| Self::io_error("create directory", &absolute, source))?;
+			}
+			let (parent, name) =
+				self.open_write_parent(&ResolvedPath { absolute: absolute.clone(), relative })?;
+			parent.create_dir(name)
+		} else if recursive {
 			self.inner.root.create_dir_all(&relative)
 		} else {
 			self.inner.root.create_dir(&relative)
@@ -1184,10 +1207,11 @@ impl LocalFs {
 		let resolved = self.resolve_entry(path.as_ref())?;
 		// An approved unlink is still a write to the protected location (ADR 0072 D5).
 		self.refuse_protected_entry(&resolved.absolute)?;
+		self.refuse_above_protected(&resolved.absolute)?;
 		Self::reject_root_entry(&resolved, "remove")?;
 		let (parent_relative, _) = Self::split_relative(&resolved.relative)
 			.ok_or_else(|| Self::invalid_argument(&resolved.absolute, "path has no parent entry"))?;
-		let (parent, name) = self.open_parent(&resolved)?;
+		let (parent, name) = self.open_write_parent(&resolved)?;
 		let parent_identity = Self::directory_identity(&parent)
 			.map_err(|source| Self::io_error("identify removal parent", &resolved.absolute, source))?;
 		let metadata = match parent.symlink_metadata(&name) {
@@ -1255,24 +1279,51 @@ impl LocalFs {
 		)
 	}
 
+	/// Refuses to rename an entry out of a rule of the command sandbox, which
+	/// goes by the name.
+	fn refuse_named_move(&self, absolute: &Path) -> Result<()> {
+		crate::exec_settings::refuse_protected_move(absolute, &[], &self.inner.named_reads).map_err(
+			|error| {
+				Self::io_error(
+					"refuse to rename a denied entry",
+					absolute,
+					io::Error::new(io::ErrorKind::PermissionDenied, error),
+				)
+			},
+		)
+	}
+
+	/// Refuses to rename or remove a directory above a protected location, or
+	/// the location itself.
+	fn refuse_above_protected(&self, absolute: &Path) -> Result<()> {
+		crate::exec_settings::refuse_protected_move(absolute, &self.inner.protected_writes, &[])
+			.map_err(|error| {
+				Self::io_error(
+					"refuse a protected write",
+					absolute,
+					io::Error::new(io::ErrorKind::PermissionDenied, error),
+				)
+			})
+	}
+
 	/// Removes a file, link, empty directory, or recursively a directory tree.
 	pub fn remove(&self, path: impl AsRef<Path>, recursive: bool) -> Result<()> {
 		let resolved = self.resolve_entry(path.as_ref())?;
+		self.refuse_above_protected(&resolved.absolute)?;
 		self.refuse_protected_entry(&resolved.absolute)?;
 		Self::reject_root_entry(&resolved, "remove")?;
-		let metadata = self
-			.inner
-			.root
-			.symlink_metadata(&resolved.relative)
+		let (parent, name) = self.open_write_parent(&resolved)?;
+		let metadata = parent
+			.symlink_metadata(&name)
 			.map_err(|source| Self::io_error("inspect removal target", &resolved.absolute, source))?;
 		let result = if metadata.is_dir() {
 			if recursive {
-				self.inner.root.remove_dir_all(&resolved.relative)
+				parent.remove_dir_all(&name)
 			} else {
-				self.inner.root.remove_dir(&resolved.relative)
+				parent.remove_dir(&name)
 			}
 		} else {
-			self.inner.root.remove_file(&resolved.relative)
+			parent.remove_file(&name)
 		};
 		result.map_err(|source| Self::io_error("remove path", &resolved.absolute, source))
 	}
@@ -1289,6 +1340,8 @@ impl LocalFs {
 		Self::reject_root_entry(&source, "rename")?;
 		Self::reject_root_entry(&destination, "rename")?;
 		self.refuse_protected_entry(&source.absolute)?;
+		self.refuse_above_protected(&source.absolute)?;
+		self.refuse_named_move(&source.absolute)?;
 		self.refuse_protected_entry(&destination.absolute)?;
 		let source_metadata = self
 			.inner
@@ -1296,8 +1349,8 @@ impl LocalFs {
 			.symlink_metadata(&source.relative)
 			.map_err(|error| Self::io_error("inspect rename source", &source.absolute, error))?;
 		self.check_rename_destination(&destination, overwrite, source_metadata.is_dir())?;
-		let (source_parent, source_name) = self.open_parent(&source)?;
-		let (destination_parent, destination_name) = self.open_parent(&destination)?;
+		let (source_parent, source_name) = self.open_write_parent(&source)?;
+		let (destination_parent, destination_name) = self.open_write_parent(&destination)?;
 		source_parent
 			.rename(source_name, &destination_parent, destination_name)
 			.map_err(|error| Self::io_error("rename path", &source.absolute, error))?;
@@ -1348,7 +1401,7 @@ impl LocalFs {
 				"copy source is not a regular file or symbolic link",
 			));
 		}
-		let (destination_parent, destination_name) = self.open_parent(&destination)?;
+		let (destination_parent, destination_name) = self.open_write_parent(&destination)?;
 		self.check_non_directory_destination(&destination, overwrite)?;
 		let (temporary_name, bytes_copied) = if source_metadata.is_symlink() {
 			let target = self
@@ -1376,13 +1429,27 @@ impl LocalFs {
 			)?;
 			(temporary_name, 0)
 		} else {
-			let (temporary_name, reservation) =
+			let (temporary_name, mut reservation) =
 				self.create_temporary(&destination_parent, &destination_name)?;
-			drop(reservation);
-			let copied = self
-				.inner
-				.root
-				.copy(&source.relative, &destination_parent, &temporary_name);
+			let copied = if self.write_boundary().is_some() {
+				// Into the file that was just created: by its name a command could
+				// have put a link there.
+				self
+					.inner
+					.root
+					.open(&source.relative)
+					.and_then(|mut original| {
+						let copied = io::copy(&mut original, &mut reservation)?;
+						reservation.set_permissions(original.metadata()?.permissions())?;
+						Ok(copied)
+					})
+			} else {
+				drop(reservation);
+				self
+					.inner
+					.root
+					.copy(&source.relative, &destination_parent, &temporary_name)
+			};
 			let bytes_copied = match copied {
 				Ok(bytes_copied) => bytes_copied,
 				Err(copy_error) => {
@@ -1465,7 +1532,7 @@ impl LocalFs {
 				Self::relative_path_between(&link_parent_relative, &target_relative)
 			},
 		};
-		let (parent, link_name) = self.open_parent(&link)?;
+		let (parent, link_name) = self.open_write_parent(&link)?;
 		self.check_non_directory_destination(&link, overwrite)?;
 		let temporary_name =
 			self.create_temporary_symlink(&parent, &link_name, &raw_target, target_kind)?;
@@ -1498,6 +1565,8 @@ impl LocalFs {
 			FollowSymlinks::No => self.resolve_entry(source.as_ref())?,
 			FollowSymlinks::Yes => self.resolve_target(source.as_ref())?,
 		};
+		// Under its new name a protected file could be written.
+		self.refuse_protected_entry(&source.absolute)?;
 		let metadata = match follow_source {
 			FollowSymlinks::No => self.inner.root.symlink_metadata(&source.relative),
 			FollowSymlinks::Yes => self.inner.root.metadata(&source.relative),
@@ -1511,10 +1580,11 @@ impl LocalFs {
 		}
 		let link = self.resolve_entry(link.as_ref())?;
 		Self::reject_root_entry(&link, "create hard link")?;
-		let (parent, link_name) = self.open_parent(&link)?;
+		let (source_parent, source_name) = self.open_write_parent(&source)?;
+		let (parent, link_name) = self.open_write_parent(&link)?;
 		self.check_non_directory_destination(&link, overwrite)?;
 		let temporary_name = self.unique_temporary_name(&parent, &link_name, |name| {
-			self.inner.root.hard_link(&source.relative, &parent, name)
+			source_parent.hard_link(&source_name, &parent, name)
 		})?;
 		match self.finish_temporary_entry(&parent, &temporary_name, &link_name, &link, overwrite) {
 			Ok(metadata) => Ok(metadata),
@@ -1547,7 +1617,7 @@ impl LocalFs {
 			FollowSymlinks::No => self.resolve_entry(path)?,
 			FollowSymlinks::Yes => self.resolve_target(path)?,
 		};
-		let (parent, name) = self.open_parent(&resolved)?;
+		let (parent, name) = self.open_write_parent(&resolved)?;
 		if follow == FollowSymlinks::No {
 			let metadata = parent.symlink_metadata(&name).map_err(|source| {
 				Self::io_error("inspect conditional permissions", &resolved.absolute, source)
@@ -1563,13 +1633,15 @@ impl LocalFs {
 				));
 			}
 		}
-		let file = parent.open(&name).map_err(|source| {
-			if source.kind() == io::ErrorKind::NotFound {
-				Error::StaleDiskState { path: resolved.absolute.clone() }
-			} else {
-				Self::io_error("open conditional permission target", &resolved.absolute, source)
-			}
-		})?;
+		let file = self
+			.open_for_permissions(&parent, &name)
+			.map_err(|source| {
+				if source.kind() == io::ErrorKind::NotFound {
+					Error::StaleDiskState { path: resolved.absolute.clone() }
+				} else {
+					Self::io_error("open conditional permission target", &resolved.absolute, source)
+				}
+			})?;
 		let observed = self.stable_read_open_file(&file, &resolved.absolute)?;
 		if !Self::expectation_matches(&expected, &observed)
 			|| !Self::entry_matches_open_file(&parent, &name, &file, &resolved.absolute)?
@@ -1645,24 +1717,67 @@ impl LocalFs {
 		Self::set_executable(&mut permissions, changes.executable).map_err(|source| {
 			Self::io_error("set owner-executable permission", &resolved.absolute, source)
 		})?;
-		self
-			.inner
-			.root
-			.set_permissions(&resolved.relative, permissions)
-			.map_err(|error| Self::io_error("set path permissions", &resolved.absolute, error))?;
+		let changed = if self.write_boundary().is_some() {
+			let (parent, name) = self.open_write_parent(&resolved)?;
+			self
+				.open_for_permissions(&parent, &name)
+				.and_then(|file| file.set_permissions(permissions))
+		} else {
+			self
+				.inner
+				.root
+				.set_permissions(&resolved.relative, permissions)
+		};
+		changed.map_err(|error| Self::io_error("set path permissions", &resolved.absolute, error))?;
 		self.stat(resolved.absolute, follow)
 	}
 
 	fn resolve_entry(&self, path: &Path) -> Result<ResolvedPath> {
 		let relative = self.lexical_relative(path)?;
 		if relative == Path::new(".") {
-			return Ok(ResolvedPath { absolute: self.inner.root_path.clone(), relative });
+			return self.admit_resolved(relative);
 		}
 		let (parent, name) = Self::split_relative(&relative)
 			.ok_or_else(|| Self::invalid_argument(path, "path has no final component"))?;
 		let canonical_parent = self.canonicalize_existing(&parent, path)?;
-		let relative = canonical_parent.join(name);
-		Ok(ResolvedPath { absolute: self.absolute_for(&relative), relative })
+		self.admit_resolved(canonical_parent.join(name))
+	}
+
+	/// Accepts a resolved path unless it belongs to a process in procfs.
+	fn admit_resolved(&self, relative: PathBuf) -> Result<ResolvedPath> {
+		let absolute = self.absolute_for(&relative);
+		if names_process(&absolute) {
+			return Err(Self::process_refusal(&absolute));
+		}
+		Ok(ResolvedPath { absolute, relative })
+	}
+
+	fn process_refusal(path: &Path) -> Error {
+		Self::io_error(
+			"open document target",
+			path,
+			ProcessFileRefused { path: path.to_path_buf() }.into(),
+		)
+	}
+
+	/// Judges an opened handle, because a directory above the target can be
+	/// swapped for procfs after the path was admitted. One that cannot be
+	/// inspected is refused.
+	#[cfg(target_os = "linux")]
+	fn refuse_process_handle(handle: &impl std::os::fd::AsFd, path: &Path) -> Result<()> {
+		let refused = handle.as_fd().try_clone_to_owned().map_or(true, |owned| {
+			omp_core::process_files::is_process_file(&std::fs::File::from(owned))
+		});
+		if refused {
+			return Err(Self::process_refusal(path));
+		}
+		Ok(())
+	}
+
+	/// Only Linux has procfs.
+	#[cfg(not(target_os = "linux"))]
+	const fn refuse_process_handle<T>(_handle: &T, _path: &Path) -> Result<()> {
+		Ok(())
 	}
 
 	fn resolve_target(&self, path: &Path) -> Result<ResolvedPath> {
@@ -1685,7 +1800,7 @@ impl LocalFs {
 						},
 						error => error,
 					})?;
-				Ok(ResolvedPath { absolute: self.absolute_for(&relative), relative })
+				self.admit_resolved(relative)
 			},
 			Ok(_) => Ok(entry),
 			Err(source) if source.kind() == io::ErrorKind::NotFound => Ok(entry),
@@ -1972,6 +2087,7 @@ impl LocalFs {
 			},
 			Err(source) => return Err(Self::io_error("open document bytes", path, source)),
 		};
+		Self::refuse_process_handle(&file, path)?;
 		let before = file
 			.metadata()
 			.map_err(|source| Self::io_error("inspect open document", path, source))?;
@@ -2193,7 +2309,46 @@ impl LocalFs {
 			self.inner.root.open_dir(parent).map_err(|source| {
 				Self::io_error("open parent directory", &resolved.absolute, source)
 			})?;
+		Self::refuse_process_handle(&directory, &resolved.absolute)?;
 		Ok((directory, name))
+	}
+
+	/// The boundary of a confined session; `None` for every other one.
+	fn write_boundary(&self) -> Option<&WriteBoundary> {
+		self.inner.write_boundary.get()
+	}
+
+	/// Opens the directory that holds `resolved`, an entry to change. Every
+	/// change goes through a directory opened here and names one entry of it, so
+	/// the boundary judges what is changed and not a path that a command can
+	/// lead elsewhere meanwhile.
+	fn open_write_parent(&self, resolved: &ResolvedPath) -> Result<(Dir, OsString)> {
+		let (directory, name) = self.open_parent(resolved)?;
+		if let Some(boundary) = self.write_boundary() {
+			boundary
+				.admit_entry(&directory, &name)
+				.map_err(|source| Self::io_error("change an entry", &resolved.absolute, source))?;
+		}
+		Ok((directory, name))
+	}
+
+	/// Opens an entry whose mode will change. The open follows a link, so the
+	/// boundary judges the file it led to.
+	fn open_for_permissions(&self, parent: &Dir, name: &OsStr) -> io::Result<fs::File> {
+		let Some(boundary) = self.write_boundary() else {
+			return parent.open(name);
+		};
+		let mut options = OpenOptions::new();
+		options.read(true);
+		#[cfg(unix)]
+		{
+			use cap_std::fs::OpenOptionsExt as _;
+
+			options.custom_flags(rustix::fs::OFlags::NONBLOCK.bits().cast_signed());
+		}
+		let file = parent.open_with(name, &options)?;
+		boundary.admit_file(&file)?;
+		Ok(file)
 	}
 
 	fn is_disk_state_mismatch(error: &Error) -> bool {
@@ -2217,7 +2372,7 @@ impl LocalFs {
 		Self::reject_root_entry(&resolved, operation)?;
 		let (parent_relative, _) = Self::split_relative(&resolved.relative)
 			.ok_or_else(|| Self::invalid_argument(&resolved.absolute, "path has no parent entry"))?;
-		let (parent, name) = self.open_parent(&resolved)?;
+		let (parent, name) = self.open_write_parent(&resolved)?;
 		let parent_identity = Self::directory_identity(&parent).map_err(|source| {
 			Self::io_error("identify prepared-operation parent", &resolved.absolute, source)
 		})?;
@@ -3006,6 +3161,53 @@ mod tests {
 			.expect("flush the root handle");
 	}
 
+	/// An Environment rooted at `/` contains procfs, so containment alone does
+	/// not keep process files out.
+	#[cfg(target_os = "linux")]
+	#[test]
+	fn process_files_are_refused_under_a_root_that_contains_procfs() {
+		let filesystem =
+			LocalFs::new(&ServerConfig::new("/").expect("server config")).expect("local filesystem");
+		let own = PathBuf::from(format!("/proc/{}", std::process::id()));
+		let refusal = |error: Error| match error {
+			Error::Io { source, .. } => source
+				.get_ref()
+				.is_some_and(|source| source.is::<ProcessFileRefused>()),
+			_ => false,
+		};
+		for path in [own.join("environ"), PathBuf::from("/proc/self/environ"), own.join("maps")] {
+			// Never print what a failed refusal would have read.
+			let error = filesystem
+				.stable_read(&path)
+				.map(drop)
+				.expect_err("process file read");
+			assert!(refusal(error), "{}", path.display());
+		}
+		let error = filesystem
+			.list_directory(&own, FollowSymlinks::Yes)
+			.map(drop)
+			.expect_err("process directory listing");
+		assert!(refusal(error));
+		let listed = filesystem
+			.list_directory("/proc", FollowSymlinks::No)
+			.expect("/proc listing");
+		assert!(listed.iter().any(|entry| entry.name == "meminfo"));
+		assert!(
+			!listed
+				.iter()
+				.any(|entry| entry.name.bytes().all(|byte| byte.is_ascii_digit()))
+		);
+
+		// What the check after the open sees when a directory was swapped.
+		let swapped = filesystem
+			.inner
+			.root
+			.open_dir(own.strip_prefix("/").expect("absolute path"))
+			.expect("process directory handle");
+		assert!(LocalFs::refuse_process_handle(&swapped, &own).is_err());
+		assert!(LocalFs::refuse_process_handle(&filesystem.inner.root, Path::new("/")).is_ok());
+	}
+
 	#[test]
 	fn stable_read_preserves_exact_bytes_and_missing_state() {
 		let (_root, filesystem) = create_filesystem();
@@ -3283,6 +3485,136 @@ mod tests {
 		filesystem
 			.create_directory(real.join("sibling-dir"), false, ExistingDirectoryPolicy::FailIfExists)
 			.expect("creating a folder outside the protected root stays allowed");
+	}
+
+	/// Whoever moves the directory above a protected location moves the
+	/// location.
+	/// An entry that commands must not read keeps its name, also on the way an
+	/// editor's rename takes. Its neighbours move.
+	#[test]
+	fn an_entry_denied_by_name_is_not_renamed() {
+		let root = tempfile::tempdir().expect("workspace");
+		let real = fs::canonicalize(root.path()).expect("canonical workspace");
+		fs::create_dir_all(real.join("app/deep")).expect("directories");
+		for file in ["app/deep/key", "app/deep/plain", "app/other"] {
+			fs::write(real.join(file), "content").expect("file");
+		}
+		let config = ServerConfig::new(&real)
+			.expect("server config")
+			.with_named_reads(vec![
+				real.join("app/deep/key"),
+				real.join("missing"),
+				real.join("link"),
+			]);
+		std::os::unix::fs::symlink(real.join("app/deep/key"), real.join("link")).expect("link");
+		let filesystem = LocalFs::new(&config).expect("local filesystem");
+		for refused in ["app/deep/key", "app/deep", "app", "link"] {
+			filesystem
+				.rename(
+					real.join(refused),
+					real.join("moved"),
+					DestinationOverwritePolicy::FailIfExists,
+				)
+				.expect_err("the rename leaves the rule");
+			assert!(real.join("app/deep/key").exists());
+		}
+		let prepare = |from: &str| {
+			filesystem.prepare_move(
+				real.join(from),
+				real.join("moved"),
+				present_expectation(&filesystem, &real.join(from)),
+				DiskExpectation::Missing,
+			)
+		};
+		prepare("app/deep/key").expect_err("the prepared rename leaves the rule");
+		prepare("app/deep/plain").expect("a neighbour moves");
+		filesystem
+			.rename(
+				real.join("app/other"),
+				real.join("moved"),
+				DestinationOverwritePolicy::FailIfExists,
+			)
+			.expect("a neighbour moves");
+	}
+
+	#[test]
+	fn a_directory_above_a_protected_one_is_not_renamed_or_removed() {
+		let root = tempfile::tempdir().expect("workspace");
+		let real = fs::canonicalize(root.path()).expect("canonical workspace");
+		let protected = real.join("above/deep/config");
+		fs::create_dir_all(&protected).expect("protected");
+		fs::create_dir_all(real.join("beside/deep")).expect("another directory");
+		let config = ServerConfig::new(&real)
+			.expect("server config")
+			.extend_protected_writes(&[protected.clone(), real.join("beside/missing")]);
+		let filesystem = LocalFs::new(&config).expect("local filesystem");
+		let rename = |from: &str| {
+			filesystem.rename(
+				real.join(from),
+				real.join("moved"),
+				DestinationOverwritePolicy::FailIfExists,
+			)
+		};
+		for above in ["above", "above/deep", "above/deep/config"] {
+			for refused in [
+				rename(above).map(drop),
+				filesystem.remove(real.join(above), true),
+				filesystem
+					.remove_no_follow_if(real.join(above), true, true)
+					.map(drop),
+			] {
+				assert!(
+					matches!(refused, Err(Error::Io { ref source, .. }) if source.kind() == io::ErrorKind::PermissionDenied),
+					"{above}: {refused:?}"
+				);
+				assert!(protected.is_dir(), "{above}");
+			}
+		}
+		// What is protected but missing holds nothing.
+		rename("beside").expect("another directory moves");
+	}
+
+	/// Whoever holds another name of a protected file writes it under that name.
+	#[test]
+	fn a_protected_file_gets_no_hard_link() {
+		let root = tempfile::tempdir().expect("workspace");
+		let real = fs::canonicalize(root.path()).expect("canonical workspace");
+		let config_root = real.join("config");
+		fs::create_dir(&config_root).expect("config root");
+		let config_file = config_root.join("config.cfg");
+		fs::write(&config_file, b"keep").expect("config fixture");
+		let plain = real.join("plain.cfg");
+		fs::write(&plain, b"plain").expect("ordinary fixture");
+		let config = ServerConfig::new(&real)
+			.expect("server config")
+			.extend_protected_writes(std::slice::from_ref(&config_root));
+		let filesystem = LocalFs::new(&config).expect("local filesystem");
+		let link = |source: &Path, name: &str, follow| {
+			filesystem.create_hard_link(
+				source,
+				real.join(name),
+				follow,
+				DestinationOverwritePolicy::FailIfExists,
+			)
+		};
+		#[cfg(unix)]
+		std::os::unix::fs::symlink(&config_file, real.join("way")).expect("link to the file");
+		let mut sources = vec![(config_file, FollowSymlinks::No)];
+		if cfg!(unix) {
+			sources.push((real.join("way"), FollowSymlinks::Yes));
+		}
+		for (source, follow) in sources {
+			assert!(
+				matches!(
+					link(&source, "alias.cfg", follow),
+					Err(Error::Io { ref source, .. }) if source.kind() == io::ErrorKind::PermissionDenied
+				),
+				"{} got another name",
+				source.display()
+			);
+			assert!(!real.join("alias.cfg").exists());
+		}
+		link(&plain, "other.cfg", FollowSymlinks::No).expect("an ordinary file is linked");
 	}
 
 	#[test]

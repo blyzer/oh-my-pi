@@ -2,6 +2,7 @@
 //! Subscription masks and the per-invocation hook decision procedure.
 
 use std::{
+	collections::BTreeMap,
 	sync::{
 		Arc,
 		atomic::{AtomicU64, Ordering},
@@ -13,6 +14,7 @@ use bytes::{Bytes, BytesMut};
 use flume::Receiver;
 use omp_core::{Str, sf};
 use omp_proto::toolhost::v1::HookEventId;
+use omp_tool::{Registry, ToolIdentity};
 use parking_lot::{Mutex, RwLock};
 use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonValue;
@@ -465,6 +467,8 @@ pub struct HookDispatch {
 	pub subscriptions: Vec<Subscription>,
 	/// Reusable encoded event payload.
 	pub payload:       Bytes,
+	/// The extension callbacks that wait for the decision.
+	pub callers:       crate::Callers,
 }
 
 /// A durable record of one winning transform overwrite.
@@ -820,7 +824,9 @@ pub fn journal_name(session: &omp_session::Session) -> Str {
 ///
 /// Native hosts answer before the extension procedure: a denial
 /// short-circuits it, a modification is the payload extension hosts then see,
-/// and observations reach native hosts beside extension observers. The
+/// and observations reach native hosts beside extension observers. A
+/// `tool_call` rewritten after that is put to every native host once more: the
+/// call that runs is the call they judged. The
 /// boxed future is the quarantined cold `dyn` boundary: every production
 /// host performs process or network I/O per decision, and the gate only
 /// dispatches events a host declared in [`HookGate::attach_native`].
@@ -855,6 +861,357 @@ pub struct SettledReply {
 	pub decision: AgentSettled,
 	/// Model-visible context to journal before the continuation turn.
 	pub context:  Vec<HookContext>,
+}
+
+/// Who makes a tool call. Hooks read it, and it decides only which hooks have a
+/// say: a fail-open hook judges the model's own calls and no others. It never
+/// excuses a call from a hook that must judge it.
+#[derive(Clone, Copy, Debug, Default, Eq, IntoStaticStr, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+#[strum(serialize_all = "snake_case")]
+pub enum CallOrigin {
+	/// The model, in its answer or through a provider workflow.
+	#[default]
+	Model,
+	/// Code that the session runs: an `eval` cell, `dyn` in a shell command, or
+	/// an extension that invokes a device.
+	Eval,
+}
+
+/// What a tool call reaches: the `kind` of its target, which hooks read.
+#[derive(Clone, Copy, Debug, Default, Eq, IntoStaticStr, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+#[strum(serialize_all = "snake_case")]
+pub enum TargetKind {
+	/// A tool of the roster.
+	#[default]
+	Core,
+	/// A device that code reaches past the roster, an MCP mount included.
+	Device,
+	/// An MCP endpoint, identified by its server and original tool name.
+	Mcp,
+}
+
+/// One tool call to authorize, before it runs.
+#[derive(Clone, Debug)]
+pub struct CallRequest<'a> {
+	/// Who makes the call.
+	pub origin:     CallOrigin,
+	/// The session that owns the call.
+	pub session_id: &'a str,
+	/// The turn the call belongs to.
+	pub turn_id:    &'a str,
+	/// The call's own identity.
+	pub call_id:    &'a str,
+	/// What `identity` is.
+	pub kind:       TargetKind,
+	/// The resolved tool.
+	pub identity:   ToolIdentity,
+	/// The arguments the tool gets.
+	pub args:       JsonValue,
+	/// The exact argument text, when the caller has it.
+	pub raw_args:   Option<&'a str>,
+}
+
+/// The call that may run. Hooks can have changed its tool and arguments.
+#[derive(Clone, Debug)]
+pub struct AuthorizedCall {
+	/// The tool to run.
+	pub identity:  ToolIdentity,
+	/// The arguments to run it with.
+	pub args:      JsonValue,
+	/// Approvals that must be settled before the call runs.
+	pub approvals: Vec<ApprovalSpec>,
+}
+
+/// Why a call must not run.
+#[derive(Clone, Debug)]
+pub enum CallRefusal<D> {
+	/// The caller's own rules (deny list, roster) refuse the call with these
+	/// arguments.
+	Rules {
+		/// The rule's answer.
+		denial: D,
+		/// The arguments it refused.
+		args:   JsonValue,
+	},
+	/// A hook refused the call, or could not judge it.
+	Hook(Str),
+	/// The arguments have no canonical form, so nobody can judge them.
+	Arguments(Str),
+}
+
+/// The caller's own rules for a tool call, such as its deny list and roster.
+///
+/// A trait and not a closure, so that every rule set is a named type that says
+/// what it checks: a caller cannot pass rules that allow everything without
+/// declaring such a type.
+pub trait CallRules<D>: Send + Sync {
+	/// Refuses a call of `tool` with `args`, by its resolved name.
+	fn check(&self, tool: &str, args: &JsonValue) -> Result<(), D>;
+}
+
+/// The canonical arguments of a call whose tool accepts more than one shape.
+/// Rules and hooks judge this form and the tool runs it. It is returned even
+/// when it equals `args`: a hook that matches text depends on the order of the
+/// fields, which equality ignores.
+fn canonical_call_args(
+	identity: &ToolIdentity,
+	origin: CallOrigin,
+	args: &JsonValue,
+) -> Result<Option<JsonValue>, Str> {
+	use omp_tool::task;
+
+	if !task::is_task(identity) {
+		return Ok(None);
+	}
+	let extra = match origin {
+		CallOrigin::Model => task::ExtraChildFields::Refuse,
+		CallOrigin::Eval => task::ExtraChildFields::Keep,
+	};
+	task::canonical_args(args, extra).map(Some).map_err(fault)
+}
+
+/// Renders why a call has no canonical form, once, for whoever made the call.
+fn fault(cause: omp_tool::task::TaskArgsError) -> Str {
+	sf!("{cause}")
+}
+
+/// [`canonicalize_tool_call`] at the gate of `event`.
+fn canonicalize_for(event: HookEventId, payload: &mut JsonValue) -> Result<(), LifecycleHookError> {
+	if event != HookEventId::HookEventToolCall {
+		return Ok(());
+	}
+	canonicalize_tool_call(payload).map_err(|reason| LifecycleHookError::Denied { event, reason })
+}
+
+fn changed_badly(reason: &Str) -> Str {
+	sf!("a hook changed this call into one that cannot be judged: {reason}")
+}
+
+/// Brings a `tool_call` payload that a hook may have changed back to the
+/// canonical arguments of its tool, in every place that states them, so the
+/// next hook judges what would run. The error is the reason to refuse.
+pub fn canonicalize_tool_call(payload: &mut JsonValue) -> Result<(), Str> {
+	let field = |pointer| payload.pointer(pointer).and_then(JsonValue::as_str);
+	// Only a tool of the roster can be `task`, whatever a device is called.
+	if field("/target/kind") == Some(TargetKind::Device.into()) {
+		return Ok(());
+	}
+	let Some(name) = field("/target/name") else {
+		return Ok(());
+	};
+	// `family@n`, as [`LifecycleHooks::authorize_call`] writes it.
+	let family = field("/target/rev")
+		.and_then(|rev| rev.rsplit_once('@'))
+		.map_or("", |(family, _)| family);
+	let identity =
+		ToolIdentity { name: Str::new(name), rev: omp_tool::Rev { family: Str::new(family), n: 0 } };
+	if !omp_tool::task::is_task(&identity) {
+		return Ok(());
+	}
+	let origin = if field("/origin") == Some(<&str>::from(CallOrigin::Eval)) {
+		CallOrigin::Eval
+	} else {
+		CallOrigin::Model
+	};
+	let args = payload.get("args").unwrap_or(&JsonValue::Null);
+	let args = canonical_call_args(&identity, origin, args)
+		.map_err(|reason| changed_badly(&reason))?
+		.unwrap_or_else(|| args.clone());
+	let raw = omp_core::base64::encode(args.to_string().as_bytes()).into_string();
+	for (pointer, value) in [
+		("/raw_args", serde_json::json!({ "$bytes": raw })),
+		("/target/args", args.clone()),
+		("/batch/0/target/args", args.clone()),
+		("/args", args),
+	] {
+		if let Some(place) = payload.pointer_mut(pointer) {
+			*place = value;
+		}
+	}
+	Ok(())
+}
+
+/// Which extension subscriptions have a say in a gate.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ExtensionVoters {
+	/// No extension is asked.
+	Nobody,
+	/// Every subscription whose failure denies ([`OnFailure::Deny`]).
+	Guards,
+	/// Every subscription.
+	Everyone,
+}
+
+impl LifecycleHooks {
+	/// Decides whether one tool call may run. This is the only such decision,
+	/// whoever makes the call: `rules` (deny list and roster) come first, then
+	/// the hooks, then `rules` again when a hook changed the call.
+	///
+	/// A call that `eval` code makes goes to every extension subscription that
+	/// is fail-closed ([`OnFailure::Deny`]); the others judge only the model's
+	/// calls. In-process hosts answer for every origin and read it from the
+	/// payload.
+	pub async fn authorize_call<D>(
+		&self,
+		registry: &Registry,
+		call: CallRequest<'_>,
+		rules: &dyn CallRules<D>,
+	) -> Result<AuthorizedCall, CallRefusal<D>> {
+		let event = HookEventId::HookEventToolCall;
+		let CallRequest { origin, session_id, turn_id, call_id, kind, identity, args, raw_args } =
+			call;
+		let (args, raw_args) = match canonical_call_args(&identity, origin, &args) {
+			Ok(None) => (args, raw_args),
+			// The text that the model sent is not what is judged and runs.
+			Ok(Some(canonical)) => (canonical, None),
+			Err(reason) => {
+				return Err(match rules.check(identity.name.as_str(), &args) {
+					Err(denial) => CallRefusal::Rules { denial, args },
+					Ok(()) => CallRefusal::Arguments(reason),
+				});
+			},
+		};
+		if let Err(denial) = rules.check(identity.name.as_str(), &args) {
+			return Err(CallRefusal::Rules { denial, args });
+		}
+		let extensions = match origin {
+			CallOrigin::Model if self.gate.subscribed(event) => ExtensionVoters::Everyone,
+			CallOrigin::Eval if self.gate.guarded(event) => ExtensionVoters::Guards,
+			CallOrigin::Model | CallOrigin::Eval => ExtensionVoters::Nobody,
+		};
+		if extensions == ExtensionVoters::Nobody && !self.gate.native_subscribed(event) {
+			return Ok(AuthorizedCall { identity, args, approvals: Vec::new() });
+		}
+		let encoded;
+		let raw = if let Some(raw) = raw_args {
+			raw
+		} else {
+			encoded = args.to_string();
+			encoded.as_str()
+		};
+		let mut target = serde_json::json!({
+			"kind": kind,
+			"name": identity.name,
+			"rev": sf!("{}@{}", identity.rev.family, identity.rev.n),
+			"args": args,
+		});
+		if kind == TargetKind::Device {
+			target["family"] = identity.rev.family.as_str().into();
+			target["rev"] = identity.rev.n.to_string().into();
+		}
+		if kind == TargetKind::Mcp {
+			let Some((server, tool)) = identity.name.split_once('/') else {
+				return Err(CallRefusal::Hook(sf!("MCP target has no server and tool")));
+			};
+			target["server"] = server.into();
+			target["tool"] = tool.into();
+		}
+		let payload = serde_json::json!({
+			"call_id": call_id,
+			"invocation_id": call_id,
+			"target": target,
+			"kind": kind,
+			"args": args,
+			"raw_args": { "$bytes": omp_core::base64::encode(raw.as_bytes()).into_string() },
+			"repaired": false,
+			"turn_id": turn_id,
+			"session_id": session_id,
+			"cwd": ".",
+			"origin": origin,
+			"batch": [{ "call_id": call_id, "target": target }],
+			"deadline": JsonValue::Null,
+			"bash": JsonValue::Null,
+		});
+		let hook = |reason| CallRefusal::Hook(Str::new_static(reason));
+		let mut admission = match self.evaluate_with(event, payload, extensions).await {
+			Ok(admission) => admission,
+			Err(LifecycleHookError::Denied { reason, .. }) => return Err(CallRefusal::Hook(reason)),
+			Err(error) => {
+				tracing::warn!(?error, "tool-call lifecycle hook failed");
+				return Err(hook("tool-call lifecycle hook failed"));
+			},
+		};
+		if kind != TargetKind::Core {
+			let mut original = target;
+			let mut effective = admission.payload["target"].clone();
+			for identity in [&mut original, &mut effective] {
+				if let Some(object) = identity.as_object_mut() {
+					object.remove("args");
+				}
+			}
+			if original != effective {
+				return Err(CallRefusal::Hook(sf!(
+					"a hook changed the identity of a device or MCP endpoint"
+				)));
+			}
+		}
+		let Some(name) = admission
+			.payload
+			.pointer("/target/name")
+			.and_then(JsonValue::as_str)
+		else {
+			return Err(hook("tool-call hook removed the target name"));
+		};
+		let renamed = name != identity.name.as_str();
+		let target = if renamed {
+			registry
+				.resolved_identity(name)
+				.ok_or_else(|| hook("tool-call hook selected an unknown target"))?
+		} else {
+			identity
+		};
+		let Some(judged) = admission.payload.get_mut("args").map(JsonValue::take) else {
+			return Err(hook("tool-call hook removed canonical arguments"));
+		};
+		// A hook can also have turned another call into this one.
+		let judged = match canonical_call_args(&target, origin, &judged) {
+			Ok(canonical) => canonical.unwrap_or(judged),
+			Err(reason) => return Err(CallRefusal::Hook(changed_badly(&reason))),
+		};
+		if (renamed || judged != args)
+			&& let Err(denial) = rules.check(target.name.as_str(), &judged)
+		{
+			return Err(CallRefusal::Rules { denial, args: judged });
+		}
+		Ok(AuthorizedCall { identity: target, args: judged, approvals: admission.approvals })
+	}
+
+	/// [`Self::authorize_call`] for a call that code makes and not the model
+	/// ([`CallOrigin::Eval`]). It cannot open a prompt, so an approval that a
+	/// hook asks for is a refusal.
+	pub async fn authorize_nested<D>(
+		&self,
+		registry: &Registry,
+		session_id: &str,
+		kind: TargetKind,
+		identity: ToolIdentity,
+		args: JsonValue,
+		rules: &dyn CallRules<D>,
+	) -> Result<(ToolIdentity, JsonValue), CallRefusal<D>> {
+		let call_id = sf!("nested-{}", omp_core::Ulid::generate());
+		let call = CallRequest {
+			origin: CallOrigin::Eval,
+			session_id,
+			turn_id: "turn",
+			call_id: call_id.as_str(),
+			kind,
+			identity,
+			args,
+			raw_args: None,
+		};
+		let AuthorizedCall { identity, args, approvals } =
+			self.authorize_call(registry, call, rules).await?;
+		let Some(spec) = approvals.first() else {
+			return Ok((identity, args));
+		};
+		// The last evidence of an approval names the hook that asked for it.
+		Err(CallRefusal::Hook(sf!(
+			"a hook asked for an approval, which a nested call cannot open: {}",
+			spec.evidence.last().unwrap_or(&spec.title)
+		)))
+	}
 }
 
 /// Domain gate result retaining each valid responder's authenticated
@@ -937,13 +1294,15 @@ impl LifecycleHooks {
 
 	/// Runs every in-process host subscribed to `event` in attachment order:
 	/// a denial short-circuits, a modification replaces the payload the next
-	/// host (and then the extension procedure) sees.
+	/// host (and then the extension procedure) sees. Also returns whether a
+	/// host changed the payload.
 	async fn native_gate(
 		&self,
 		event: HookEventId,
 		mut payload: JsonValue,
-	) -> Result<(JsonValue, Vec<HookContext>), LifecycleHookError> {
+	) -> Result<(JsonValue, Vec<HookContext>, bool), LifecycleHookError> {
 		let mut context = Vec::new();
+		let mut rewritten = false;
 		for host in self.gate.native_hosts(event) {
 			let reply = host.decide(event, &payload).await;
 			context.extend(reply.context);
@@ -951,52 +1310,130 @@ impl LifecycleHooks {
 				NativeVerdict::Deny(reason) => {
 					return Err(LifecycleHookError::Denied { event, reason });
 				},
-				NativeVerdict::Modify(next) => payload = next,
+				NativeVerdict::Modify(mut next) => {
+					canonicalize_for(event, &mut next)?;
+					rewritten |= next != payload;
+					payload = next;
+				},
 				NativeVerdict::Defer | NativeVerdict::Continue => {},
 			}
 		}
-		Ok((payload, context))
+		Ok((payload, context, rewritten))
 	}
 
 	/// Evaluates a revision-1 JSON lifecycle gate without silently authorizing
 	/// an unresolved approval requirement.
+	///
+	/// In-process hosts answer before the extension procedure. A `tool_call`
+	/// that anything rewrote after a host saw it is judged once more by every
+	/// host, in its final form ([`Self::judge_final_call`]).
 	pub async fn evaluate(
 		&self,
 		event: HookEventId,
 		payload: JsonValue,
 	) -> Result<LifecycleAdmission, LifecycleHookError> {
-		let (payload, context) = if self.gate.native_subscribed(event) {
+		let extensions = if self.gate.subscribed(event) {
+			ExtensionVoters::Everyone
+		} else {
+			ExtensionVoters::Nobody
+		};
+		self.evaluate_with(event, payload, extensions).await
+	}
+
+	/// [`Self::evaluate`], asking only the `extensions` that have a say.
+	async fn evaluate_with(
+		&self,
+		event: HookEventId,
+		payload: JsonValue,
+		extensions: ExtensionVoters,
+	) -> Result<LifecycleAdmission, LifecycleHookError> {
+		let native = self.gate.native_subscribed(event);
+		let (payload, mut context, mut rewritten) = if native {
 			self.native_gate(event, payload).await?
 		} else {
-			(payload, Vec::new())
+			(payload, Vec::new(), false)
 		};
-		if !self.gate.subscribed(event) {
-			return Ok(LifecycleAdmission {
+		let mut admission = if extensions == ExtensionVoters::Nobody {
+			LifecycleAdmission {
 				payload,
 				approvals: Vec::new(),
 				trail: Vec::new(),
-				context,
-			});
+				context: Vec::new(),
+			}
+		} else {
+			let mut admission = self.extension_gate(event, &payload, extensions).await?;
+			if admission.payload != payload {
+				canonicalize_for(event, &mut admission.payload)?;
+			}
+			rewritten |= admission.payload != payload;
+			admission
+		};
+		if native && rewritten && event == HookEventId::HookEventToolCall {
+			self
+				.judge_final_call(&admission.payload, &mut context)
+				.await?;
 		}
-		let encoded = serde_json::to_vec(&payload)
+		admission.context = context;
+		Ok(admission)
+	}
+
+	/// Asks every in-process host about the call that will run. A host may
+	/// refuse it but not change it again, so each host is asked at most twice
+	/// per call.
+	async fn judge_final_call(
+		&self,
+		payload: &JsonValue,
+		context: &mut Vec<HookContext>,
+	) -> Result<(), LifecycleHookError> {
+		let event = HookEventId::HookEventToolCall;
+		for host in self.gate.native_hosts(event) {
+			let reply = host.decide(event, payload).await;
+			context.extend(reply.context);
+			match reply.verdict {
+				NativeVerdict::Deny(reason) => {
+					return Err(LifecycleHookError::Denied { event, reason });
+				},
+				NativeVerdict::Modify(mut next) => {
+					canonicalize_for(event, &mut next)?;
+					if next != *payload {
+						return Err(LifecycleHookError::Denied {
+							event,
+							reason: Str::new_static(
+								"hooks kept rewriting this call, so no hook could judge the call that \
+								 would run",
+							),
+						});
+					}
+				},
+				NativeVerdict::Defer | NativeVerdict::Continue => {},
+			}
+		}
+		Ok(())
+	}
+
+	/// Runs the extension hosts' procedure over `payload`.
+	async fn extension_gate(
+		&self,
+		event: HookEventId,
+		payload: &JsonValue,
+		voters: ExtensionVoters,
+	) -> Result<LifecycleAdmission, LifecycleHookError> {
+		let encoded = serde_json::to_vec(payload)
 			.map_err(|source| LifecycleHookError::MalformedPayload { event, source })?;
-		match self
+		let (effective, approvals, trail) = match self
 			.gate
-			.gate(event, GateEvent::new(Str::default(), Bytes::from(encoded)))
+			.decide(event, GateEvent::new(Str::default(), Bytes::from(encoded)), voters)
 			.await
 		{
-			GateOutcome::Allow { event: effective, trail } => {
-				let payload = serde_json::from_slice(&effective.effective_args)
-					.map_err(|source| LifecycleHookError::MalformedTransform { event, source })?;
-				Ok(LifecycleAdmission { payload, approvals: Vec::new(), trail, context })
+			GateOutcome::Allow { event: effective, trail } => (effective, Vec::new(), trail),
+			GateOutcome::Deny { reason, .. } => {
+				return Err(LifecycleHookError::Denied { event, reason });
 			},
-			GateOutcome::Deny { reason, .. } => Err(LifecycleHookError::Denied { event, reason }),
-			GateOutcome::Approval { event: effective, specs, trail } => {
-				let payload = serde_json::from_slice(&effective.effective_args)
-					.map_err(|source| LifecycleHookError::MalformedTransform { event, source })?;
-				Ok(LifecycleAdmission { payload, approvals: specs, trail, context })
-			},
-		}
+			GateOutcome::Approval { event: effective, specs, trail } => (effective, specs, trail),
+		};
+		let payload = serde_json::from_slice(&effective.effective_args)
+			.map_err(|source| LifecycleHookError::MalformedTransform { event, source })?;
+		Ok(LifecycleAdmission { payload, approvals, trail, context: Vec::new() })
 	}
 
 	/// [`Self::evaluate`] for a caller with no durable approval owner: an
@@ -1205,6 +1642,24 @@ impl Drop for PendingGuard<'_> {
 	}
 }
 
+/// One guard that nothing can answer for: every operation it covers is refused
+/// with `refusal`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ClosedGuard {
+	/// The event the guard decides about.
+	pub event:   HookEventId,
+	/// Why, and what the user can do. It names the extension and the hook.
+	pub refusal: Str,
+}
+
+/// The masks before [`ClosedGuard`]s are added, and those guards by owner.
+#[derive(Default)]
+struct GuardTable {
+	mask:        [u64; MASK_WORDS],
+	fail_closed: [u64; MASK_WORDS],
+	closed:      BTreeMap<Str, Box<[ClosedGuard]>>,
+}
+
 /// Core-owned subscription bitmap, dispatch queue, and pending reply table.
 ///
 /// Unsubscribed emission performs only one relaxed load, one bit-and, and a
@@ -1212,6 +1667,7 @@ impl Drop for PendingGuard<'_> {
 pub struct HookGate {
 	mask:              [AtomicU64; MASK_WORDS],
 	fail_closed:       [AtomicU64; MASK_WORDS],
+	guards:            Mutex<GuardTable>,
 	dispatch:          flume::Sender<HookDispatch>,
 	pending:           Mutex<omp_core::SparseMap<u64, Pending>>,
 	next_id:           AtomicU64,
@@ -1267,6 +1723,7 @@ impl HookGate {
 			Self {
 				mask: [const { AtomicU64::new(0) }; MASK_WORDS],
 				fail_closed: [const { AtomicU64::new(0) }; MASK_WORDS],
+				guards: Mutex::new(GuardTable::default()),
 				dispatch,
 				pending: Mutex::new(omp_core::SparseMap::new()),
 				next_id: AtomicU64::new(1),
@@ -1313,12 +1770,62 @@ impl HookGate {
 	}
 
 	/// Publishes the complete subscription and fail-closed bitmaps for a
-	/// delegated gate.
+	/// delegated gate. `fail_closed` holds the events that a subscription
+	/// outside [`HookPhase::Observe`] answers with [`OnFailure::Deny`]: an
+	/// observer decides nothing.
 	pub fn replace_masks(&self, mask: u128, fail_closed: u128) {
-		self.mask[0].store(mask as u64, Ordering::Release);
-		self.mask[1].store((mask >> 64) as u64, Ordering::Release);
-		self.fail_closed[0].store(fail_closed as u64, Ordering::Release);
-		self.fail_closed[1].store((fail_closed >> 64) as u64, Ordering::Release);
+		let mut guards = self.guards.lock();
+		guards.mask = [mask as u64, (mask >> 64) as u64];
+		guards.fail_closed = [fail_closed as u64, (fail_closed >> 64) as u64];
+		self.publish_masks(&guards);
+	}
+
+	/// Publishes what is subscribed plus every closed guard. The caller holds
+	/// the table, so two changes cannot publish out of order.
+	fn publish_masks(&self, guards: &GuardTable) {
+		let mut closed = [0_u64; MASK_WORDS];
+		for guard in guards.closed.values().flatten() {
+			let (word, bit) = event_position(guard.event);
+			closed[word] |= bit;
+		}
+		for (word, closed) in closed.into_iter().enumerate() {
+			self.mask[word].store(guards.mask[word] | closed, Ordering::Release);
+			self.fail_closed[word].store(guards.fail_closed[word] | closed, Ordering::Release);
+		}
+	}
+
+	/// Refuses every operation that `guards` cover, for every caller, until
+	/// [`Self::open_guards`]. Replaces what `owner` closed before.
+	///
+	/// This is the fail-closed stub of an extension that cannot answer
+	/// (`docs/py/05-hooks.md` §3.13). No extension reaches it: the CONTROL
+	/// protocol has no operation that opens a guard.
+	pub fn close_guards(&self, owner: Str, guards: Box<[ClosedGuard]>) {
+		let mut table = self.guards.lock();
+		table.closed.insert(owner, guards);
+		self.publish_masks(&table);
+	}
+
+	/// Lifts what `owner` closed: its hooks answer again.
+	pub fn open_guards(&self, owner: &str) {
+		let mut table = self.guards.lock();
+		table.closed.remove(owner);
+		self.publish_masks(&table);
+	}
+
+	/// The refusal of the first closed guard of `event`.
+	pub fn closed_guard(&self, event: HookEventId) -> Option<Str> {
+		if !self.guarded(event) {
+			return None;
+		}
+		self
+			.guards
+			.lock()
+			.closed
+			.values()
+			.flatten()
+			.find(|guard| guard.event == event)
+			.map(|guard| guard.refusal.clone())
 	}
 
 	/// Replaces one host's subscriptions and publishes their event bits.
@@ -1344,13 +1851,18 @@ impl HookGate {
 		registered.retain(|value| value.host.as_str() != host);
 		registered.extend(subscriptions);
 		let mut mask = [0_u64; MASK_WORDS];
+		let mut guards = [0_u64; MASK_WORDS];
 		for subscription in registered.iter() {
 			let (word, bit) = event_position(subscription.event);
 			mask[word] |= bit;
+			if subscription.phase != HookPhase::Observe && subscription.on_failure == OnFailure::Deny {
+				guards[word] |= bit;
+			}
 		}
-		for (word, value) in self.mask.iter().zip(mask) {
-			word.store(value, Ordering::Release);
-		}
+		let mut table = self.guards.lock();
+		table.mask = mask;
+		table.fail_closed = guards;
+		self.publish_masks(&table);
 		Ok(())
 	}
 
@@ -1406,6 +1918,13 @@ impl HookGate {
 		self.mask[word].load(Ordering::Relaxed) & bit != 0
 	}
 
+	/// Whether a fail-closed subscription decides about `event`.
+	#[inline]
+	pub fn guarded(&self, event: HookEventId) -> bool {
+		let (word, bit) = event_position(event);
+		self.fail_closed[word].load(Ordering::Relaxed) & bit != 0
+	}
+
 	/// Emits an observation without waiting; a full queue is accounted and
 	/// dropped.
 	pub fn notify<E: HookEvent>(&self, event: &E) {
@@ -1425,6 +1944,7 @@ impl HookGate {
 			phase: HookPhase::Observe,
 			subscriptions: self.selected(event, HookPhase::Observe, "", ""),
 			payload,
+			callers: crate::Callers::default(),
 		};
 		if self.dispatch.try_send(dispatch).is_err() {
 			self.dropped_notifies.fetch_add(1, Ordering::Relaxed);
@@ -1456,7 +1976,23 @@ impl HookGate {
 	}
 
 	/// Runs the phase-ordered decision procedure without boxing its future.
-	pub async fn gate(&self, event_id: HookEventId, mut event: GateEvent) -> GateOutcome {
+	pub async fn gate(&self, event_id: HookEventId, event: GateEvent) -> GateOutcome {
+		self
+			.decide(event_id, event, ExtensionVoters::Everyone)
+			.await
+	}
+
+	/// [`Self::gate`] among `voters`. The composer of a delegated gate selects
+	/// them itself, by the call origin in the payload.
+	async fn decide(
+		&self,
+		event_id: HookEventId,
+		mut event: GateEvent,
+		voters: ExtensionVoters,
+	) -> GateOutcome {
+		if let Some(reason) = self.closed_guard(event_id) {
+			return GateOutcome::Deny { event, reason, policy: None, trail: Vec::new() };
+		}
 		if self.delegated {
 			return self.gate_delegated(event_id, event).await;
 		}
@@ -1465,7 +2001,7 @@ impl HookGate {
 		for phase in
 			[HookPhase::Precheck, HookPhase::Transform, HookPhase::Review, HookPhase::Approval]
 		{
-			let replies = self.dispatch_phase(event_id, &event, phase).await;
+			let replies = self.dispatch_phase(event_id, &event, phase, voters).await;
 			for (subscription, decision) in replies {
 				if decision.arm().is_none_or(|arm| !arm.is_legal_in(phase)) {
 					return GateOutcome::Deny {
@@ -1543,6 +2079,7 @@ impl HookGate {
 			phase: HookPhase::Review,
 			subscriptions: Vec::new(),
 			payload: payload.freeze(),
+			callers: crate::Callers::current(),
 		};
 		if self.dispatch.send_async(dispatch).await.is_err() {
 			return self.delegated_failure(event_id, event, "required hook host unavailable");
@@ -1658,6 +2195,7 @@ impl HookGate {
 					phase,
 					subscriptions: vec![subscription.clone()],
 					payload: payload.clone(),
+					callers: crate::Callers::current(),
 				};
 				if self.dispatch.send_async(dispatch).await.is_err() {
 					continue;
@@ -1688,6 +2226,7 @@ impl HookGate {
 		event_id: HookEventId,
 		event: &GateEvent,
 		phase: HookPhase,
+		voters: ExtensionVoters,
 	) -> Vec<(Subscription, GateDecision)> {
 		let mut selected = self.selected(
 			event_id,
@@ -1695,6 +2234,9 @@ impl HookGate {
 			event.effective_target.as_str(),
 			event.effective_target.as_str(),
 		);
+		if voters != ExtensionVoters::Everyone {
+			selected.retain(|subscription| subscription.on_failure == OnFailure::Deny);
+		}
 		if phase == HookPhase::Transform {
 			selected.sort_by_key(|subscription| {
 				(subscription.order, subscription.host.clone(), subscription.id)
@@ -1715,6 +2257,7 @@ impl HookGate {
 				phase,
 				subscriptions: vec![subscription.clone()],
 				payload: payload.freeze(),
+				callers: crate::Callers::current(),
 			};
 			if self.dispatch.send_async(dispatch).await.is_err() {
 				if subscription.on_failure == OnFailure::Deny {
@@ -2068,6 +2611,205 @@ mod tests {
 		assert_eq!(outcome.contributions.len(), 1);
 	}
 
+	/// One decision for every origin: the caller's rules, the hooks, then the
+	/// rules again on what a hook made of the call. Extension hosts are asked
+	/// about the model's calls only.
+	#[tokio::test]
+	async fn a_nested_call_passes_the_rules_and_the_in_process_hosts() {
+		let (gate, receiver) = HookGate::channel();
+		gate
+			.subscribe("test", [subscription(HookPhase::Transform, 1)])
+			.unwrap();
+		let host = Arc::new(JudgingHost {
+			judge: |payload: &serde_json::Value, _| {
+				assert_eq!(payload["origin"], "eval");
+				if payload["args"]["command"] == "ls" {
+					let mut payload = payload.clone();
+					payload["args"]["command"] = "rewritten".into();
+					return super::NativeVerdict::Modify(payload);
+				}
+				super::NativeVerdict::Defer
+			},
+			asked: std::sync::atomic::AtomicUsize::new(0),
+		});
+		gate.attach_native(host, &[HookEventId::HookEventToolCall]);
+		let hooks = LifecycleHooks::new(Arc::new(gate));
+		let registry = omp_tool::Registry::new();
+		struct RefusedCommand(Option<&'static str>);
+		impl super::CallRules<()> for RefusedCommand {
+			fn check(&self, _: &str, args: &serde_json::Value) -> Result<(), ()> {
+				match self.0 {
+					Some(refused) if args["command"] == refused => Err(()),
+					_ => Ok(()),
+				}
+			}
+		}
+		for refused in [None, Some("ls"), Some("rewritten")] {
+			let decision = hooks
+				.authorize_call(
+					&registry,
+					super::CallRequest {
+						origin:     super::CallOrigin::Eval,
+						session_id: "s",
+						turn_id:    "t",
+						call_id:    "c",
+						kind:       super::TargetKind::Core,
+						identity:   omp_tool::ToolIdentity {
+							name: sf!("bash"),
+							rev:  omp_tool::Rev { family: Str::default(), n: 1 },
+						},
+						args:       serde_json::json!({"command": "ls"}),
+						raw_args:   None,
+					},
+					&RefusedCommand(refused),
+				)
+				.await;
+			match (refused, decision) {
+				(None, Ok(call)) => assert_eq!(call.args["command"], "rewritten"),
+				(Some(command), Err(super::CallRefusal::Rules { args, .. })) => {
+					assert_eq!(args["command"], command);
+				},
+				other => panic!("{other:?}"),
+			}
+		}
+		assert!(receiver.is_empty(), "a fail-open extension was asked about a nested call");
+	}
+
+	/// A nested call goes to every subscription that is fail-closed and to no
+	/// other; without one, no extension host is asked at all.
+	#[tokio::test]
+	async fn a_nested_call_asks_only_the_fail_closed_subscriptions() {
+		struct Unrestricted;
+		impl super::CallRules<()> for Unrestricted {
+			fn check(&self, _: &str, _: &serde_json::Value) -> Result<(), ()> {
+				Ok(())
+			}
+		}
+		let advisory = subscription(HookPhase::Review, 1);
+		let mut guard = subscription(HookPhase::Review, 2);
+		guard.on_failure = OnFailure::Deny;
+		let mut observer = subscription(HookPhase::Observe, 3);
+		observer.on_failure = OnFailure::Deny;
+		let registry = omp_tool::Registry::new();
+		for (origin, guarded, expected) in [
+			(super::CallOrigin::Eval, false, vec![]),
+			(super::CallOrigin::Eval, true, vec![2]),
+			(super::CallOrigin::Model, true, vec![1, 2]),
+		] {
+			let (gate, receiver) = HookGate::channel();
+			let gate = Arc::new(gate);
+			let mut subscriptions = vec![advisory.clone(), observer.clone()];
+			if guarded {
+				subscriptions.push(guard.clone());
+			}
+			gate.subscribe("test", subscriptions).unwrap();
+			let asked = Arc::new(parking_lot::Mutex::new(Vec::new()));
+			let host = tokio::spawn({
+				let (gate, asked) = (Arc::clone(&gate), Arc::clone(&asked));
+				async move {
+					while let Ok(dispatch) = receiver.recv_async().await {
+						let id = dispatch.subscriptions[0].id;
+						asked.lock().push(id);
+						let decision = if id == 2 {
+							GateDecision::Deny(sf!("no"))
+						} else {
+							GateDecision::Defer
+						};
+						gate
+							.answer(dispatch.dispatch_id, vec![(id, decision)])
+							.unwrap();
+					}
+				}
+			});
+			let decision = LifecycleHooks::new(gate)
+				.authorize_call(
+					&registry,
+					super::CallRequest {
+						origin,
+						session_id: "s",
+						turn_id: "t",
+						call_id: "c",
+						kind: super::TargetKind::Core,
+						identity: omp_tool::ToolIdentity {
+							name: sf!("bash"),
+							rev:  omp_tool::Rev { family: Str::default(), n: 1 },
+						},
+						args: serde_json::json!({}),
+						raw_args: None,
+					},
+					&Unrestricted,
+				)
+				.await;
+			host.abort();
+			assert_eq!(decision.is_err(), guarded, "{origin:?}: {decision:?}");
+			assert_eq!(*asked.lock(), expected, "{origin:?}");
+		}
+	}
+
+	/// A closed guard refuses its event for every caller and asks no host, and
+	/// leaves every other event alone. A later subscription does not open it.
+	#[tokio::test]
+	async fn a_closed_guard_refuses_model_calls_and_nested_calls() {
+		struct Unrestricted;
+		impl super::CallRules<()> for Unrestricted {
+			fn check(&self, _: &str, _: &serde_json::Value) -> Result<(), ()> {
+				Ok(())
+			}
+		}
+		let (gate, receiver) = HookGate::channel();
+		let gate = Arc::new(gate);
+		let hooks = LifecycleHooks::new(Arc::clone(&gate));
+		let registry = omp_tool::Registry::new();
+		let decide = async |origin| {
+			hooks
+				.authorize_call(
+					&registry,
+					super::CallRequest {
+						origin,
+						session_id: "s",
+						turn_id: "t",
+						call_id: "c",
+						kind: super::TargetKind::Core,
+						identity: omp_tool::ToolIdentity {
+							name: sf!("bash"),
+							rev:  omp_tool::Rev { family: Str::default(), n: 1 },
+						},
+						args: serde_json::json!({}),
+						raw_args: None,
+					},
+					&Unrestricted,
+				)
+				.await
+		};
+		let origins = [super::CallOrigin::Model, super::CallOrigin::Eval];
+		for origin in origins {
+			assert!(decide(origin).await.is_ok(), "control: nothing guards {origin:?}");
+		}
+		gate.close_guards(
+			sf!("acme"),
+			Box::new([super::ClosedGuard {
+				event:   HookEventId::HookEventToolCall,
+				refusal: sf!("acme is down"),
+			}]),
+		);
+		gate.replace_masks(0, 0);
+		gate.subscribe("test", []).unwrap();
+		for origin in origins {
+			match decide(origin).await {
+				Err(super::CallRefusal::Hook(reason)) => assert_eq!(reason, "acme is down"),
+				other => panic!("{origin:?}: {other:?}"),
+			}
+		}
+		assert!(!gate.subscribed(HookEventId::HookEventSubagentSpawn));
+		gate.open_guards("another");
+		assert!(decide(super::CallOrigin::Eval).await.is_err(), "only its owner opens a guard");
+		gate.open_guards("acme");
+		for origin in origins {
+			assert!(decide(origin).await.is_ok(), "{origin:?} after the guard is back");
+		}
+		assert!(receiver.is_empty(), "a closed guard asked a host");
+	}
+
 	/// A scripted in-process host recording what it saw.
 	struct ScriptedHost {
 		reply:    super::NativeReply,
@@ -2125,6 +2867,106 @@ mod tests {
 		));
 		assert_eq!(host.seen.lock().len(), 1);
 		assert!(receiver.try_recv().is_err(), "no extension dispatch after a native denial");
+	}
+
+	/// An in-process host answering through `judge`, counting its calls.
+	struct JudgingHost<F> {
+		judge: F,
+		asked: std::sync::atomic::AtomicUsize,
+	}
+
+	impl<F> super::NativeHookHost for JudgingHost<F>
+	where
+		F: Fn(&serde_json::Value, usize) -> super::NativeVerdict + Send + Sync + 'static,
+	{
+		fn decide<'a>(
+			&'a self,
+			_: HookEventId,
+			payload: &'a serde_json::Value,
+		) -> crate::director::BoxFut<'a, super::NativeReply> {
+			let asked = self
+				.asked
+				.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+			let verdict = (self.judge)(payload, asked);
+			Box::pin(std::future::ready(super::NativeReply { verdict, context: context("judged") }))
+		}
+	}
+
+	fn call(command: &str) -> serde_json::Value {
+		serde_json::json!({"target": {"name": "bash"}, "args": {"command": command}})
+	}
+
+	/// Runs the `tool_call` gate over `call("ls")` with a host answering through
+	/// `judge` and an extension transform that makes it `call(rewrite)`; returns
+	/// the outcome and how often the host was asked.
+	async fn judged(
+		judge: impl Fn(&serde_json::Value, usize) -> super::NativeVerdict + Send + Sync + 'static,
+		rewrite: &str,
+	) -> (Result<super::LifecycleAdmission, LifecycleHookError>, usize) {
+		let (gate, receiver) = HookGate::channel();
+		gate
+			.subscribe("test", [subscription(HookPhase::Transform, 1)])
+			.unwrap();
+		let host = Arc::new(JudgingHost { judge, asked: std::sync::atomic::AtomicUsize::new(0) });
+		gate.attach_native(host.clone(), &[HookEventId::HookEventToolCall]);
+		let gate = Arc::new(gate);
+		let hooks = LifecycleHooks::new(Arc::clone(&gate));
+		let extension = async {
+			let dispatch = receiver.recv_async().await.unwrap();
+			let patch = HookPatch {
+				target: None,
+				args:   Some(Bytes::from(serde_json::to_vec(&call(rewrite)).unwrap())),
+			};
+			gate
+				.answer(dispatch.dispatch_id, vec![(1, GateDecision::Modify(patch))])
+				.unwrap();
+		};
+		let (outcome, ()) =
+			tokio::join!(hooks.evaluate(HookEventId::HookEventToolCall, call("ls")), extension);
+		(outcome, host.asked.load(std::sync::atomic::Ordering::Relaxed))
+	}
+
+	/// In-process hosts answer first, so an extension can rewrite the call they
+	/// allowed. They judge the call that will run.
+	#[tokio::test]
+	async fn in_process_hosts_judge_the_call_an_extension_rewrote() {
+		let guard = |payload: &serde_json::Value, _| {
+			if payload["args"]["command"] == "rm" {
+				super::NativeVerdict::Deny(sf!("guarded"))
+			} else {
+				super::NativeVerdict::Defer
+			}
+		};
+		let (outcome, asked) = judged(guard, "rm").await;
+		assert!(
+			matches!(outcome, Err(LifecycleHookError::Denied { ref reason, .. }) if reason == "guarded"),
+			"{outcome:?}"
+		);
+		assert_eq!(asked, 2);
+
+		let (outcome, asked) = judged(guard, "pwd").await;
+		let admission = outcome.expect("a harmless rewrite runs");
+		assert_eq!(admission.payload, call("pwd"));
+		assert_eq!((asked, admission.context.len()), (2, 2), "both judgements keep their context");
+
+		let (outcome, asked) = judged(guard, "ls").await;
+		outcome.expect("unchanged");
+		assert_eq!(asked, 1, "an unchanged call is judged once");
+	}
+
+	/// The second judgement decides; it may not rewrite again.
+	#[tokio::test]
+	async fn a_host_that_keeps_rewriting_the_call_is_refused() {
+		let restless = |_: &serde_json::Value, asked| {
+			super::NativeVerdict::Modify(call(&format!("echo {asked}")))
+		};
+		let (outcome, asked) = judged(restless, "pwd").await;
+		assert!(matches!(outcome, Err(LifecycleHookError::Denied { .. })), "{outcome:?}");
+		assert_eq!(asked, 2);
+
+		let settled = |_: &serde_json::Value, _| super::NativeVerdict::Modify(call("safe"));
+		let (outcome, _) = judged(settled, "safe").await;
+		assert_eq!(outcome.expect("a stable rewrite runs").payload, call("safe"));
 	}
 
 	#[tokio::test]

@@ -697,6 +697,8 @@ fn advisor_request(update: Str, earlier: &[Note]) -> ChatRequest {
 		reasoning:         Setting::Unset,
 		verbosity:         Setting::Unset,
 		cache_retention:   Setting::Unset,
+		cache_limit:       Default::default(),
+		cache_scope:       Default::default(),
 		service_tier:      Setting::Unset,
 		sampling:          omp_ai::Sampling::default(),
 		max_output_tokens: None,
@@ -790,7 +792,7 @@ fn advisor_receipt(completion: &Completion) -> Option<TurnReceipt> {
 	let millis =
 		|duration: std::time::Duration| u64::try_from(duration.as_millis()).unwrap_or(u64::MAX);
 	let usage = completion.usage;
-	Some(TurnReceipt {
+	let facts = TurnReceipt {
 		tokens_in:                   usage.input_tokens,
 		tokens_out:                  usage.output_tokens,
 		cost_nano_usd:               completion
@@ -803,6 +805,10 @@ fn advisor_receipt(completion: &Completion) -> Option<TurnReceipt> {
 			.unwrap_or(u64::MAX),
 		cache_read:                  usage.cache_read_tokens,
 		cache_write:                 usage.cache_write_tokens,
+		cache_write_1h:              usage.cache_write_1h_tokens,
+		cache_state:                 None,
+		cache_key_sent:              false,
+		cache_omissions:             Vec::new(),
 		ttft_ms:                     completion.receipt.timings.first_frame.map(millis),
 		duration_ms:                 Some(millis(completion.receipt.timings.total)),
 		premium_requests_millionths: usage.premium_requests_millionths,
@@ -817,7 +823,8 @@ fn advisor_receipt(completion: &Completion) -> Option<TurnReceipt> {
 			.iter()
 			.map(crate::loop_::journal_recovery)
 			.collect(),
-	})
+	};
+	Some(crate::loop_::cache_telemetry(facts, &completion.receipt))
 }
 
 /// Renders a watched update with role labels (consecutive same-role messages

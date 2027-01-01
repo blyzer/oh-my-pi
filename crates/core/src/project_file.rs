@@ -22,6 +22,8 @@ use std::{
 
 use strum::{Display, IntoStaticStr};
 
+use crate::process_files::{is_process_file, names_process};
+
 /// Where a file's canonical path may resolve to.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Containment<'a> {
@@ -50,6 +52,11 @@ pub enum Refusal {
 	/// A write target that is a symbolic link.
 	#[strum(to_string = "refused: symbolic link")]
 	Symlink,
+	/// A file procfs keeps for a process.
+	#[strum(
+		to_string = "refused: belongs to a running process and can expose its memory or environment"
+	)]
+	ProcessFile,
 }
 
 /// A project file could not be read or written under the reader's rules.
@@ -140,7 +147,8 @@ fn open_regular(path: &Path) -> io::Result<File> {
 /// # Errors
 ///
 /// [`ProjectFileError::Refused`] when the canonical target escapes
-/// `containment`, is not a regular file, or is larger than `limit`;
+/// `containment`, is not a regular file, belongs to a process in procfs, or is
+/// larger than `limit`;
 /// [`ProjectFileError::Io`] for any other filesystem failure.
 pub fn read_bytes(
 	path: &Path,
@@ -157,11 +165,17 @@ pub fn read_bytes(
 	{
 		return Err(refuse(path, Refusal::OutsideRoot));
 	}
+	if names_process(&canonical) {
+		return Err(refuse(path, Refusal::ProcessFile));
+	}
 	let kind = fs::symlink_metadata(&canonical).map_err(|source| io_error(path, source))?;
 	if !kind.is_file() {
 		return Err(refuse(path, Refusal::NotRegular));
 	}
 	let mut file = open_regular(&canonical).map_err(|source| io_error(path, source))?;
+	if is_process_file(&file) {
+		return Err(refuse(path, Refusal::ProcessFile));
+	}
 	let metadata = file.metadata().map_err(|source| io_error(path, source))?;
 	if !metadata.is_file() {
 		return Err(refuse(path, Refusal::NotRegular));
@@ -237,6 +251,20 @@ mod tests {
 			.expect_err("file must be refused")
 			.refusal()
 			.expect("refusal, not an I/O failure")
+	}
+
+	#[cfg(target_os = "linux")]
+	#[test]
+	fn process_files_are_refused_even_for_the_user() {
+		let dir = tempfile::tempdir().unwrap();
+		let link = dir.path().join("rules.md");
+		symlink("/proc/self/environ", &link).unwrap();
+		for path in [link.as_path(), Path::new("/proc/self/environ")] {
+			let read = read_bytes(path, Containment::Unconfined, 1 << 20).map(|_| None);
+			assert_eq!(refusal(read), Refusal::ProcessFile);
+		}
+		let shared = read_text(Path::new("/proc/version"), Containment::Unconfined, 4096).unwrap();
+		assert!(shared.is_some_and(|text| text.starts_with("Linux")));
 	}
 
 	#[test]

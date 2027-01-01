@@ -29,8 +29,8 @@ use strum::{Display, EnumString, IntoStaticStr};
 use crate::{
 	Capability, CapabilitySet, EnvironmentPolicy, EnvironmentSource, SandboxError, SpecViolation,
 	paths::{
-		absolute_lexical, canonicalize_deny, canonicalize_existing, insert_path, os_string_bytes,
-		path_under_any, temp_roots,
+		absolute_lexical, canonicalize_approved, canonicalize_deny, canonicalize_existing,
+		insert_path, links_on_the_way, os_string_bytes, path_under_any, temp_roots,
 	},
 };
 
@@ -55,6 +55,22 @@ pub enum NetworkMode {
 	#[serde(rename = "disable")]
 	Disabled,
 	/// Permit network access inherited from the host.
+	///
+	/// An open network does not open the process boundary. Bubblewrap and
+	/// Landlock still install their seccomp filter, which refuses these calls
+	/// with `EPERM`, also between processes inside the sandbox:
+	///
+	/// - tracing: `ptrace`, so debuggers and `strace` do not work;
+	/// - memory access: `process_vm_readv` and `process_vm_writev`;
+	/// - taking a descriptor from another process: `pidfd_getfd`;
+	/// - `pidfd_send_signal`;
+	/// - `io_uring_setup`, `io_uring_enter`, and `io_uring_register`.
+	///
+	/// Under Bubblewrap `kill`, `tkill`, `tgkill`, `rt_sigqueueinfo`, and
+	/// `rt_tgsigqueueinfo` work: `timeout` and job control need them, and the
+	/// private process namespace holds no host process to signal. Landlock has
+	/// no such namespace, so it refuses them too, even to a command's own
+	/// children.
 	#[strum(serialize = "enable")]
 	#[serde(rename = "enable")]
 	Enabled,
@@ -187,6 +203,11 @@ pub struct SandboxSpec {
 	pub(crate) write:          WriteMode,
 	pub(crate) readable:       Vec<PathBuf>,
 	pub(crate) read_deny:      Vec<PathBuf>,
+	/// The links on the way to a read-denied path, as the rule spells it. The
+	/// rule is found again only while they stand.
+	pub(crate) denied_links:   Vec<PathBuf>,
+	/// Denied paths and links that nobody asked for by name.
+	pub(crate) default_denies: Vec<PathBuf>,
 	pub(crate) read_override:  Vec<PathBuf>,
 	pub(crate) writable:       Vec<PathBuf>,
 	pub(crate) write_deny:     Vec<PathBuf>,
@@ -197,6 +218,8 @@ pub struct SandboxSpec {
 	pub(crate) allow_temp:     bool,
 	pub(crate) supervised:     bool,
 	pub(crate) no_exec:        bool,
+	pub(crate) proc_isolate:   bool,
+	pub(crate) tty_detach:     bool,
 	pub(crate) mach_services:  Vec<Str>,
 	pub(crate) resources:      ResourceLimits,
 	pub(crate) degradation:    DegradationPolicy,
@@ -216,6 +239,8 @@ impl SandboxSpec {
 			write:          WriteMode::Deny,
 			readable:       Vec::new(),
 			read_deny:      Vec::new(),
+			denied_links:   Vec::new(),
+			default_denies: Vec::new(),
 			read_override:  Vec::new(),
 			writable:       Vec::new(),
 			write_deny:     Vec::new(),
@@ -226,6 +251,8 @@ impl SandboxSpec {
 			allow_temp:     false,
 			supervised:     true,
 			no_exec:        false,
+			proc_isolate:   false,
+			tty_detach:     false,
 			mach_services:  Vec::new(),
 			resources:      ResourceLimits::default(),
 			degradation:    DegradationPolicy::Reject,
@@ -329,15 +356,37 @@ impl SandboxSpec {
 	/// existing ancestor.
 	pub fn deny_read(&mut self, path: impl AsRef<Path>) -> Result<&mut Self, SandboxError> {
 		insert_path(&mut self.read_deny, canonicalize_deny(path.as_ref())?);
+		for link in links_on_the_way(path.as_ref()) {
+			insert_path(&mut self.denied_links, link);
+		}
+		Ok(self)
+	}
+
+	/// Says that the denial of `path` is one of omp's own and not a choice of
+	/// the user. It protects as much, but a command is not kept from making user
+	/// namespaces because of it.
+	///
+	/// # Errors
+	///
+	/// When `path` has no absolute spelling.
+	pub fn default_deny(&mut self, path: impl AsRef<Path>) -> Result<&mut Self, SandboxError> {
+		insert_path(&mut self.default_denies, canonicalize_deny(path.as_ref())?);
+		for link in links_on_the_way(path.as_ref()) {
+			insert_path(&mut self.default_denies, link);
+		}
 		Ok(self)
 	}
 
 	/// Reopens one existing nested scope after ordinary read denials.
+	///
+	/// # Errors
+	///
+	/// When `path` does not exist or leads through a link.
 	pub fn allow_read_override(
 		&mut self,
 		path: impl AsRef<Path>,
 	) -> Result<&mut Self, SandboxError> {
-		insert_path(&mut self.read_override, canonicalize_existing(path.as_ref())?);
+		insert_path(&mut self.read_override, canonicalize_approved(path.as_ref())?);
 		Ok(self)
 	}
 
@@ -347,12 +396,29 @@ impl SandboxSpec {
 		Ok(self)
 	}
 
+	/// [`Self::allow_write`] for an approved path.
+	///
+	/// # Errors
+	///
+	/// When `path` does not exist or leads through a link.
+	pub fn allow_approved_write(
+		&mut self,
+		path: impl AsRef<Path>,
+	) -> Result<&mut Self, SandboxError> {
+		insert_path(&mut self.writable, canonicalize_approved(path.as_ref())?);
+		Ok(self)
+	}
+
 	/// Reopens one existing nested scope after ordinary write denials.
+	///
+	/// # Errors
+	///
+	/// When `path` does not exist or leads through a link.
 	pub fn allow_write_override(
 		&mut self,
 		path: impl AsRef<Path>,
 	) -> Result<&mut Self, SandboxError> {
-		insert_path(&mut self.write_override, canonicalize_existing(path.as_ref())?);
+		insert_path(&mut self.write_override, canonicalize_approved(path.as_ref())?);
 		Ok(self)
 	}
 
@@ -415,6 +481,37 @@ impl SandboxSpec {
 	/// Requests that the initial command may not execute a replacement image.
 	pub const fn set_no_exec(&mut self, no_exec: bool) -> &mut Self {
 		self.no_exec = no_exec;
+		self
+	}
+
+	/// Requires that the sandboxed tree cannot trace, signal, or read the
+	/// memory of a host process.
+	///
+	/// Bubblewrap does not claim this when a granted path puts the host's
+	/// `/proc` or `/dev` back: either one, an ancestor, or a path below.
+	///
+	/// Never requested by default. A backend that lacks
+	/// [`Capability::ProcIsolate`] rejects the specification, or records a
+	/// caveat where the specification permits one.
+	pub const fn require_process_isolation(&mut self) -> &mut Self {
+		self.proc_isolate = true;
+		self
+	}
+
+	/// Requires that the sandboxed tree has no host controlling terminal and
+	/// reaches no host terminal device by path.
+	///
+	/// Descriptors 0 to 2 are the launch's own choice and stay outside this
+	/// guarantee: one that is a terminal remains usable, also through
+	/// `/proc/self/fd`. A launch that must hold no terminal passes pipes or the
+	/// null device. Bubblewrap does not claim this when a granted path puts the
+	/// host's `/proc` or `/dev` back: either one, an ancestor, or a path below.
+	///
+	/// Never requested by default. A backend that lacks
+	/// [`Capability::TtyDetach`] rejects the specification, or records a caveat
+	/// where the specification permits one.
+	pub const fn require_tty_detach(&mut self) -> &mut Self {
+		self.tty_detach = true;
 		self
 	}
 
@@ -522,6 +619,12 @@ impl SandboxSpec {
 		if self.no_exec {
 			capabilities = capabilities.union(CapabilitySet::one(Capability::ProcNoExec));
 		}
+		if self.proc_isolate {
+			capabilities = capabilities.union(CapabilitySet::one(Capability::ProcIsolate));
+		}
+		if self.tty_detach {
+			capabilities = capabilities.union(CapabilitySet::one(Capability::TtyDetach));
+		}
 		if !self.mach_services.is_empty() {
 			capabilities = capabilities.union(CapabilitySet::one(Capability::MachRestrict));
 		}
@@ -571,6 +674,8 @@ impl SandboxSpec {
 		hash_bytes(&mut hasher, write.as_bytes());
 		hash_paths(&mut hasher, &self.readable);
 		hash_paths(&mut hasher, &self.read_deny);
+		hash_paths(&mut hasher, &self.denied_links);
+		hash_paths(&mut hasher, &self.default_denies);
 		hash_paths(&mut hasher, &self.read_override);
 		hash_paths(&mut hasher, &self.writable);
 		hash_paths(&mut hasher, &self.write_deny);
@@ -581,6 +686,8 @@ impl SandboxSpec {
 		hash_bool(&mut hasher, self.allow_temp);
 		hash_bool(&mut hasher, self.supervised);
 		hash_bool(&mut hasher, self.no_exec);
+		hash_bool(&mut hasher, self.proc_isolate);
+		hash_bool(&mut hasher, self.tty_detach);
 		for service in &self.mach_services {
 			hash_bytes(&mut hasher, service.as_bytes());
 		}
@@ -641,6 +748,29 @@ fn hash_u64(hasher: &mut omp_core::hash32::Hasher, value: u64) {
 mod tests {
 	use super::*;
 
+	/// A link on an approved path would have its target granted, also when it is
+	/// there only for the moment of the grant.
+	#[cfg(unix)]
+	#[test]
+	fn an_approved_path_is_not_granted_through_a_link() {
+		let tree = tempfile::tempdir().expect("tree");
+		let real = std::fs::canonicalize(tree.path()).expect("canonical tree");
+		std::fs::create_dir_all(real.join("target/dir")).expect("directories");
+		std::os::unix::fs::symlink(real.join("target"), real.join("link")).expect("link");
+		type Grant = fn(&mut SandboxSpec, &Path) -> bool;
+		let grants: [Grant; 3] = [
+			|spec, path| spec.allow_read_override(path).is_ok(),
+			|spec, path| spec.allow_write_override(path).is_ok(),
+			|spec, path| spec.allow_approved_write(path).is_ok(),
+		];
+		for grant in grants {
+			for (path, granted) in [("target/dir", true), ("link", false), ("link/dir", false)] {
+				let mut spec = SandboxSpec::new("/bin/true");
+				assert_eq!(grant(&mut spec, &real.join(path)), granted, "{path}");
+			}
+		}
+	}
+
 	#[test]
 	fn proxy_endpoint_requires_nonzero_port_and_changes_stable_identity() {
 		let mut first = SandboxSpec::new("/bin/true");
@@ -653,5 +783,29 @@ mod tests {
 			.set_proxy_endpoint(18443, None)
 			.expect("proxy endpoint");
 		assert_ne!(before, first.stable_id("sandbox"));
+	}
+
+	#[test]
+	fn isolation_requirements_are_opt_in_and_change_stable_identity() {
+		let plain = SandboxSpec::new("/bin/true");
+		let mut isolated = plain.clone();
+		isolated.require_process_isolation();
+		let mut detached = plain.clone();
+		detached.require_tty_detach();
+
+		let requested = plain.requested_capabilities();
+		assert!(!requested.contains(Capability::ProcIsolate));
+		assert!(!requested.contains(Capability::TtyDetach));
+		assert_eq!(
+			isolated.requested_capabilities(),
+			requested.union(CapabilitySet::one(Capability::ProcIsolate))
+		);
+		assert_eq!(
+			detached.requested_capabilities(),
+			requested.union(CapabilitySet::one(Capability::TtyDetach))
+		);
+		assert_ne!(plain.stable_id("sandbox"), isolated.stable_id("sandbox"));
+		assert_ne!(plain.stable_id("sandbox"), detached.stable_id("sandbox"));
+		assert_ne!(isolated.stable_id("sandbox"), detached.stable_id("sandbox"));
 	}
 }

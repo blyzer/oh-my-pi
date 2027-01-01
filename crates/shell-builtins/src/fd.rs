@@ -33,7 +33,7 @@ use crate::host::{Host, ReadOpener, Utility, util};
 	max_term_width = 98,
 	args_override_self = true
 )]
-struct FdCli {
+pub(crate) struct FdCli {
 	/// Include hidden directories and files in the search results.
 	#[arg(short = 'H', long, overrides_with = "no_hidden")]
 	hidden: bool,
@@ -546,6 +546,8 @@ struct SearchConfig {
 	quiet:          bool,
 	show_errors:    bool,
 	prune:          bool,
+	/// Whether walks may enter the directories of processes in procfs.
+	enter_procs:    bool,
 }
 
 struct SearchState {
@@ -667,6 +669,7 @@ fn search(
 		quiet: cli.quiet,
 		show_errors: cli.show_errors,
 		prune: cli.prune,
+		enter_procs: host.walks_enter_processes(),
 	};
 
 	let mut stdout = host.stdout_writer();
@@ -692,7 +695,8 @@ fn search(
 		let mut fd_ignores =
 			FdIgnoreMatcher::new(&config.base_dir, &search_path.resolved, &cli, host.read_opener())?;
 		let request =
-			fd_walk_request(&search_path.resolved, &cli, use_gitignore, cli.one_file_system);
+			fd_walk_request(&search_path.resolved, &cli, use_gitignore, cli.one_file_system)
+				.enter_processes(config.enter_procs);
 		let outcome = match request.collect_with_heartbeat(cancel_heartbeat(cancelled)) {
 			Ok(outcome) => outcome,
 			Err(omp_walker::WalkError::Interrupted(_)) if cancelled.load(Ordering::Relaxed) => break,
@@ -766,7 +770,8 @@ fn try_search_fast(
 		}
 		let mut matches = state.matches;
 		let mut had_error = state.had_error;
-		let request = fd_walk_request(&search_path.resolved, cli, false, false);
+		let request = fd_walk_request(&search_path.resolved, cli, false, false)
+			.enter_processes(config.enter_procs);
 		let status = request.for_each_entry_with_heartbeat(
 			cancel_heartbeat(cancelled),
 			|entry| {

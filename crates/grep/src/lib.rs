@@ -26,10 +26,10 @@ use bytecount::count;
 use grep_matcher::Matcher;
 use grep_pcre2::{RegexMatcher as PcreMatcher, RegexMatcherBuilder as PcreMatcherBuilder};
 use grep_regex::{RegexMatcher, RegexMatcherBuilder};
-use omp_core::{Str, sf};
+use omp_core::{Str, process_files::is_process_file};
 use omp_walker::{
 	CompiledWalkGlob, DirectoryErrorMode, FileCandidate, FollowLinks, SizeHintPolicy, WalkDetail,
-	WalkFilter, WalkOrder, WalkRequest,
+	WalkError, WalkFilter, WalkOrder, WalkRequest, invalid_data_detail,
 };
 use smallvec::SmallVec;
 use thiserror::Error;
@@ -182,10 +182,11 @@ pub enum GrepError {
 		cause: Box<dyn std::error::Error + Send + Sync>,
 	},
 	/// Workspace traversal failed.
-	#[error("filesystem traversal failed: {fault}")]
+	#[error("filesystem traversal failed: {source}")]
 	Walk {
-		/// Walker diagnostic rendered at the fault boundary.
-		fault: Str,
+		/// Structured traversal failure.
+		#[source]
+		source: WalkFailure,
 	},
 	/// A readable input could not be searched.
 	#[error("search failed: {cause}")]
@@ -211,18 +212,52 @@ impl GrepError {
 		Self::InvalidGlob { cause: Box::new(cause) }
 	}
 
-	/// Creates a traversal error, rendering the cause once at this
-	/// model-facing fault boundary.
-	fn walk(cause: impl std::fmt::Display) -> Self {
-		Self::Walk { fault: sf!("{cause}") }
-	}
-
 	/// Creates a search error, rendering the cause once at this model-facing
 	/// fault boundary.
 	fn search(cause: impl std::error::Error + Send + Sync + 'static) -> Self {
 		Self::Search { cause: Box::new(cause) }
 	}
 }
+/// Failure while resolving the search root or traversing the workspace.
+#[derive(Debug, Error)]
+pub enum WalkFailure {
+	/// The current directory needed to resolve a relative root was unavailable.
+	#[error("{0}")]
+	CurrentDir(#[source] io::Error),
+	/// The traversal heartbeat stopped the scan.
+	#[error("native directory scan interrupted")]
+	Interrupted,
+	/// A directory scan returned malformed data or an unskippable error.
+	#[error("native directory scan failed for {}{}", .path.display(), scan_suffix(*.step, .source.as_ref()))]
+	Scan {
+		/// Directory whose scan failed.
+		path:   PathBuf,
+		/// Static description of the failed step, when available.
+		step:   Option<&'static str>,
+		/// Underlying filesystem failure, absent for structural rejections.
+		#[source]
+		source: Option<io::Error>,
+	},
+}
+
+impl From<WalkError<String>> for WalkFailure {
+	fn from(error: WalkError<String>) -> Self {
+		match error {
+			WalkError::Interrupted(_) => Self::Interrupted,
+			WalkError::InvalidData { path, step, source } => Self::Scan { path, step, source },
+		}
+	}
+}
+
+fn scan_suffix(step: Option<&'static str>, source: Option<&io::Error>) -> String {
+	let detail = invalid_data_detail(step, source);
+	if detail.is_empty() {
+		detail
+	} else {
+		format!(": {detail}")
+	}
+}
+
 /// Regex-engine options used when compiling a [`CompiledGrep`].
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct RegexOptions {
@@ -793,6 +828,8 @@ fn grep_stream_inner<S: GrepSink>(
 	let deadline = Deadline::new(options.timeout_ms);
 	deadline.check().map_err(GrepStreamError::Grep)?;
 	let target = resolve_search_path(options.path.as_str()).map_err(GrepStreamError::Grep)?;
+	omp_walker::refuse_process_path(&target)
+		.map_err(|error| GrepStreamError::Grep(GrepError::Search { cause: Box::new(error) }))?;
 	let metadata = fs::metadata(&target)
 		.map_err(|_| GrepStreamError::Grep(GrepError::PathNotFound { path: options.path.clone() }))?;
 	let matcher = CompiledGrep::new(options.pattern.as_str(), RegexOptions {
@@ -822,15 +859,7 @@ fn grep_stream_inner<S: GrepSink>(
 				check_cancelled(cancelled)?;
 				deadline.check()
 			})
-			.map_err(|error| {
-				GrepStreamError::Grep(if cancelled.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
-					GrepError::Cancelled
-				} else if deadline.expired() {
-					GrepError::Timeout { timeout_ms: options.timeout_ms.unwrap_or(0) }
-				} else {
-					GrepError::walk(error)
-				})
-			})?
+			.map_err(|error| GrepStreamError::Grep(map_walk_error(error, cancelled, deadline)))?
 	};
 	tracing::Span::current().record("candidate_count", candidates.len());
 	let mut saw_limit = false;
@@ -901,6 +930,20 @@ fn grep_stream_inner<S: GrepSink>(
 	};
 	record_stream_summary(&summary);
 	Ok(summary)
+}
+
+fn map_walk_error(
+	error: WalkError<String>,
+	cancelled: Option<&AtomicBool>,
+	deadline: Deadline,
+) -> GrepError {
+	if cancelled.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+		GrepError::Cancelled
+	} else if deadline.expired() {
+		GrepError::Timeout { timeout_ms: deadline.timeout_ms.unwrap_or(0) }
+	} else {
+		GrepError::Walk { source: WalkFailure::from(error) }
+	}
 }
 
 fn check_cancelled(cancelled: Option<&AtomicBool>) -> Result<(), GrepError> {
@@ -995,7 +1038,7 @@ fn resolve_search_path(path: &str) -> Result<PathBuf, GrepError> {
 	}
 	env::current_dir()
 		.map(|cwd| cwd.join(path))
-		.map_err(GrepError::walk)
+		.map_err(|source| GrepError::Walk { source: WalkFailure::CurrentDir(source) })
 }
 
 fn build_walk_request(target: &Path, options: &GrepOptions) -> Result<WalkRequest, GrepError> {
@@ -1414,19 +1457,29 @@ impl GrepSink for AggregateGrepCollector {
 	}
 }
 
+/// Opens a file to search; `None` skips one that is gone, unreadable, or a
+/// process's own in procfs. The target's path is judged before the search and
+/// each directory by the walk, so only the descriptor is left to judge.
+fn open_searchable(path: &Path) -> io::Result<Option<File>> {
+	match File::open(path) {
+		Ok(file) if is_process_file(&file) => Ok(None),
+		Ok(file) => Ok(Some(file)),
+		Err(error)
+			if matches!(error.kind(), io::ErrorKind::NotFound | io::ErrorKind::PermissionDenied) =>
+		{
+			Ok(None)
+		},
+		Err(error) => Err(error),
+	}
+}
+
 fn read_file_bytes_with_size(
 	path: &Path,
 	size_hint: Option<u64>,
 	buffer: &mut Vec<u8>,
 ) -> io::Result<ReadFile> {
-	let file = match File::open(path) {
-		Ok(file) => file,
-		Err(error)
-			if matches!(error.kind(), io::ErrorKind::NotFound | io::ErrorKind::PermissionDenied) =>
-		{
-			return Ok(ReadFile::Skipped);
-		},
-		Err(error) => return Err(error),
+	let Some(file) = open_searchable(path)? else {
+		return Ok(ReadFile::Skipped);
 	};
 	let size = if let Some(size) = size_hint {
 		size
@@ -1448,14 +1501,8 @@ fn read_file_bytes_with_size(
 }
 
 fn read_file_prefix(path: &Path, buffer: &mut Vec<u8>) -> io::Result<ReadFile> {
-	let file = match File::open(path) {
-		Ok(file) => file,
-		Err(error)
-			if matches!(error.kind(), io::ErrorKind::NotFound | io::ErrorKind::PermissionDenied) =>
-		{
-			return Ok(ReadFile::Skipped);
-		},
-		Err(error) => return Err(error),
+	let Some(file) = open_searchable(path)? else {
+		return Ok(ReadFile::Skipped);
 	};
 	let metadata = file.metadata()?;
 	if !metadata.is_file() {
@@ -1586,6 +1633,142 @@ mod tests {
 		fn matched(&mut self, _matched: GrepMatchRef<'_>) -> Result<GrepControl, Self::Error> {
 			self.matches += 1;
 			Ok(GrepControl::Continue)
+		}
+	}
+
+	#[test]
+	fn walk_failure_preserves_scan_fields_display_and_io_source() {
+		use std::error::Error as _;
+
+		for step in [None, Some("read directory")] {
+			for has_source in [false, true] {
+				let path = PathBuf::from("workspace/subdir");
+				let source = has_source.then(|| io::Error::from_raw_os_error(13));
+				let original = WalkError::<String>::InvalidData { path: path.clone(), step, source };
+				let display = original.to_string();
+				let error = map_walk_error(original, None, Deadline::new(None));
+				assert_eq!(error.to_string(), format!("filesystem traversal failed: {display}"));
+				let failure = error
+					.source()
+					.unwrap()
+					.downcast_ref::<WalkFailure>()
+					.unwrap();
+				let WalkFailure::Scan { path: actual_path, step: actual_step, source } = failure else {
+					panic!("expected scan failure");
+				};
+				assert_eq!(actual_path, &path);
+				assert_eq!(*actual_step, step);
+				assert_eq!(source.is_some(), has_source);
+				assert_eq!(failure.source().is_some(), has_source);
+				if has_source {
+					let io = failure
+						.source()
+						.unwrap()
+						.downcast_ref::<io::Error>()
+						.unwrap();
+					assert_eq!(io.raw_os_error(), Some(13));
+					assert_eq!(io.kind(), io::ErrorKind::PermissionDenied);
+				}
+			}
+		}
+	}
+
+	#[test]
+	fn walk_failure_retains_real_walker_io_error() {
+		use std::error::Error as _;
+
+		let root = TempDir::new();
+		let missing = root.0.join("missing");
+		let error = WalkRequest::new(&missing)
+			.collect_file_candidates_with_heartbeat(|| Ok::<(), GrepError>(()))
+			.unwrap_err();
+		let expected = error.to_string();
+		let error = map_walk_error(error, None, Deadline::new(None));
+		assert_eq!(error.to_string(), format!("filesystem traversal failed: {expected}"));
+		let GrepError::Walk { source } = error else {
+			panic!("expected traversal failure");
+		};
+		let WalkFailure::Scan { path, source: Some(io), .. } = &source else {
+			panic!("expected scan I/O failure");
+		};
+		assert_eq!(path, &missing);
+		assert_eq!(io.kind(), io::ErrorKind::NotFound);
+		assert!(source.source().unwrap().is::<io::Error>());
+	}
+
+	#[test]
+	fn walk_failure_current_dir_retains_io_source() {
+		use std::error::Error as _;
+
+		let io = io::Error::from_raw_os_error(2);
+		let display = io.to_string();
+		let error = GrepError::Walk { source: WalkFailure::CurrentDir(io) };
+		assert_eq!(error.to_string(), format!("filesystem traversal failed: {display}"));
+		let failure = error.source().unwrap();
+		let io = failure
+			.source()
+			.unwrap()
+			.downcast_ref::<io::Error>()
+			.unwrap();
+		assert_eq!(io.raw_os_error(), Some(2));
+	}
+
+	#[test]
+	fn walk_error_cancellation_precedes_deadline_and_scan_failure() {
+		let cancelled = AtomicBool::new(true);
+		for interrupted in [false, true] {
+			for expired in [false, true] {
+				let deadline = Deadline::new(expired.then_some(0));
+				let error = || {
+					if interrupted {
+						WalkError::Interrupted("grep was cancelled".to_owned())
+					} else {
+						WalkError::InvalidData {
+							path:   PathBuf::from("root"),
+							step:   None,
+							source: None,
+						}
+					}
+				};
+				cancelled.store(true, Ordering::Relaxed);
+				assert!(matches!(
+					map_walk_error(error(), Some(&cancelled), deadline),
+					GrepError::Cancelled
+				));
+				cancelled.store(false, Ordering::Relaxed);
+				let mapped = map_walk_error(error(), Some(&cancelled), deadline);
+				if expired {
+					assert!(matches!(mapped, GrepError::Timeout { timeout_ms: 0 }));
+				} else if interrupted {
+					assert!(matches!(mapped, GrepError::Walk { source: WalkFailure::Interrupted }));
+					assert_eq!(
+						mapped.to_string(),
+						"filesystem traversal failed: native directory scan interrupted"
+					);
+				} else {
+					assert!(matches!(mapped, GrepError::Walk { source: WalkFailure::Scan { .. } }));
+				}
+			}
+		}
+	}
+
+	#[test]
+	fn boxed_glob_and_search_causes_keep_display_and_concrete_type() {
+		for error in [
+			GrepError::invalid_glob(io::Error::other("glob cause")),
+			GrepError::search(io::Error::other("search cause")),
+		] {
+			match &error {
+				GrepError::InvalidGlob { cause } => {
+					assert!(cause.downcast_ref::<io::Error>().is_some());
+					assert_eq!(error.to_string(), "invalid glob pattern: glob cause");
+				},
+				GrepError::Search { cause } => {
+					assert!(cause.downcast_ref::<io::Error>().is_some());
+					assert_eq!(error.to_string(), "search failed: search cause");
+				},
+				_ => panic!("expected boxed cause"),
+			}
 		}
 	}
 
@@ -1865,5 +2048,61 @@ mod tests {
 		let mut options = options("needle");
 		options.timeout_ms = Some(0);
 		assert!(matches!(search(b"needle", &options), Err(GrepError::Timeout { timeout_ms: 0 })));
+	}
+
+	#[cfg(target_os = "linux")]
+	#[test]
+	fn process_files_are_refused_by_name_and_left_out_of_walks() {
+		use std::{
+			os::unix::fs::symlink,
+			process::{Command, Stdio},
+		};
+
+		let mut child = Command::new("/bin/sh")
+			.args(["-c", "read line"])
+			.env_clear()
+			.env("OMP_READ_HOLE", "needle")
+			.stdin(Stdio::piped())
+			.spawn()
+			.expect("child");
+		let process = PathBuf::from(format!("/proc/{}", child.id()));
+		let root = TempDir::new();
+		fs::write(root.0.join("plain.txt"), "needle\n").unwrap();
+		symlink(&process, root.0.join("process")).unwrap();
+		symlink(process.join("environ"), root.0.join("environ.txt")).unwrap();
+
+		let search_path = |pattern: &str, path: &Path| {
+			let mut options = options(pattern);
+			options.path = Str::from(path.to_string_lossy());
+			grep(&options)
+		};
+		let named = [process.join("environ"), process, root.0.join("environ.txt")]
+			.map(|path| search_path("needle", &path));
+		let mut sink = RecordingSink::default();
+		let opened = CompiledGrep::new("needle", RegexOptions::default())
+			.unwrap()
+			.search_file(
+				&root.0.join("environ.txt"),
+				"environ.txt",
+				StreamOptions::default(),
+				&mut sink,
+			);
+		let walked = search_path("needle", &root.0);
+		let _ = child.kill();
+		let _ = child.wait();
+
+		for result in named {
+			let Err(GrepError::Search { cause }) = result else {
+				panic!("a named process path was searched");
+			};
+			assert!(cause.to_string().starts_with("refused: "), "{cause}");
+		}
+		assert_eq!(opened.map(|summary| summary.files_searched).ok(), Some(0));
+		assert!(sink.records.is_empty());
+		let walked = walked.unwrap();
+		assert_eq!((walked.files_searched, walked.total_matches), (1, 1));
+		assert_eq!(walked.matches[0].path.as_str(), "plain.txt");
+		let meminfo = search_path("MemTotal", Path::new("/proc/meminfo")).unwrap();
+		assert_eq!(meminfo.total_matches, 1);
 	}
 }

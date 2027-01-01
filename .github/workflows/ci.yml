@@ -144,12 +144,20 @@ jobs:
         run: python3 scripts/check-e2e-wiring.py
       - name: Test the e2e wiring check
         run: python3 scripts/test_check_e2e_wiring.py
+      - name: Test the async executor check
+        run: python3 scripts/test_check_async_executors.py
+      - name: Check that no second async executor can enter the Linux graph
+        run: python3 scripts/check-async-executors.py
       - name: Test the fast-forward guard
         run: python3 scripts/test_ff_merge.py
       - name: Test the ADR bookkeeping check
         run: python3 scripts/test_check_adr_bookkeeping.py
       - name: Test the ADR seal check
         run: python3 scripts/test_check_adr_seals.py
+      - name: Test the local attestation script
+        run: python3 scripts/test_attest_local.py
+      - name: Test the Linux VM script
+        run: python3 scripts/test_linux_vm.py
       # Every `Verified:` seal in docs/adr/STATUS.md must follow the grammar. A STALE or UNKNOWN seal only
       # reports: CI fetches a shallow history, so most sealed commits are UNKNOWN here.
       - name: Check every STATUS seal follows the grammar
@@ -791,6 +799,8 @@ jobs:
             --test p9_hook_data_authority \
             --test p9_continuation_grants \
             --test p9_eval_bridge_owner \
+            --test p9_unavailable_guard \
+            --test p9_guard_calls \
             --test p9_isolation_provider \
             --test p10_lift_idempotence \
             --test p11_collab_spectator \
@@ -802,6 +812,14 @@ jobs:
 
       - name: Run tool source routing check
         run: cargo nextest run --profile ci -p omp-e2e --test tool_sources --locked
+
+      # Without OMP_E2E_HOSTED_BWRAP_LOOPBACK_SKIP this proof fails where Bubblewrap does not work.
+      # Ubuntu 24.04 takes the capabilities that Bubblewrap needs from an unprivileged user
+      # namespace; the setting gives them back, for the rest of this job.
+      - name: Prove that a workflow phase reaches no process of the host
+        run: |
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          cargo nextest run --profile ci -p omp-e2e --test adw_host_reach_tests --locked
 
       # The saved entry also seeds p7_linux, so it carries P7's test binaries.
       - name: Build P7 binaries for the shared cache

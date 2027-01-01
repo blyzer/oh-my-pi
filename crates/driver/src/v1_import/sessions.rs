@@ -127,7 +127,7 @@ use std::{
 	time::{SystemTime, UNIX_EPOCH},
 };
 
-use omp_core::{Hash32, Str, Ulid, sf};
+use omp_core::{Hash32, Str, Ulid, process_files, sf};
 use omp_journal::blob::{self, BlobRef, BlobStore};
 use omp_session::import;
 use serde::Deserialize;
@@ -789,7 +789,7 @@ fn store_artifacts(
 	let files = artifact_files(directory)?;
 	let mut artifacts = Vec::<V1Artifact>::with_capacity(files.len());
 	for path in files {
-		let file = match fs::File::open(&path) {
+		let file = match process_files::open_file(&path) {
 			Ok(file) => file,
 			// Removed since it was listed: as good as never written.
 			Err(error) if error.kind() == io::ErrorKind::NotFound => continue,

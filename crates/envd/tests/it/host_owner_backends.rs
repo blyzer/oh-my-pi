@@ -202,6 +202,7 @@ fn request_context() -> ControlRequestContext {
 			secret_settings:   Box::new([]),
 			data:              None,
 			direct_filesystem: None,
+			admitted_device:   None,
 		}),
 	}
 }

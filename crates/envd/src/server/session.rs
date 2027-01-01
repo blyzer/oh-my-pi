@@ -239,11 +239,61 @@ impl EnvServer {
 		root: &Path,
 		state_dir: &Path,
 		registry: Registry,
+		ext_host_config: ExtHostConfig,
+		con: &Ctx,
+		convars: Arc<dyn ControlAuthorityFactory>,
+		bridges: RegistryBridges,
+	) -> Result<Self, EnvdError> {
+		Self::open_local_with_protected_write_paths(
+			root,
+			state_dir,
+			registry,
+			ext_host_config,
+			con,
+			convars,
+			bridges,
+			&[],
+		)
+		.await
+	}
+
+	/// Opens a local environment host with owner-supplied sandbox deny paths.
+	///
+	/// Under a confined roster (`SelectedRoster::is_confined`) the host starts
+	/// no program outside the exec sandbox, holds its own file changes to that
+	/// sandbox's write boundary, and leaves the process records of the project's
+	/// daemon alone. Under an offline one it sends no request for a tool or an
+	/// extension.
+	pub(crate) async fn open_local_with_protected_write_paths(
+		root: &Path,
+		state_dir: &Path,
+		registry: Registry,
 		mut ext_host_config: ExtHostConfig,
 		con: &Ctx,
 		convars: Arc<dyn ControlAuthorityFactory>,
 		mut bridges: RegistryBridges,
+		protected_write_paths: &[PathBuf],
 	) -> Result<Self, EnvdError> {
+		let confined = bridges
+			.selected_roster
+			.is_some_and(omp_tools::roster::SelectedRoster::is_confined);
+		let offline = bridges
+			.selected_roster
+			.is_some_and(omp_tools::roster::SelectedRoster::is_offline);
+		if !confined && !bridges.sandbox_grant.is_empty() {
+			return Err(EnvdError::UnconfinedGrant);
+		}
+		let sandbox_grant = std::mem::take(&mut bridges.sandbox_grant);
+		if confined
+			&& let Some(extension) = ext_host_config
+				.extensions
+				.iter()
+				.find(|extension| extension.key.tier().as_str() != "sandboxed")
+		{
+			return Err(EnvdError::UnconfinedExtension {
+				extension: extension.key.extension().clone(),
+			});
+		}
 		let scheme_generation = install_scheme_generation(&mut bridges, &mut ext_host_config);
 		let workspace = WorkspaceHost::open(root)?;
 		let mcp = McpService::open(state_dir.join("mcp-cache.sqlite3")).map_err(EnvdError::state)?;
@@ -253,13 +303,15 @@ impl EnvServer {
 				.with_claude_plugins(Arc::clone(&bridges.content.claude_plugins))
 				.with_command_approvals(bridges.content.command_approvals.clone()),
 		);
-		let lsp_settings = LspSettings::from_con(con);
+		let mut lsp_settings = LspSettings::from_con(con);
+		lsp_settings.enabled &= !confined;
 		let workspace_trust = bridges.content.workspace_trust;
 		let doc_config = crate::docserver::ServerConfig::new(root)
 			.map_err(EnvdError::document)?
 			.with_server_build(omp_env::build_id::current())
 			.with_project_binaries(lsp_settings.project_binaries)
 			.with_workspace_trust(workspace_trust);
+		let write_boundary = doc_config.write_boundary();
 		let environment =
 			crate::docserver::Environment::new(doc_config).map_err(EnvdError::document)?;
 		let (document_client, document_server) = duplex(64 * 1024);
@@ -271,7 +323,7 @@ impl EnvServer {
 			)
 			.await;
 		});
-		let documents = DocumentHost::connect(document_client).await?;
+		let documents = DocumentHost::connect_bounded(document_client, write_boundary).await?;
 		let hello = documents.hello().clone();
 		let interrupt_grace = ext_host_config.interrupt_grace;
 		let py_eval = ext_host_config.py_eval;
@@ -296,19 +348,28 @@ impl EnvServer {
 			state_dir.join("sessions"),
 		)?;
 		ext_host_config.bind_result_store(blobs.clone());
-		let exec = ExecHost::new()
-			.with_process_store(ProcessStore::new(state_dir.join("processes").join("meta.json")))?
-			.with_forge_cache(Arc::clone(&forge_cache))
-			.with_output_store(blobs.store().clone());
+		let exec = if confined {
+			ExecHost::new()
+		} else {
+			ExecHost::new()
+				.with_process_store(ProcessStore::new(state_dir.join("processes").join("meta.json")))?
+		}
+		.with_forge_cache(Arc::clone(&forge_cache))
+		.with_output_store(blobs.store().clone());
 		let telemetry = Arc::new(
 			TelemetryIndex::open(&state_dir.join("telemetry"), &state_dir.join("telemetry.sqlite3"))
 				.map_err(EnvdError::state)?,
 		);
 		let local_root =
 			crate::tool_url::local::session_local_root(&state_dir.join("sessions"), &session_id);
+		let connector: Arc<dyn crate::mcp::manager::McpConnector> = if confined {
+			Arc::new(crate::mcp::manager::ConfinedConnector)
+		} else {
+			Arc::new(ProductionConnector::new(workspace.root().to_path_buf()))
+		};
 		let mcp_manager = McpManager::new(
 			Arc::clone(&mcp),
-			Arc::new(ProductionConnector::new(workspace.root().to_path_buf())),
+			connector,
 			Arc::from([hello.root_uri.clone()]),
 			local_root,
 		);
@@ -348,8 +409,19 @@ impl EnvServer {
 			&crate::tool_url::local::session_local_root(&state_dir.join("sessions"), &session_id),
 			blobs.store().clone(),
 		)?;
-		let (mut host_settings, shell_settings, sandbox_settings) = execution_settings(con, &[]);
+		let (mut host_settings, mut shell_settings, mut sandbox_settings) =
+			execution_settings(con, protected_write_paths);
+		// Before anything reads them, so that `bash`, the file tools and the eval
+		// workers all get the same boundary.
+		sandbox_settings.widen(sandbox_grant);
+		if confined {
+			shell_settings.direnv = crate::exec_settings::DirenvMode::Off;
+		}
 		documents.extend_protected_writes(&sandbox_settings.protected_write_paths);
+		documents.extend_named_locations(crate::exec_sandbox::named_locations(
+			&sandbox_settings,
+			workspace.root(),
+		));
 		#[cfg(feature = "cap-browser")]
 		let browser_settings = BrowserSettings::from_con(con);
 		host_settings.tools = host_settings.tools.with_workspace_trust(workspace_trust);
@@ -360,6 +432,12 @@ impl EnvServer {
 			workspace_trust,
 		);
 		exec.configure_sandbox(&sandbox_settings, workspace.root());
+		if confined {
+			// The sandbox holds what `bash` runs. The file tools write from this
+			// process, so they ask the same policy.
+			let sandbox = exec.child_sandbox().map_err(EnvdError::state)?;
+			documents.set_write_boundary(WriteBoundary::new(sandbox));
+		}
 		let mcp_settings = McpSettings::from_con(con, workspace_trust);
 		mcp.start_native_configs(mcp_settings.project_config)
 			.await
@@ -444,7 +522,7 @@ impl EnvServer {
 			session_id.clone(),
 			ext_hosts.session_generation(),
 		);
-		Ok(Self::new(
+		let mut host = Self::new(
 			identity,
 			Some(EnvironmentAuthorities {
 				documents,
@@ -484,7 +562,11 @@ impl EnvServer {
 			control_bindings.forge_devices,
 			#[cfg(feature = "cap-ci")]
 			control_bindings.ci_devices,
-		))
+		);
+		if offline {
+			host.http_egress.go_offline();
+		}
+		Ok(host)
 	}
 
 	/// Opens project resources through the owner-local document authority.
@@ -551,6 +633,11 @@ impl EnvServer {
 		mut bridges: RegistryBridges,
 		protected_write_paths: Vec<PathBuf>,
 	) -> Result<Self, EnvdError> {
+		// Other sessions use this composition's daemon, and none of them was
+		// granted anything.
+		if !bridges.sandbox_grant.is_empty() {
+			return Err(EnvdError::UnconfinedGrant);
+		}
 		let scheme_generation = install_scheme_generation(&mut bridges, &mut ext_host_config);
 		let workspace = WorkspaceHost::open(root)?;
 		let root = workspace.root().to_path_buf();
@@ -569,6 +656,11 @@ impl EnvServer {
 			claude_plugins: Arc::clone(&bridges.content.claude_plugins),
 			workspace_trust,
 			protected_writes: protected_write_paths.clone(),
+			named_reads: crate::exec_sandbox::named_locations(
+				&SandboxSettings::from_con(con),
+				workspace.root(),
+			)
+			.0,
 		};
 		let server_build = Str::from(omp_env::build_id::current());
 		let (documents, mut document_authority) = connect_or_start_docserver(
@@ -702,6 +794,10 @@ impl EnvServer {
 		let (mut host_settings, shell_settings, sandbox_settings) =
 			execution_settings(con, &protected_write_paths);
 		documents.extend_protected_writes(&sandbox_settings.protected_write_paths);
+		documents.extend_named_locations(crate::exec_sandbox::named_locations(
+			&sandbox_settings,
+			workspace.root(),
+		));
 		#[cfg(feature = "cap-browser")]
 		let browser_settings = BrowserSettings::from_con(con);
 		let enforced = crate::daemon_policy::of(
@@ -711,6 +807,7 @@ impl EnvServer {
 			workspace_trust,
 		);
 		exec.configure_sandbox(&sandbox_settings, workspace.root());
+		exec.set_document_note(documents.unchecked_moves());
 		host_settings.tools = host_settings
 			.tools
 			.with_workspace_trust(workspace_trust)
@@ -889,6 +986,11 @@ impl EnvServer {
 		owner: EnvClient,
 		protected_write_paths: Vec<PathBuf>,
 	) -> Result<Self, EnvdError> {
+		// Other sessions use this composition's daemon, and none of them was
+		// granted anything.
+		if !bridges.sandbox_grant.is_empty() {
+			return Err(EnvdError::UnconfinedGrant);
+		}
 		let scheme_generation = install_scheme_generation(&mut bridges, &mut ext_host_config);
 		let owner_info = owner.info().ok_or(EnvdError::MissingOwnerHello)?;
 		let workspace = WorkspaceHost::open(root)?;
@@ -993,6 +1095,9 @@ impl EnvServer {
 			&shell_settings,
 			workspace_trust,
 		);
+		// `ProjectEnvironment::exec_host` hands this host to a workflow's command
+		// phase, whose posture is read from the same settings.
+		exec.configure_sandbox(&sandbox_settings, &root);
 		host_settings.tools = host_settings
 			.tools
 			.with_workspace_trust(workspace_trust)
@@ -1015,6 +1120,7 @@ impl EnvServer {
 			ask_presenter,
 			content,
 			selected_roster,
+			sandbox_grant: _,
 			config_context: _,
 			session_device_gate: _,
 		} = bridges;

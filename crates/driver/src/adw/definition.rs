@@ -12,10 +12,15 @@ use std::{
 };
 
 use omp_adw::{
-	OnReject, Phase, PhaseKind, PhaseName, Requirement, Workflow, WorkflowError, WorkflowName,
+	Needs, NetworkScope, OnReject, Phase, PhaseKind, PhaseName, Requirement, Workflow,
+	WorkflowError, WorkflowName, WriteScope,
 };
-use omp_core::{FastHashMap, Hash32, Str};
-use omp_ext::workspace_trust::inventory::{WORKFLOW_EXTENSION, WORKFLOWS_DIR};
+use omp_core::{FastHashMap, Hash32, Str, process_files, sf};
+use omp_envd::exec_settings::canonical_protected_location;
+use omp_ext::{
+	external_agent::WorkflowText,
+	workspace_trust::inventory::{WORKFLOW_EXTENSION, WORKFLOWS_DIR},
+};
 use serde::Deserialize;
 
 use crate::verification::{NativeVerificationError, NativeVerificationSpec};
@@ -52,12 +57,26 @@ pub enum PhaseSpec {
 	Verification(NativeVerificationSpec),
 }
 
+impl PhaseSpec {
+	/// The external agent that runs the phase: a program with its own loop and
+	/// sandbox, which omp starts and does not confine. `None` for every phase
+	/// that omp runs itself, also under the explicit executor `native`.
+	#[must_use]
+	pub fn external_agent(&self) -> Option<&Str> {
+		match self {
+			Self::Prompt { executor: Some(id), .. } if id.as_str() != "native" => Some(id),
+			_ => None,
+		}
+	}
+}
+
 /// A validated workflow and the execution detail for each of its phases.
 #[derive(Debug)]
 pub struct WorkflowDefinition {
 	workflow: Workflow,
 	specs:    FastHashMap<PhaseName, PhaseSpec>,
 	effects:  FastHashMap<PhaseName, Vec<Str>>,
+	needs:    FastHashMap<PhaseName, Needs>,
 	digest:   Str,
 }
 
@@ -86,6 +105,14 @@ impl WorkflowDefinition {
 		}
 	}
 
+	/// What one phase needs beyond the user's sandbox settings. Declaring it
+	/// grants nothing ([`crate::adw::capabilities`]).
+	pub fn needs(&self, phase: &PhaseName<str>) -> &Needs {
+		static NOTHING: Needs =
+			Needs { write: Vec::new(), network: Vec::new(), git: false, cache: Vec::new() };
+		self.needs.get(phase).unwrap_or(&NOTHING)
+	}
+
 	/// Every effect any phase declares, sorted and deduplicated. A run must have
 	/// a reconciler for each one before it starts (ADR 0051 R1).
 	pub fn declared_effects(&self) -> Vec<Str> {
@@ -93,6 +120,17 @@ impl WorkflowDefinition {
 		names.sort_by(|a, b| a.as_str().cmp(b.as_str()));
 		names.dedup_by(|a, b| a.as_str() == b.as_str());
 		names
+	}
+
+	/// This text of the workflow in the project at the canonical path
+	/// `workspace`, the key of an authorization for its external agents.
+	#[must_use]
+	pub fn text_in(&self, workspace: &Path) -> WorkflowText {
+		WorkflowText {
+			workspace:       workspace.to_path_buf(),
+			workflow:        Str::new(self.workflow.name().as_str()),
+			workflow_digest: self.digest.clone(),
+		}
 	}
 
 	/// SHA-256 digest of the workflow definition content.
@@ -188,6 +226,37 @@ pub enum DefinitionError {
 		#[source]
 		source: NativeVerificationError,
 	},
+	/// A phase needs more than its own requirement tolerates.
+	#[error("phase `{phase}` declares {need}, which is wider than its own {requires}")]
+	NeedExceedsRequirement {
+		/// The phase carrying both.
+		phase:    PhaseName,
+		/// The key and the value that are too wide.
+		need:     Str,
+		/// The requirement that forbids it.
+		requires: Str,
+	},
+	/// A phase declared a directory that names none.
+	#[error(
+		"phase `{phase}` declares needs.write `{}`: write a path relative to the project or an \
+		 absolute one; `~` is not expanded",
+		path.escape_debug()
+	)]
+	BadWriteNeed {
+		/// The phase carrying the rejected directory.
+		phase: PhaseName,
+		/// The rejected text.
+		path:  Str,
+	},
+	/// A phase that omp cannot give more rights declared a need.
+	#[error(
+		"phase `{phase}` declares needs, which only a command and a model turn that omp runs itself \
+		 can have"
+	)]
+	NeedsUnsupported {
+		/// The phase carrying the needs.
+		phase: PhaseName,
+	},
 	/// A phase declared an effect name that is not dotted lowercase.
 	#[error("phase `{phase}` declares effect `{effect}`, which is not a dotted lowercase name")]
 	BadEffect {
@@ -220,12 +289,12 @@ pub fn load(project_root: &Path, name: &str) -> Result<WorkflowDefinition, Defin
 	if !path.is_file() {
 		return Err(DefinitionError::Unknown { name: Str::new(name) });
 	}
-	let text = fs::read_to_string(&path)
+	let text = process_files::read_to_string(&path)
 		.map_err(|source| DefinitionError::Read { path: path.clone(), source })?;
 	let file: FileWorkflow =
 		toml::from_str(&text).map_err(|source| DefinitionError::Parse { path, source })?;
 	let digest = Str::from(Hash32::sum(&text).to_hex().as_str());
-	lower(file, name, digest)
+	lower(project_root, file, name, digest)
 }
 
 /// Every workflow name declared by the project, sorted.
@@ -253,6 +322,7 @@ pub fn available(project_root: &Path) -> Vec<Str> {
 }
 
 fn lower(
+	project_root: &Path,
 	file: FileWorkflow,
 	fallback_name: &str,
 	digest: Str,
@@ -260,8 +330,19 @@ fn lower(
 	let mut phases = Vec::with_capacity(file.phase.len());
 	let mut specs = FastHashMap::default();
 	let mut effects = FastHashMap::default();
+	let mut needs = FastHashMap::default();
 	for declared in file.phase {
 		let name = PhaseName::new(declared.name);
+		check_needs(project_root, &name, &declared.needs, declared.requires)?;
+		if !declared.needs.is_empty()
+			&& (declared.verification.is_some()
+				|| declared
+					.executor
+					.as_deref()
+					.is_some_and(|id| id != "native"))
+		{
+			return Err(DefinitionError::NeedsUnsupported { phase: name });
+		}
 		let spec = if let Some(verification) = declared.verification {
 			if declared.kind != PhaseKind::Code
 				|| declared.command.is_some()
@@ -326,6 +407,7 @@ fn lower(
 		}
 		phases.push(phase);
 		effects.insert(name.clone(), declared_effects(&name, declared.effects)?);
+		needs.insert(name.clone(), declared.needs);
 		specs.insert(name, spec);
 	}
 
@@ -337,8 +419,87 @@ fn lower(
 		workflow: Workflow::new(WorkflowName::new(name), phases)?,
 		specs,
 		effects,
+		needs,
 		digest,
 	})
+}
+
+/// Refuses needs that the phase's own requirement rules out, and directories
+/// that name none. What the user can grant is decided in the preflight.
+fn check_needs(
+	project_root: &Path,
+	phase: &PhaseName,
+	needs: &Needs,
+	requires: Requirement,
+) -> Result<(), DefinitionError> {
+	for path in &needs.write {
+		if path.trim().is_empty() || path.starts_with('~') || path.contains('\0') {
+			return Err(DefinitionError::BadWriteNeed { phase: phase.clone(), path: path.clone() });
+		}
+		let exceeds = match requires.write {
+			Some(WriteScope::ReadOnly) => true,
+			Some(WriteScope::WorkspaceWrite) => leaves_project(project_root, path),
+			Some(WriteScope::Unconfined) | None => false,
+		};
+		if exceeds && let Some(scope) = requires.write {
+			return Err(DefinitionError::NeedExceedsRequirement {
+				phase:    phase.clone(),
+				need:     sf!("needs.write `{}`", path.escape_debug()),
+				requires: sf!("requires.write = \"{scope}\""),
+			});
+		}
+	}
+	if needs.git
+		&& let Some(scope) = requires.write
+		&& match scope {
+			WriteScope::ReadOnly => true,
+			WriteScope::WorkspaceWrite => git_leaves_project(project_root),
+			WriteScope::Unconfined => false,
+		} {
+		return Err(DefinitionError::NeedExceedsRequirement {
+			phase:    phase.clone(),
+			need:     Str::new_static("needs.git"),
+			requires: sf!("requires.write = \"{scope}\""),
+		});
+	}
+	// A cache lies in omp's state, so never in the project.
+	if let Some(tool) = needs.cache.first()
+		&& let Some(scope @ (WriteScope::ReadOnly | WriteScope::WorkspaceWrite)) = requires.write
+	{
+		return Err(DefinitionError::NeedExceedsRequirement {
+			phase:    phase.clone(),
+			need:     sf!("needs.cache `{tool}`"),
+			requires: sf!("requires.write = \"{scope}\""),
+		});
+	}
+	if let Some(endpoint) = needs.network.first()
+		&& requires.network == Some(NetworkScope::Disabled)
+	{
+		return Err(DefinitionError::NeedExceedsRequirement {
+			phase:    phase.clone(),
+			need:     sf!("needs.network `{endpoint}`"),
+			requires: sf!("requires.network = \"{}\"", NetworkScope::Disabled),
+		});
+	}
+	Ok(())
+}
+
+/// Whether a commit writes outside the project, as in a linked worktree.
+fn git_leaves_project(project_root: &Path) -> bool {
+	leaves_project(project_root, ".git")
+		|| super::capabilities::git_directories(project_root)
+			.iter()
+			.filter_map(|path| path.to_str())
+			.any(|path| leaves_project(project_root, path))
+}
+
+/// Whether `declared` lies outside the project, links followed. A path that
+/// cannot be resolved counts as outside.
+fn leaves_project(project_root: &Path, declared: &str) -> bool {
+	let inside = fs::canonicalize(project_root).is_ok_and(|root| {
+		canonical_protected_location(&root.join(declared)).is_ok_and(|path| path.starts_with(&root))
+	});
+	!inside
 }
 
 /// Validates one phase's declared effects: dotted lowercase names, each
@@ -414,6 +575,8 @@ struct FilePhase {
 	verification:    Option<NativeVerificationSpec>,
 	#[serde(default)]
 	effects:         Vec<Str>,
+	#[serde(default)]
+	needs:           Needs,
 }
 
 /// Matches `Phase::new`, whose undeclared rejection route is a retry.
@@ -791,5 +954,173 @@ verification = { packages = ["omp-core"] }
 			 [\"omp-core\"], invented = true }\n",
 		);
 		assert!(matches!(load(project.path(), "unknown"), Err(DefinitionError::Parse { .. })));
+	}
+
+	/// One phase with `fields`, loaded from a file of its own.
+	fn load_phase(project: &Path, kind: &str, fields: &str) -> Result<Needs, DefinitionError> {
+		let work = match kind {
+			"agent" => "prompt = \"Work.\"",
+			_ => "command = [\"true\"]",
+		};
+		write(
+			project,
+			"needy",
+			&format!("[[phase]]\nname = \"work\"\nkind = \"{kind}\"\n{work}\n{fields}\n"),
+		);
+		load(project, "needy").map(|definition| definition.needs(PhaseName::from_ref("work")).clone())
+	}
+
+	#[test]
+	fn needs_are_loaded_as_declared_and_default_to_nothing() {
+		let project = tempfile::tempdir().expect("project");
+		for kind in ["code", "agent"] {
+			assert!(
+				load_phase(project.path(), kind, "")
+					.expect("no needs")
+					.is_empty()
+			);
+			let needs = load_phase(
+				project.path(),
+				kind,
+				"needs.write = [\"../dist\"]\nneeds.network = [\"registry.npmjs.org\"]",
+			)
+			.expect("needs");
+			assert_eq!(needs.write, ["../dist"]);
+			assert_eq!(needs.network.len(), 1);
+			assert_eq!(needs.network[0].to_string(), "registry.npmjs.org:443");
+		}
+	}
+
+	/// A cache lies outside the project, so only a phase that may write outside
+	/// of it can declare one.
+	#[test]
+	fn a_cache_exceeds_a_phase_that_stays_in_the_project() {
+		let project = tempfile::tempdir().expect("project");
+		for (scope, loads) in [("read-only", false), ("workspace-write", false), ("unconfined", true)]
+		{
+			let needs = format!("needs.cache = [\"npm\"]\nrequires.write = \"{scope}\"");
+			let loaded = load_phase(project.path(), "code", &needs);
+			assert_eq!(loaded.is_ok(), loads, "{scope}: {loaded:?}");
+			if !loads {
+				assert!(matches!(loaded, Err(DefinitionError::NeedExceedsRequirement { .. })));
+			}
+		}
+	}
+
+	/// A commit writes, so a phase that says it only reads cannot declare one.
+	#[test]
+	fn a_commit_exceeds_a_phase_that_only_reads() {
+		let scratch = tempfile::tempdir().expect("scratch");
+		let workflows = scratch.path().join(".omp/workflows");
+		fs::create_dir_all(&workflows).expect("directory");
+		fs::create_dir(scratch.path().join(".git")).expect("directory");
+		for (scope, loads) in [("read-only", false), ("workspace-write", true), ("unconfined", true)]
+		{
+			let text = format!(
+				"[[phase]]\nname = \"p\"\nkind = \"code\"\ncommand = [\"true\"]\nneeds.git = \
+				 true\nrequires.write = \"{scope}\"\n"
+			);
+			fs::write(workflows.join("probe.toml"), text).expect("workflow");
+			let loaded = load(scratch.path(), "probe");
+			assert_eq!(loaded.is_ok(), loads, "{scope}: {loaded:?}");
+			if !loads {
+				assert!(matches!(loaded, Err(DefinitionError::NeedExceedsRequirement { .. })));
+			}
+		}
+	}
+
+	#[test]
+	fn needs_wider_than_the_requirement_are_refused_at_load_time() {
+		let project = tempfile::tempdir().expect("project");
+		std::fs::create_dir(project.path().join("inside")).expect("directory");
+		#[cfg(unix)]
+		std::os::unix::fs::symlink("/", project.path().join("link")).expect("link");
+		let outside = if cfg!(unix) { "link/dist" } else { "../dist" };
+		for (needs, requires, wider) in [
+			("write = [\"inside\"]", "write = \"read-only\"", true),
+			("write = [\"../dist\"]", "write = \"workspace-write\"", true),
+			("write = [\"inside/../../dist\"]", "write = \"workspace-write\"", true),
+			(&*format!("write = [\"{outside}\"]"), "write = \"workspace-write\"", true),
+			("network = [\"registry.npmjs.org\"]", "network = \"disabled\"", true),
+			("write = [\"inside\"]", "write = \"workspace-write\"", false),
+			("write = [\"../dist\"]", "network = \"disabled\"", false),
+			("network = [\"registry.npmjs.org\"]", "network = \"scoped\"", false),
+			("network = [\"registry.npmjs.org\"]", "write = \"read-only\"", false),
+		] {
+			let loaded =
+				load_phase(project.path(), "code", &format!("needs.{needs}\nrequires.{requires}"));
+			if wider {
+				assert!(
+					matches!(loaded, Err(DefinitionError::NeedExceedsRequirement { .. })),
+					"{needs} with {requires}: {loaded:?}"
+				);
+			} else {
+				assert!(loaded.is_ok(), "control: {needs} with {requires}: {loaded:?}");
+			}
+		}
+	}
+
+	#[test]
+	fn a_need_that_omp_cannot_hold_to_is_refused_at_load_time() {
+		let project = tempfile::tempdir().expect("project");
+		let needs = "needs.write = [\"../dist\"]";
+		for (kind, fields) in [
+			("agent", format!("executor = \"codex\"\n{needs}")),
+			("agent", format!("executor = \"agy\"\n{needs}")),
+		] {
+			let loaded = load_phase(project.path(), kind, &fields);
+			assert!(
+				matches!(loaded, Err(DefinitionError::NeedsUnsupported { .. })),
+				"{fields}: {loaded:?}"
+			);
+		}
+		load_phase(project.path(), "agent", &format!("executor = \"native\"\n{needs}"))
+			.expect("control");
+		write(
+			project.path(),
+			"verified",
+			&format!(
+				"[[phase]]\nname = \"verify\"\nkind = \"code\"\nverification = {{ packages = \
+				 [\"omp-core\"] }}\n{needs}\n"
+			),
+		);
+		assert!(matches!(
+			load(project.path(), "verified"),
+			Err(DefinitionError::NeedsUnsupported { .. })
+		));
+		for path in ["", " ", "~", "~/dist", "a\\u0000b"] {
+			let loaded = load_phase(project.path(), "code", &format!("needs.write = [\"{path}\"]"));
+			assert!(matches!(loaded, Err(DefinitionError::BadWriteNeed { .. })), "{path}: {loaded:?}");
+		}
+	}
+
+	/// There is no key for a container socket, a denied path, a phase without a
+	/// sandbox, or an answer of the workflow itself.
+	#[test]
+	fn only_known_needs_and_exact_hosts_load() {
+		let project = tempfile::tempdir().expect("project");
+		for needs in [
+			"needs.docker = true",
+			"needs.cache = true",
+			"needs.cache = [\"pip\"]",
+			"needs.cache = [\"Cargo\"]",
+			"needs.cache = [\"../cargo\"]",
+			"needs.socket = [\"/var/run/docker.sock\"]",
+			"needs.read = [\"~/.ssh\"]",
+			"needs.sandbox = \"off\"",
+			"needs.unsandboxed = true",
+			"needs.granted = true",
+			"needs.write = true",
+			"needs.network = [\"*\"]",
+			"needs.network = [\"*.npmjs.org\"]",
+			"needs.network = [\"https://registry.npmjs.org\"]",
+			"needs.network = [\"registry.npmjs.org:0\"]",
+			"needs.network = [\"localhost\"]",
+			"needs.network = [\"127.0.0.1\"]",
+			"needs.network = [\"[::1]:443\"]",
+		] {
+			let loaded = load_phase(project.path(), "code", needs);
+			assert!(matches!(loaded, Err(DefinitionError::Parse { .. })), "{needs}: {loaded:?}");
+		}
 	}
 }
