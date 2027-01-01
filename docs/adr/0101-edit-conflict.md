@@ -14,10 +14,7 @@ Conflict resolution MUST use typed rebase (Fail/RebaseNonOverlapping/ForceReplac
 ## Verify
 
 ```sh
-cargo test --test edit_conflict --quiet
-rg "RebasePolicy|conflict|three_way" crates/edit
+cargo test -p omp-edit --test hashline_apply -- recovery_rejects_a_changed_anchor recovery_rejects_ambiguous_duplicate_anchor_context --quiet
 ```
 
-**Expected:** All three policies covered and overlapping edits produce typed error.
-
-**Status:** Proposed (test written and passing).
+**Expected:** both tests pass. They reject a remapped edit when the anchor changed or the context is ambiguous. They do not prove Fail, RebaseNonOverlapping, and ForceReplace exist as named policies.

@@ -14,10 +14,7 @@ Model-facing edit errors MUST match the exact v1 error strings where possible; r
 ## Verify
 
 ```sh
-cargo test --test edit_errors --quiet
-rg -o 'Error::.*"(.*)"' crates/edit | sort | uniq
+rg -n "pub enum EditError" crates/edit/src/error.rs
 ```
 
-**Expected:** All legacy v1 strings present (hypothesis until 1.x sources verified).
-
-**Status:** Proposed (test written and passing).
+**Expected:** the enum is found. Exact v1 error-string parity is not checked here.

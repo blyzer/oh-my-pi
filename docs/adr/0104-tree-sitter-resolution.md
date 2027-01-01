@@ -14,10 +14,7 @@ Tree-sitter resolution (omp-ast + tree-sitter-rust) MUST be the only block-resol
 ## Verify
 
 ```sh
-rg "tree_sitter|omp_ast|resolve_block" crates/ast crates/edit
-cargo test --test edit_no_regex --quiet
+cargo test -p omp-edit --test hashline_apply -- syntax_helpers_use_omp_ast native_block_resolver_uses_real_syntax --quiet
 ```
 
-**Expected:** Only tree-sitter functions called from EditMode; test rejects regex-based edit in production mode.
-
-**Status:** Proposed (test written and passing).
+**Expected:** both tests pass. They exercise `omp_ast` for syntax helpers and the native block resolver. They do not prove regex is absent from every production path.

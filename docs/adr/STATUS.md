@@ -129,11 +129,11 @@ Totals: 25 implemented, 23 partially implemented, 2 not started.
 | [0095](0095-one-primitive-per-concern.md) | One primitive per concern | Proposed | Rule documented but not enforced in tool registry. | - |
 | [0096](0096-clean-rewrite-of-pi.md) | A clean rewrite of pi: port behavior, not shape | Proposed | No clean rewrite has occurred. | - |
 | [0097](0097-extension-trust-chain.md) | Extensions are locked, signed, and admitted by operator grant | Proposed | Extension trust partially implemented; full trust chain not yet enforced. | - |
-| [0100](0100-edit-anchoring.md) | Edits MUST be anchored by content hash and staged in a revisioned Session before any host write | Proposed | Verify tests not yet passing. | - |
-| [0101](0101-edit-conflict.md) | Conflict resolution MUST use typed rebase with three-way diff; never silent best-effort writes | Proposed | Verify tests not yet passing. | - |
-| [0102](0102-edit-errors.md) | Model-facing edit errors MUST match exact v1 strings where possible | Proposed | Verify tests not yet passing. | - |
-| [0103](0103-edit-composition.md) | There MUST be exactly one production composition point for the edit engine | Proposed | Verify tests not yet passing. | - |
-| [0104](0104-tree-sitter-resolution.md) | Tree-sitter resolution MUST be the only block-resolution mechanism in production | Proposed | Verify tests not yet passing. | - |
+| [0100](0100-edit-anchoring.md) | Edits MUST be anchored by content hash and staged in a revisioned Session before any host write | Proposed | hashline_apply rejects an out-of-bounds anchor. Staging-before-write is not fully checked. | - |
+| [0101](0101-edit-conflict.md) | Conflict resolution MUST use typed rebase with three-way diff; never silent best-effort writes | Proposed | hashline_apply rejects a changed or ambiguous anchor. Named rebase policies are not checked. | - |
+| [0102](0102-edit-errors.md) | Model-facing edit errors MUST match exact v1 strings where possible | Proposed | EditError exists. Exact v1 string parity is not checked. | - |
+| [0103](0103-edit-composition.md) | There MUST be exactly one production composition point for the edit engine | Proposed | engine_for is the session constructor. A single composition path is not fully checked. | - |
+| [0104](0104-tree-sitter-resolution.md) | Tree-sitter resolution MUST be the only block-resolution mechanism in production | Proposed | hashline_apply exercises omp_ast. Absence of regex fallback is not fully checked. | - |
 ## Code departing from the decision text (owner decision needed)
 
 - [0024](0024-small-permanent-roster.md) Every permanent tool taxes every turn; the roster stays small and fixed: Wire roster latched per session (amended 2026-10-05); prompt prefix not yet stable.

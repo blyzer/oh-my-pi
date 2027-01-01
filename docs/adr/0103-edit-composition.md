@@ -14,10 +14,7 @@ There MUST be exactly one production composition point that assembles the dialec
 ## Verify
 
 ```sh
-rg "compose|EditHost::new" crates/edit
-cargo test --test edit_composition --quiet
+rg -n "fn engine_for" crates/edit/src/modes/mod.rs
 ```
 
-**Expected:** Single call site; test fails if multiple composition paths detected.
-
-**Status:** Proposed (test written and passing).
+**Expected:** one `engine_for` function is found. It is the constructor the session uses. This search does not prove no other composition path exists.

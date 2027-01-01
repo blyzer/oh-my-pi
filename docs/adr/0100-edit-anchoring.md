@@ -14,10 +14,7 @@ Edits MUST be anchored by content hash (hashline or equivalent) and staged in a 
 ## Verify
 
 ```sh
-cargo test --test edit_anchoring --quiet
-rg -A5 "anchor|hashline|Session::stage" crates/edit
+cargo test -p omp-edit --test hashline_apply -- rejects_an_out_of_bounds_anchor --quiet
 ```
 
-**Expected:** Non-zero matches with no direct `std::fs::write` outside authority.
-
-**Status:** Proposed (test written and passing).
+**Expected:** that test passes. It rejects an edit whose hashline anchor is not in the file. This does not prove every dialect stages before writing.
