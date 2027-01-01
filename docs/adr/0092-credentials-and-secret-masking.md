@@ -82,6 +82,10 @@ rg -l "obfuscate_provider_messages" crates --glob '*.rs'
 
 **Expected:** the function is defined, and the only hit is `crates/ai/src/layer/secrets.rs`. This proves there is no other Rust caller in `crates/`. It does not capture a live model request, and it does not prove a secret cannot reach a provider by another path.
 
+## Settlement (2027-01-01)
+
+EGM pass on `22a595d0b6`, recorded in `docs/research/egm-0091-0092-0094-2027-01-01.md`. The Decision already requires masking model requests. The missing caller of `obfuscate_provider_messages` is an implementation gap, not an open choice. This pass does not add that caller.
+
 ## References
 
 - 0006 (policy on the host), 0018 (provider infrastructure), 0075 (credential placement),

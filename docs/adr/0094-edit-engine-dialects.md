@@ -13,7 +13,7 @@ Provenance: reconstructed from code and history (`5c35e7bc9c`, `a3fccb6150`); `P
 
 1. There is one `edit` tool. Its syntax is a registered revision (`family.n`), never a mutable mode flag. The selectable revisions are `hl.1`, `rep.2`, `patch.2`, `apply_patch.1` and `sloppy.1`. `rep.1` and `patch.1` are historical and MUST NOT be selectable.
 2. Parsing, matching, preview and staging for the five modes (hashline, replace, patch, apply_patch, sloppy) MUST live in `omp-edit`, pure over `FileSource` and `EditStore`. The host owns persisted bytes.
-3. Writes go through the envd document authority (versioned compare-and-swap, fuzzy three-way rebase, typed conflict ranges). This is an `AGENTS.md` rule and applies to every dialect.
+3. Writes go through the envd document authority (versioned compare-and-swap, exact three-way rebase, typed conflict ranges). This is an `AGENTS.md` rule and applies to every dialect.
 4. The revision is selected in this order, first match wins: embedder pin; strict-edit mode (`OMP_STRICT_EDIT_MODE`, forces `hl.1`); the catalog model rule; `OMP_EDIT_DIALECT`; the `sv_tools_edit_dialect` convar; `hl.1`.
 5. Model preference MUST be catalog data (`edit-revision` in KDL, 0017), never a model-name branch.
 6. A recorded call from another revision is shown to the model only through an explicit `lift` (0026).
@@ -57,7 +57,11 @@ rg -n "pub fn engine_for" crates/edit/src/modes/mod.rs
 
 ## Re-audit (2027-01-01)
 
-Anchoring, dialect selection and the one-engine rule are already this record, with the authority rule in 0091. `resolve_edit_revision` and `engine_for` are still the construction points. The residual gap is the one already named: the catalog rule is taken from the `default` role's model, not the model serving the turn. That is an amendment or a code fix for this record, not a new ADR number.
+Anchoring, dialect selection and the one-engine rule are already this record, with the authority rule in 0091. `resolve_edit_revision` and `engine_for` are still the construction points. Rule 4's catalog model rule is the `default` role's `edit_revision`, read by `configured_model_edit_revision`. That satisfies the written rule. It is not amended to require the model serving the turn.
+
+## Settlement (2027-01-01)
+
+EGM pass on `22a595d0b6`, recorded in `docs/research/egm-0091-0092-0094-2027-01-01.md`. Rule 4 stands as written. The `default` role catalog lookup is accepted. Rule 3's "fuzzy" wording was a quote of the old `AGENTS.md` line and now says exact, matching 0091.
 
 ## References
 

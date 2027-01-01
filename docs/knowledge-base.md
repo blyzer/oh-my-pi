@@ -111,7 +111,7 @@ prepare work; effects wait for committed canonical arguments journaled on the ca
 | --- | --- |
 | Extensions | Embedded free-threaded CPython only — no JS plugin runtime |
 | Shell | In-process bash + builtins; never shell out to `/bin/bash` |
-| Edits | Through envd document authority (CAS + fuzzy 3-way), never raw disk I/O |
+| Edits | Through envd document authority (CAS + exact 3-way), never raw disk I/O |
 | Tools | Fixed wire roster; long tail via `dyn` devices; `name@rev` identities |
 | Inference | Providers-as-data (catalog); no `model_id.contains` in Rust |
 | Prompts | Scribe banded slots; volatile facts never in stable prefix |

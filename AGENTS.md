@@ -581,7 +581,7 @@ clone).
   out to `/bin/bash` or resolve via `$PATH`. Session shell owns pgids,
   signal escalation (TERM → grace → KILL), persistent cwd/exports,
   process-tree cleanup.
-- File edits go through the envd document authority (versioned CAS + fuzzy
+- File edits go through the envd document authority (versioned CAS + exact
   3-way rebase, typed conflict ranges) — never pi's direct disk read/write.
 - Tools: minimal fixed wire roster; optional capabilities/MCP ride `dyn`
   builtin devices — NEVER pi's discoverable `loadMode`/dynamic schema
