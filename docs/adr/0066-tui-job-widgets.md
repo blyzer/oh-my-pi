@@ -338,7 +338,6 @@ Source: the council's conditional-decisions review of 2026-12-16, read against t
 
 ## Amendment (2026-12-16): owner acceptance wording
 
-- "Not owner-approved" describes the state before the owner decision recorded in the header (2026-12-03; recommended answers to O1 to O7). The label stays **Not started**. Implementation is gated by `cl_hub_job_output`, default off.
 - "Not owner-approved" describes the state before the owner decision recorded in the header (2026-12-03; recommended answers to O1 to O7). At that review, the implementation label stayed **Not started**. The current status is above. Implementation is gated by `cl_hub_job_output`, default off.
 
 ## References
