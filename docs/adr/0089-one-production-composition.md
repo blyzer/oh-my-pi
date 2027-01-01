@@ -1,6 +1,6 @@
 # 0089. One production composition: the driver composes, the app presents
 
-Status: proposed
+Status: accepted
 Date: 2026-12-26
 Area: foundations
 Provenance: `AGENTS.md` owner rule ("Architecture", "Composition/errors/state"), with history from

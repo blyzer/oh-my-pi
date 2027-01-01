@@ -1,6 +1,6 @@
 # 0095. One primitive per concern
 
-Status: proposed
+Status: accepted
 Date: 2026-12-26
 Area: foundations
 Provenance: owner rule in `AGENTS.md` ("Conventions", "Composition/errors/state", "Locked Deviations from pi": Runtime, Feature graphs); the `Cargo.toml` `[workspace.dependencies]` comment; commits `9726ff8d3d` (`Hash32`), `0232f2b4e8` (foldhash), `886f8807c9` (hashing strategy).

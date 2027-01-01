@@ -1,6 +1,6 @@
 # 0093. Earlier installs and foreign sessions are copied once into native form
 
-Status: proposed
+Status: accepted
 Date: 2026-12-26
 Area: state
 Provenance: reconstructed from code and history. The numbered "owner decisions" below are cited in comments under `crates/driver/src/v1_import/`; no record in `docs/adr/` holds their original text.

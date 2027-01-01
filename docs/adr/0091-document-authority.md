@@ -1,6 +1,6 @@
 # 0091. Documents have one authority: revisioned mutations and conflict-typed rebase
 
-Status: proposed
+Status: accepted
 Date: 2026-12-26
 Area: runtime
 Provenance: `AGENTS.md` owner rule ("Locked Deviations from pi") and `PHILOSOPHY.md` (lesson 4);

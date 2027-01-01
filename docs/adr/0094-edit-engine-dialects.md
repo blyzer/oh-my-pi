@@ -1,6 +1,6 @@
 # 0094. One edit engine speaks several versioned dialects
 
-Status: proposed
+Status: accepted
 Date: 2026-12-26
 Area: tools
 Provenance: reconstructed from code and history (`5c35e7bc9c`, `a3fccb6150`); `PHILOSOPHY.md` ("The two bets") states the force; the write path rule is an `AGENTS.md` owner rule ("Locked Deviations from pi").

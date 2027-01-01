@@ -1,6 +1,6 @@
 # 0092. Stored credentials are encrypted; secrets are masked where text leaves the machine
 
-Status: proposed
+Status: accepted
 Date: 2026-12-26
 Area: inference
 Provenance: reconstructed from code and history; no owner record for the storage or masking rules.

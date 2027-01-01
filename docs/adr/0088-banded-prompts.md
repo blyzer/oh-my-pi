@@ -1,6 +1,6 @@
 # 0088. Prompts are compiled templates assembled in stability bands
 
-Status: proposed
+Status: accepted
 Date: 2026-12-26
 Area: inference
 Provenance: `AGENTS.md` owner rule ("Locked Deviations from pi": Prompts), with history from

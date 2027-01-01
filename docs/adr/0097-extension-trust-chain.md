@@ -1,6 +1,6 @@
 # 0097. Extensions are locked, signed, and admitted by operator grant
 
-Status: proposed
+Status: accepted
 Date: 2026-12-26
 Area: control-plane
 Provenance: reconstructed from code and history (`7daefc7fd3`, `caea1609c7`). `AGENTS.md` names only the registry/trust dual-hash schema; no owner record states the rest.

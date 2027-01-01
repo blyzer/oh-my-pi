@@ -1,6 +1,6 @@
 # 0090. RPC parity with omp v1 is chosen per command and proven black-box
 
-Status: proposed
+Status: accepted
 Date: 2026-12-26
 Area: interface
 Provenance: reconstructed from code and history; no owner record. v1 table:

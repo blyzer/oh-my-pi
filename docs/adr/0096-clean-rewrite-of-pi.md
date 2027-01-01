@@ -1,6 +1,6 @@
 # 0096. A clean rewrite of pi: port behavior, not shape
 
-Status: proposed
+Status: accepted
 Date: 2026-12-26
 Area: foundations
 Provenance: owner rules in `AGENTS.md` ("Conventions", "Porting (from pi)", "Locked Deviations from pi") and `crates/core/src/dirs.rs`; commits `9c85c97b6a`, `7ec2f67917`, `c50bcce848`.
