@@ -2998,6 +2998,177 @@ mod tests {
 	}
 
 	#[tokio::test]
+	async fn a_stale_second_file_does_not_leave_the_first_rewrite() {
+		let project = tempfile::tempdir().expect("workspace");
+		let project_root = std::fs::canonicalize(project.path()).expect("canonical workspace");
+		let socket_dir = tempfile::tempdir().expect("socket directory");
+		let socket = socket_dir.path().join("document.sock");
+		let first_path = project_root.join("first.txt");
+		let second_path = project_root.join("second.txt");
+		std::fs::write(&first_path, "one\n").expect("first");
+		std::fs::write(&second_path, "two\n").expect("second");
+		let (server, host) = TestDocServer::start(&project_root, &socket).await;
+		let result = time::timeout(TEST_TIMEOUT, async {
+			let config = crate::docserver::ServerConfig::new(&project_root).expect("config");
+			let first_uri = Str::from(config.file_uri(&first_path).expect("first uri").to_string());
+			let second_uri = Str::from(
+				config
+					.file_uri(&second_path)
+					.expect("second uri")
+					.to_string(),
+			);
+			let cancel = CancellationToken::new();
+			let mut second = host
+				.open(second_uri.clone(), None, &cancel)
+				.await
+				.expect("open second");
+			let stale = second.revision().expect("stale revision");
+			let advanced = host
+				.commit(
+					&mut second,
+					file_commit_id(),
+					pb::TextMutation {
+						base_revision: None,
+						change:        Some(pb::text_mutation::Change::ProposedContent(
+							Bytes::from_static(b"TWO\n"),
+						)),
+						stale_policy:  pb::StalePolicy::Fail as i32,
+						format_policy: pb::FormatPolicy::Disabled as i32,
+					},
+					&cancel,
+				)
+				.await
+				.expect("advance second");
+			assert!(matches!(
+				advanced.outcome,
+				Some(commit_transaction_response::Outcome::Committed(_))
+			));
+			host.close(second, &cancel).await.expect("close second");
+			let mut first = host
+				.open(first_uri, None, &cancel)
+				.await
+				.expect("open first");
+			let first_revision = first.revision().expect("first revision");
+			let response = host
+				.commit_transaction(
+					file_commit_id(),
+					vec![
+						pb::DocumentMutation {
+							document:  Some(lease_target(&first)),
+							operation: Some(pb::document_mutation::Operation::Text(pb::TextMutation {
+								base_revision: Some(first_revision),
+								change:        Some(pb::text_mutation::Change::ProposedContent(
+									Bytes::from_static(b"ONE\n"),
+								)),
+								stale_policy:  pb::StalePolicy::RebaseNonOverlapping as i32,
+								format_policy: pb::FormatPolicy::Disabled as i32,
+							})),
+						},
+						pb::DocumentMutation {
+							document:  Some(pb::DocumentTarget {
+								target: Some(document_target::Target::Uri(second_uri.to_string())),
+							}),
+							operation: Some(pb::document_mutation::Operation::Text(pb::TextMutation {
+								base_revision: Some(stale),
+								change:        Some(pb::text_mutation::Change::ProposedContent(
+									Bytes::from_static(b"other\n"),
+								)),
+								stale_policy:  pb::StalePolicy::RebaseNonOverlapping as i32,
+								format_policy: pb::FormatPolicy::Disabled as i32,
+							})),
+						},
+					],
+					&cancel,
+				)
+				.await
+				.expect("two-file transaction");
+			assert!(
+				matches!(response.outcome, Some(commit_transaction_response::Outcome::Rejected(_))),
+				"a stale second file must reject the whole transaction: {:?}",
+				response.outcome
+			);
+			host.close(first, &cancel).await.expect("close first");
+			assert_eq!(std::fs::read(&first_path).expect("first bytes"), b"one\n");
+			assert_eq!(std::fs::read(&second_path).expect("second bytes"), b"TWO\n");
+		})
+		.await;
+		server.stop().await;
+		result.expect("conflict test timed out");
+	}
+
+	#[tokio::test]
+	async fn a_partial_commit_is_rolled_back_on_the_live_server() {
+		let project = tempfile::tempdir().expect("workspace");
+		let project_root = std::fs::canonicalize(project.path()).expect("canonical workspace");
+		let socket_dir = tempfile::tempdir().expect("socket directory");
+		let socket = socket_dir.path().join("document.sock");
+		let first_path = project_root.join("landed.txt");
+		std::fs::write(&first_path, "one\n").expect("first");
+		let (server, host) = TestDocServer::start(&project_root, &socket).await;
+		let result = time::timeout(TEST_TIMEOUT, async {
+			let config = crate::docserver::ServerConfig::new(&project_root).expect("config");
+			let uri = Str::from(config.file_uri(&first_path).expect("uri").to_string());
+			let cancel = CancellationToken::new();
+			let mut lease = host.open(uri.clone(), None, &cancel).await.expect("open");
+			let landed = host
+				.commit(
+					&mut lease,
+					file_commit_id(),
+					pb::TextMutation {
+						base_revision: None,
+						change:        Some(pb::text_mutation::Change::ProposedContent(
+							Bytes::from_static(b"LANDED\n"),
+						)),
+						stale_policy:  pb::StalePolicy::Fail as i32,
+						format_policy: pb::FormatPolicy::Disabled as i32,
+					},
+					&cancel,
+				)
+				.await
+				.expect("land first file");
+			let head = match landed.outcome {
+				Some(commit_transaction_response::Outcome::Committed(committed)) => {
+					committed.operations[0].head.clone().expect("landed head")
+				},
+				other => panic!("expected a committed head, got {other:?}"),
+			};
+			host.close(lease, &cancel).await.expect("close");
+			let partial = pb::TransactionPartiallyCommitted {
+				transaction_id:         file_commit_id(),
+				committed_operations:   vec![pb::OperationResult {
+					operation_index: 0,
+					head:            Some(head),
+					rebased:         false,
+					formatted:       false,
+					changed_ranges:  Vec::new(),
+					previous_uri:    String::new(),
+					diagnostics:     None,
+					format_drift:    None,
+				}],
+				failed_operation_index: 1,
+				reason:                 pb::TransactionRejectReason::OverlappingChange as i32,
+				message:                String::new(),
+			};
+			host
+				.rollback_landed_files(
+					&[(
+						first_path.clone(),
+						Bytes::from_static(b"one\n"),
+						Bytes::from_static(b"LANDED\n"),
+					)],
+					&partial,
+					&cancel,
+				)
+				.await
+				.expect("rollback");
+			assert_eq!(std::fs::read(&first_path).expect("restored"), b"one\n");
+		})
+		.await;
+		server.stop().await;
+		result.expect("rollback test timed out");
+	}
+
+	#[tokio::test]
 	async fn document_host_recovers_across_real_docserver_kill_gap_and_restart() {
 		let project = tempfile::tempdir().expect("document workspace");
 		let project_root =
