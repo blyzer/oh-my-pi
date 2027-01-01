@@ -54,15 +54,35 @@ pub fn credential_control_grants(
 		.collect()
 }
 
-/// The mask `compose_kernel` installs when a secret snapshot can be built.
-/// A missing home or an unreadable rules file leaves the kernel unmasked
-/// rather than failing composition.
-#[must_use]
+/// Why [`provider_mask`] did not produce a mask.
+#[derive(Debug, thiserror::Error)]
+pub enum ProviderMaskError {
+	/// The user configuration root could not be resolved.
+	#[error("user configuration root could not be resolved")]
+	ConfigRoot(#[from] omp_core::dirs::DataDirError),
+	/// The secret snapshot could not be built.
+	#[error("secret snapshot could not be built")]
+	Session(#[from] SecretSessionError),
+}
+
+/// The mask `compose_kernel` installs.
+///
+/// A missing secrets file is an empty rule list plus the built-in credential
+/// rules. A malformed file, a refused project file, or an unresolved
+/// configuration root is an error. Composition must not continue unmasked.
 pub fn provider_mask(
 	project_root: &Path,
 	trust: WorkspaceTrust,
-) -> Option<omp_ai::layer::secrets::ProviderMask> {
-	let agent_dir = omp_core::dirs::user_config_root().ok()?;
+) -> Result<omp_ai::layer::secrets::ProviderMask, ProviderMaskError> {
+	let agent_dir = omp_core::dirs::user_config_root()?;
+	provider_mask_from(&agent_dir, project_root, trust)
+}
+
+fn provider_mask_from(
+	agent_dir: &Path,
+	project_root: &Path,
+	trust: WorkspaceTrust,
+) -> Result<omp_ai::layer::secrets::ProviderMask, ProviderMaskError> {
 	let snapshot = SecretSessionSnapshot::build(
 		0,
 		&agent_dir.join(SECRETS_FILE),
@@ -70,9 +90,8 @@ pub fn provider_mask(
 		project_root,
 		trust,
 		[],
-	)
-	.ok()?;
-	Some(omp_ai::layer::secrets::ProviderMask::from_shared(snapshot.transform_handle()))
+	)?;
+	Ok(omp_ai::layer::secrets::ProviderMask::from_shared(snapshot.transform_handle()))
 }
 
 /// Builds one Core-owned masking authority over the immutable session rules.
@@ -103,6 +122,57 @@ pub fn credential_secret_control_factory(
 		Arc::from(snapshot.rules().to_vec()),
 		Arc::<str>::from(key::placeholder_key()),
 	)
+}
+
+#[cfg(test)]
+mod mask_tests {
+	use std::fs;
+
+	use omp_ext::workspace_trust::WorkspaceTrust;
+
+	use super::{
+		PROJECT_DIR, ProviderMaskError, SECRETS_FILE, provider_mask_from, session::SecretSessionError,
+	};
+
+	#[test]
+	fn a_malformed_secret_config_does_not_build_a_mask() {
+		let root = tempfile::tempdir().expect("tempdir");
+		let agent = root.path().join("agent");
+		let project = root.path().join("project");
+		fs::create_dir_all(&agent).expect("agent dir");
+		fs::create_dir_all(&project).expect("project dir");
+		fs::write(agent.join(SECRETS_FILE), "not: [valid\n").expect("malformed secrets");
+		let error = provider_mask_from(&agent, &project, WorkspaceTrust::Untrusted)
+			.expect_err("a malformed secrets file must fail closed");
+		assert!(
+			matches!(error, ProviderMaskError::Session(SecretSessionError::Config(_))),
+			"{error:?}"
+		);
+	}
+
+	#[cfg(unix)]
+	#[test]
+	fn a_refused_project_secret_file_does_not_build_a_mask() {
+		use std::os::unix::fs::symlink;
+
+		let scratch = tempfile::tempdir().expect("tempdir");
+		let agent = scratch.path().join("agent");
+		let project = scratch.path().join("project");
+		fs::create_dir_all(&agent).expect("agent dir");
+		fs::create_dir_all(project.join(PROJECT_DIR)).expect("project config dir");
+		fs::write(agent.join(SECRETS_FILE), "").expect("empty global secrets");
+		fs::write(scratch.path().join("elsewhere.yml"), "- type: plain\n  content: from-outside\n")
+			.expect("outside file");
+		symlink(scratch.path().join("elsewhere.yml"), project.join(PROJECT_DIR).join(SECRETS_FILE))
+			.expect("outside link");
+		let error = provider_mask_from(&agent, &project, WorkspaceTrust::Trusted)
+			.expect_err("a project secrets file outside the root must fail closed");
+		assert!(
+			matches!(error, ProviderMaskError::Session(SecretSessionError::Config(_))),
+			"{error:?}"
+		);
+		assert!(!error.to_string().contains("from-outside"), "the diagnostic never echoes content");
+	}
 }
 
 #[cfg(test)]

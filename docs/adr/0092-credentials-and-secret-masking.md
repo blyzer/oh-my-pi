@@ -85,7 +85,7 @@ rg -n "obfuscate_messages" crates/agent/src/loop.rs
 
 ## Settlement (2027-01-01)
 
-EGM pass on `22a595d0b6`, recorded in `docs/research/egm-0091-0092-0094-2027-01-01.md`. The Decision already requires masking model requests. `compose_kernel` now installs `ProviderMask` when a secret snapshot can be built. `Kernel::finish_request` masks the disposable projection, and `ToolCallReady` restores tool arguments. `SecretStreamRestorer` still has no caller. A snapshot that cannot be built leaves the kernel unmasked.
+EGM pass on `22a595d0b6`, recorded in `docs/research/egm-0091-0092-0094-2027-01-01.md`. The Decision already requires masking model requests. `compose_kernel` now installs `ProviderMask` when a secret snapshot can be built. `Kernel::finish_request` masks the disposable projection, and `ToolCallReady` restores tool arguments. `SecretStreamRestorer` still has no caller. A malformed or refused secrets file fails composition instead of continuing unmasked.
 
 ## References
 

@@ -3336,10 +3336,8 @@ pub async fn compose_kernel(
 		.with_hook_gate(Arc::clone(&admission_gate))
 		.with_session_state_bridge(con_journal.clone())
 		.with_session_state_bridge(Arc::clone(&rule_scope) as Arc<dyn omp_agent::SessionStateBridge>);
-	let kernel = match crate::secrets::provider_mask(&project_root, workspace_trust.trust()) {
-		Some(mask) => kernel.with_secret_mask(mask),
-		None => kernel,
-	};
+	let kernel = kernel
+		.with_secret_mask(crate::secrets::provider_mask(&project_root, workspace_trust.trust())?);
 	// The session's one approval authority, which the tool executor's admission
 	// queries use too. The daemon relays nothing but sandbox amendments yet:
 	// its dynamic-device admissions and privileged mutations still fail
