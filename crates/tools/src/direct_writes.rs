@@ -23,12 +23,14 @@ pub trait DirectWrites: fmt::Debug + Send + Sync {
 	/// The limit that holds now, or `None` where a tool may write as the user.
 	fn limit(&self) -> Option<&dyn LimitedWrites>;
 
-	/// Commits `content` through the document authority.
+	/// Commits every file in one document transaction.
 	///
-	/// The default is [`AuthorityWrite::Unsupported`]. An authority writer must
-	/// not fall back to its own disk write: a commit error is returned as `Err`.
-	fn commit_file(&self, path: &Path, content: &[u8]) -> io::Result<AuthorityWrite> {
-		let _ = (path, content);
+	/// Each item is `(path, previous, next)`. The default is
+	/// [`AuthorityWrite::Unsupported`]. An authority writer must not fall back
+	/// to its own disk write: a commit error is returned as `Err`. A later
+	/// conflict must not leave an earlier file committed.
+	fn commit_files(&self, files: &[(&Path, &[u8], &[u8])]) -> io::Result<AuthorityWrite> {
+		let _ = files;
 		Ok(AuthorityWrite::Unsupported)
 	}
 }

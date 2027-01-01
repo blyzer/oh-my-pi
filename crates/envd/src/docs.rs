@@ -1340,15 +1340,23 @@ impl DocumentHost {
 		Ok(response)
 	}
 
-	/// Commits `content` as the whole file through the document authority.
+	/// Commits every rewrite as one document transaction.
 	///
-	/// Called from `ast_edit`'s synchronous resolver. The commit runs on another
-	/// thread so a caller already on this runtime does not deadlock it.
-	pub(crate) fn commit_file_text_blocking(&self, path: &Path, content: &[u8]) -> io::Result<()> {
+	/// Each item is `(path, previous, next)`. A rejected transaction changes
+	/// nothing. A partial commit is rolled back to `previous` before this
+	/// returns an error.
+	pub(crate) fn commit_files_text_blocking(
+		&self,
+		files: &[(&Path, &[u8], &[u8])],
+	) -> io::Result<()> {
 		let host = self.clone();
-		let path = path.to_path_buf();
-		let content = Bytes::copy_from_slice(content);
-		let work = async move { host.commit_file_text(&path, content).await };
+		let owned = files
+			.iter()
+			.map(|(path, previous, next)| {
+				((*path).to_path_buf(), Bytes::copy_from_slice(previous), Bytes::copy_from_slice(next))
+			})
+			.collect::<Vec<_>>();
+		let work = async move { host.commit_files_text(owned).await };
 		let handle = tokio::runtime::Handle::try_current().map_err(|_| {
 			io::Error::new(io::ErrorKind::Unsupported, "document authority has no runtime")
 		})?;
@@ -1357,40 +1365,122 @@ impl DocumentHost {
 			.map_err(|_| io::Error::other("document authority commit thread panicked"))?
 	}
 
-	async fn commit_file_text(&self, path: &Path, content: Bytes) -> io::Result<()> {
-		let uri = url::Url::from_file_path(path)
-			.map_err(|()| io::Error::new(io::ErrorKind::InvalidInput, "path has no file URI"))?;
+	async fn commit_files_text(&self, files: Vec<(PathBuf, Bytes, Bytes)>) -> io::Result<()> {
+		if files.is_empty() {
+			return Ok(());
+		}
 		let cancel = CancellationToken::new();
-		let mut lease = self
-			.open(Str::new(uri.as_str()), None, &cancel)
-			.await
-			.map_err(|error| io::Error::other(error.to_string()))?;
-		let revision = lease
-			.revision()
-			.map_err(|error| io::Error::other(error.to_string()))?;
-		let mutation = pb::TextMutation {
-			base_revision: Some(revision),
-			change:        Some(pb::text_mutation::Change::ProposedContent(content)),
-			stale_policy:  pb::StalePolicy::RebaseNonOverlapping as i32,
-			format_policy: pb::FormatPolicy::Disabled as i32,
-		};
+		let mut leases = Vec::with_capacity(files.len());
+		let mut operations = Vec::with_capacity(files.len());
+		for (path, _previous, next) in &files {
+			let uri = url::Url::from_file_path(path)
+				.map_err(|()| io::Error::new(io::ErrorKind::InvalidInput, "path has no file URI"))?;
+			let lease = self
+				.open(Str::new(uri.as_str()), None, &cancel)
+				.await
+				.map_err(|error| io::Error::other(error.to_string()))?;
+			let revision = lease
+				.revision()
+				.map_err(|error| io::Error::other(error.to_string()))?;
+			operations.push(pb::DocumentMutation {
+				document:  Some(lease_target(&lease)),
+				operation: Some(pb::document_mutation::Operation::Text(pb::TextMutation {
+					base_revision: Some(revision),
+					change:        Some(pb::text_mutation::Change::ProposedContent(next.clone())),
+					stale_policy:  pb::StalePolicy::RebaseNonOverlapping as i32,
+					format_policy: pb::FormatPolicy::Disabled as i32,
+				})),
+			});
+			leases.push(lease);
+		}
 		let transaction_id = file_commit_id();
 		let response = self
-			.commit(&mut lease, transaction_id, mutation, &cancel)
+			.commit_transaction(transaction_id, operations, &cancel)
 			.await
 			.map_err(|error| io::Error::other(error.to_string()));
-		let closed = self.close(lease, &cancel).await;
-		let response = response?;
-		closed.map_err(|error| io::Error::other(error.to_string()))?;
-		match response.outcome {
+		let response = match response {
+			Ok(response) => response,
+			Err(error) => {
+				for lease in leases {
+					let _ = self.close(lease, &cancel).await;
+				}
+				return Err(error);
+			},
+		};
+		let settled = match response.outcome {
 			Some(commit_transaction_response::Outcome::Committed(_)) => Ok(()),
 			Some(commit_transaction_response::Outcome::Rejected(_)) => {
 				Err(io::Error::other("document authority rejected the rewrite"))
 			},
-			Some(commit_transaction_response::Outcome::PartiallyCommitted(_)) => {
-				Err(io::Error::other("document authority partially committed the rewrite"))
+			Some(commit_transaction_response::Outcome::PartiallyCommitted(partial)) => {
+				match self.rollback_landed_files(&files, &partial, &cancel).await {
+					Ok(()) => Err(io::Error::other(
+						"document authority rejected the rewrite and rolled back the files that landed",
+					)),
+					Err(error) => Err(error),
+				}
 			},
 			None => Err(io::Error::other("document authority omitted the commit outcome")),
+		};
+		for lease in leases {
+			if let Err(error) = self.close(lease, &cancel).await
+				&& settled.is_ok()
+			{
+				return Err(io::Error::other(error.to_string()));
+			}
+		}
+		settled
+	}
+
+	async fn rollback_landed_files(
+		&self,
+		files: &[(PathBuf, Bytes, Bytes)],
+		partial: &pb::TransactionPartiallyCommitted,
+		cancel: &CancellationToken,
+	) -> io::Result<()> {
+		let mut operations = Vec::new();
+		for operation in partial.committed_operations.iter().rev() {
+			let Some((_, previous, _)) = files.get(operation.operation_index as usize) else {
+				return Err(io::Error::other(
+					"partial transaction named an unknown file; rollback could not be planned",
+				));
+			};
+			let head = operation
+				.head
+				.as_ref()
+				.ok_or_else(|| io::Error::other("landed write omitted its head"))?;
+			let revision = head
+				.revision
+				.clone()
+				.ok_or_else(|| io::Error::other("landed write omitted its revision"))?;
+			let uri = head
+				.document
+				.as_ref()
+				.ok_or_else(|| io::Error::other("landed write omitted its URI"))?
+				.uri
+				.clone();
+			operations.push(pb::DocumentMutation {
+				document:  Some(pb::DocumentTarget { target: Some(document_target::Target::Uri(uri)) }),
+				operation: Some(pb::document_mutation::Operation::Text(pb::TextMutation {
+					base_revision: Some(revision),
+					change:        Some(pb::text_mutation::Change::ProposedContent(previous.clone())),
+					stale_policy:  pb::StalePolicy::Fail as i32,
+					format_policy: pb::FormatPolicy::Disabled as i32,
+				})),
+			});
+		}
+		if operations.is_empty() {
+			return Ok(());
+		}
+		let response = self
+			.commit_transaction(file_commit_id(), operations, cancel)
+			.await
+			.map_err(|error| io::Error::other(error.to_string()))?;
+		match response.outcome {
+			Some(commit_transaction_response::Outcome::Committed(_)) => Ok(()),
+			_ => Err(io::Error::other(
+				"document authority partially committed a rewrite and the rollback failed",
+			)),
 		}
 	}
 

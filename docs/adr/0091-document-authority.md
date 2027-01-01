@@ -83,7 +83,7 @@ The typed-rebase contract is already this record. `DocumentHost` now commits `as
 EGM pass on `22a595d0b6`, recorded in `docs/research/egm-0091-0092-0094-2027-01-01.md`. Five personas, one model family, so not an independent multi-model review. The Elephant checked the cited symbols.
 
 - Exact stands. `AGENTS.md` and `PHILOSOPHY.md` now say exact. The rebase code is not made fuzzy.
-- `ast_edit` is not an accepted exception. When its writer implements `commit_file`, including `DocumentHost`, the resolver commits through that method and does not rename the file itself. A non-authority writer still uses the disk path. No live document-server commit was run for this change.
+- `ast_edit` is not an accepted exception. When its writer implements `commit_files`, including `DocumentHost`, every prepared rewrite goes in one `commit_transaction`. A partial commit is rolled back to the previous bytes before the error is returned. A non-authority writer still uses the disk path. No live document-server commit was run for this change.
 
 ## References
 

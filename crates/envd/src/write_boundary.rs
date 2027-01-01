@@ -292,12 +292,11 @@ impl DirectWrites for DocumentHost {
 			.map(|boundary| boundary as &dyn LimitedWrites)
 	}
 
-	fn commit_file(
+	fn commit_files(
 		&self,
-		path: &std::path::Path,
-		content: &[u8],
+		files: &[(&std::path::Path, &[u8], &[u8])],
 	) -> std::io::Result<omp_tools::direct_writes::AuthorityWrite> {
-		self.commit_file_text_blocking(path, content)?;
+		self.commit_files_text_blocking(files)?;
 		Ok(omp_tools::direct_writes::AuthorityWrite::Committed)
 	}
 }

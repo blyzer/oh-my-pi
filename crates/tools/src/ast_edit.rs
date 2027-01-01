@@ -205,6 +205,7 @@ pub fn tool(
 	AstEdit { root, proposals, writes, spec: spec() }
 }
 
+#[derive(Clone)]
 struct Prepared {
 	absolute:     PathBuf,
 	relative:     Str,
@@ -616,40 +617,27 @@ impl StagedProposalAction for AstEditAction {
 }
 
 impl AstEditAction {
-	/// Writes every prepared file through the document authority.
+	/// Writes every prepared file through one document transaction.
 	///
 	/// `Ok(None)` means this writer is not an authority and the caller must
-	/// use its disk path. The first file decides. A later file that is not an
-	/// authority is an error, because an earlier file may already have
-	/// committed.
+	/// use its disk path.
 	fn apply_through_authority(&self) -> Result<Option<serde_json::Value>, ProposalActionError> {
-		let mut committed = false;
-		for item in &self.prepared {
-			match self
-				.writes
-				.commit_file(&item.absolute, item.updated.as_bytes())
-			{
-				Ok(crate::direct_writes::AuthorityWrite::Unsupported) if !committed => {
-					return Ok(None);
-				},
-				Ok(crate::direct_writes::AuthorityWrite::Unsupported) => {
-					return Err(ProposalActionError::Io {
-						path:   item.absolute.clone(),
-						source: std::io::Error::other(
-							"document authority stopped before every rewrite committed",
-						),
-					});
-				},
-				Ok(crate::direct_writes::AuthorityWrite::Committed) => committed = true,
-				Err(source) => {
-					return Err(ProposalActionError::Io { path: item.absolute.clone(), source });
-				},
-			}
-		}
-		if committed {
-			self.applied(None).map(Some)
-		} else {
-			Ok(None)
+		let files = self
+			.prepared
+			.iter()
+			.map(|item| (item.absolute.as_path(), item.original.as_slice(), item.updated.as_bytes()))
+			.collect::<Vec<_>>();
+		match self.writes.commit_files(&files) {
+			Ok(crate::direct_writes::AuthorityWrite::Unsupported) => Ok(None),
+			Ok(crate::direct_writes::AuthorityWrite::Committed) => self.applied(None).map(Some),
+			Err(source) => Err(ProposalActionError::Io {
+				path: self
+					.prepared
+					.first()
+					.map(|item| item.absolute.clone())
+					.unwrap_or_default(),
+				source,
+			}),
 		}
 	}
 
@@ -1112,29 +1100,40 @@ mod tests {
 				None
 			}
 
-			fn commit_file(&self, path: &Path, content: &[u8]) -> std::io::Result<AuthorityWrite> {
-				self
-					.committed
-					.lock()
-					.expect("lock")
-					.push((path.to_path_buf(), content.to_vec()));
+			fn commit_files(
+				&self,
+				files: &[(&Path, &[u8], &[u8])],
+			) -> std::io::Result<AuthorityWrite> {
+				let mut committed = self.committed.lock().expect("lock");
+				assert!(committed.is_empty(), "one transaction, not one call per file");
+				for (path, _previous, next) in files {
+					committed.push(((*path).to_path_buf(), next.to_vec()));
+				}
 				Ok(AuthorityWrite::Committed)
 			}
 		}
 
 		let root = tempfile::tempdir().expect("tempdir");
 		let path = root.path().join("sample.rs");
+		let other = root.path().join("other.rs");
 		fs::write(&path, b"fn old() {}\n").expect("fixture");
+		fs::write(&other, b"fn other() {}\n").expect("other fixture");
 		let authority = Arc::new(Authority { committed: std::sync::Mutex::new(Vec::new()) });
 		let mut staged = action(root.path(), &path, b"fn old() {}\n", "fn new() {}\n");
+		let mut second = staged.prepared[0].clone();
+		second.absolute = other.clone();
+		second.updated = "fn changed() {}\n".to_owned();
+		staged.prepared.push(second);
 		staged.writes = authority.clone();
 		staged
 			.finalize(&ProposalDecision::Resolve { reason: sf!("Apply the reviewed rewrite.") })
 			.expect("authority commit");
 		assert_eq!(fs::read(&path).expect("unchanged disk"), b"fn old() {}\n");
 		let committed = authority.committed.lock().expect("lock");
-		assert_eq!(committed.len(), 1);
+		assert_eq!(committed.len(), 2, "both files go in one commit_files call");
 		assert_eq!(committed[0].1, b"fn new() {}\n");
+		assert_eq!(committed[1].1, b"fn changed() {}\n");
+		assert_eq!(fs::read(&other).expect("other unchanged"), b"fn other() {}\n");
 	}
 
 	#[test]
