@@ -1956,6 +1956,30 @@ mod sandbox_tests {
 		Ok(())
 	}
 
+	/// A compound command whose redirection fails ends alone: the message goes
+	/// where its standard error points and the list around it goes on. Found by
+	/// [`wrapped_property_tests`], where the message raced the redirected
+	/// output.
+	#[cfg(unix)]
+	#[tokio::test(flavor = "multi_thread")]
+	async fn a_failed_redirection_of_a_compound_command_ends_that_command_only()
+	-> crate::TestResult<()> {
+		for command in [
+			"while :; do break; done <&9",
+			"if :; then :; fi <&9",
+			"{ :; } <&9",
+			"(:) <&9",
+			"[[ a ]] <&9",
+		] {
+			let dir = tempfile::tempdir()?;
+			let script = std::format!("{{ {command}; echo \"status $?\"; }} >out 2>&1");
+			run_fd_script(&script, dir.path(), None, false).await?;
+			let out = fs::read_to_string(dir.path().join("out"))?;
+			assert_eq!(out, "error: bad file descriptor: 9\nstatus 1\n", "{command}");
+		}
+		Ok(())
+	}
+
 	/// A stage that waits for input in a builtin does not keep the stage before
 	/// it from going on. Found by [`wrapped_property_tests`] as a rare hang;
 	/// with a single worker, which the reading stage would block, it is a

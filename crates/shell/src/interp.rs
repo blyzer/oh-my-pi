@@ -1443,7 +1443,10 @@ impl<SE: extensions::ShellExtensions> ExecuteInPipeline<SE> for ast::Command {
 					mut shell => {
 						if let Some(redirects) = redirects {
 							for redirect in &redirects.0 {
-								setup_redirect(&mut shell, &mut params, redirect).await?;
+								if let Err(error) = setup_redirect(&mut shell, &mut params, redirect).await
+								{
+									return fail_redirected_command(&shell, &params, error);
+								}
 							}
 						}
 
@@ -1462,7 +1465,11 @@ impl<SE: extensions::ShellExtensions> ExecuteInPipeline<SE> for ast::Command {
 				// Set up any additional redirects.
 				if let Some(redirects) = redirects {
 					for redirect in &redirects.0 {
-						setup_redirect(&mut pipeline_context.shell, &mut params, redirect).await?;
+						if let Err(error) =
+							setup_redirect(&mut pipeline_context.shell, &mut params, redirect).await
+						{
+							return fail_redirected_command(&pipeline_context.shell, &params, error);
+						}
 					}
 				}
 
@@ -1484,6 +1491,17 @@ impl<SE: extensions::ShellExtensions> ExecuteInPipeline<SE> for ast::Command {
 			},
 		}
 	}
+}
+
+/// Ends a command whose redirection failed, and that command only. The message
+/// goes to the standard error that the redirections before the failed one left.
+/// A sandbox denial and an interruption still end the script.
+fn fail_redirected_command<SE: extensions::ShellExtensions>(
+	shell: &Shell<SE>,
+	params: &ExecutionParameters,
+	error: error::Error,
+) -> Result<ExecutionSpawnResult, error::Error> {
+	commands::contain_stage_error(Err(error), shell, &mut params.stderr(shell)).map(Into::into)
 }
 
 enum WhileOrUntil {
