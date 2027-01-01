@@ -1118,7 +1118,7 @@ mod tests {
 
 		#[derive(Debug)]
 		struct Authority {
-			committed: std::sync::Mutex<Vec<(PathBuf, Vec<u8>)>>,
+			committed: parking_lot::Mutex<Vec<(PathBuf, Vec<u8>)>>,
 		}
 
 		impl DirectWrites for Authority {
@@ -1130,7 +1130,7 @@ mod tests {
 				&self,
 				files: &[(&Path, &[u8], &[u8], &[u8])],
 			) -> std::io::Result<AuthorityWrite> {
-				let mut committed = self.committed.lock().expect("lock");
+				let mut committed = self.committed.lock();
 				assert!(committed.is_empty(), "one transaction, not one call per file");
 				for (path, _previous, next, _revision) in files {
 					committed.push(((*path).to_path_buf(), next.to_vec()));
@@ -1144,7 +1144,7 @@ mod tests {
 		let other = root.path().join("other.rs");
 		fs::write(&path, b"fn old() {}\n").expect("fixture");
 		fs::write(&other, b"fn other() {}\n").expect("other fixture");
-		let authority = Arc::new(Authority { committed: std::sync::Mutex::new(Vec::new()) });
+		let authority = Arc::new(Authority { committed: parking_lot::Mutex::new(Vec::new()) });
 		let mut staged = action(root.path(), &path, b"fn old() {}\n", "fn new() {}\n");
 		let mut second = staged.prepared[0].clone();
 		second.absolute = other.clone();
@@ -1155,7 +1155,7 @@ mod tests {
 			.finalize(&ProposalDecision::Resolve { reason: sf!("Apply the reviewed rewrite.") })
 			.expect("authority commit");
 		assert_eq!(fs::read(&path).expect("unchanged disk"), b"fn old() {}\n");
-		let committed = authority.committed.lock().expect("lock");
+		let committed = authority.committed.lock();
 		assert_eq!(committed.len(), 2, "both files go in one commit_files call");
 		assert_eq!(committed[0].1, b"fn new() {}\n");
 		assert_eq!(committed[1].1, b"fn changed() {}\n");

@@ -1365,10 +1365,8 @@ impl DocumentHost {
 		let lease = self
 			.open(Str::new(uri.as_str()), None, &cancel)
 			.await
-			.map_err(|error| io::Error::other(error.to_string()))?;
-		let revision = lease
-			.revision()
-			.map_err(|error| io::Error::other(error.to_string()))?;
+			.map_err(|error| io::Error::other(error))?;
+		let revision = lease.revision().map_err(|error| io::Error::other(error))?;
 		let response = self
 			.read(
 				&lease,
@@ -1379,8 +1377,8 @@ impl DocumentHost {
 			)
 			.await;
 		let closed = self.close(lease, &cancel).await;
-		let response = response.map_err(|error| io::Error::other(error.to_string()))?;
-		closed.map_err(|error| io::Error::other(error.to_string()))?;
+		let response = response.map_err(|error| io::Error::other(error))?;
+		closed.map_err(|error| io::Error::other(error))?;
 		let bytes = match response.body {
 			Some(read_document_response::Body::Content(content)) => content.to_vec(),
 			_ => return Err(io::Error::other("document authority omitted the file bytes")),
@@ -1388,7 +1386,7 @@ impl DocumentHost {
 		let mut encoded = Vec::new();
 		revision
 			.encode(&mut encoded)
-			.map_err(|error| io::Error::other(error.to_string()))?;
+			.map_err(|error| io::Error::other(error))?;
 		Ok((bytes, encoded))
 	}
 
@@ -1422,14 +1420,13 @@ impl DocumentHost {
 			return Ok(());
 		}
 		let cancel = CancellationToken::new();
-		let mut leases = Vec::with_capacity(files.len());
 		let mut operations = Vec::with_capacity(files.len());
 		for (path, _previous, next, pinned) in &files {
 			if pinned.is_empty() {
 				return Err(io::Error::other("ast_edit preview did not pin an authority revision"));
 			}
-			let revision = pb::Revision::decode(pinned.as_ref())
-				.map_err(|error| io::Error::other(error.to_string()))?;
+			let revision =
+				pb::Revision::decode(pinned.as_ref()).map_err(|error| io::Error::other(error))?;
 			let uri = url::Url::from_file_path(path)
 				.map_err(|()| io::Error::new(io::ErrorKind::InvalidInput, "path has no file URI"))?;
 			operations.push(pb::DocumentMutation {
@@ -1448,16 +1445,8 @@ impl DocumentHost {
 		let response = self
 			.commit_transaction(transaction_id, operations, &cancel)
 			.await
-			.map_err(|error| io::Error::other(error.to_string()));
-		let response = match response {
-			Ok(response) => response,
-			Err(error) => {
-				for lease in leases {
-					let _ = self.close(lease, &cancel).await;
-				}
-				return Err(error);
-			},
-		};
+			.map_err(|error| io::Error::other(error));
+		let response = response?;
 		let settled = match response.outcome {
 			Some(commit_transaction_response::Outcome::Committed(_)) => Ok(()),
 			Some(commit_transaction_response::Outcome::Rejected(_)) => {
@@ -1473,13 +1462,6 @@ impl DocumentHost {
 			},
 			None => Err(io::Error::other("document authority omitted the commit outcome")),
 		};
-		for lease in leases {
-			if let Err(error) = self.close(lease, &cancel).await
-				&& settled.is_ok()
-			{
-				return Err(io::Error::other(error.to_string()));
-			}
-		}
 		settled
 	}
 
@@ -1526,7 +1508,7 @@ impl DocumentHost {
 		let response = self
 			.commit_transaction(file_commit_id(), operations, cancel)
 			.await
-			.map_err(|error| io::Error::other(error.to_string()))?;
+			.map_err(|error| io::Error::other(error))?;
 		match response.outcome {
 			Some(commit_transaction_response::Outcome::Committed(_)) => Ok(()),
 			_ => Err(io::Error::other(
