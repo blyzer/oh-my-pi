@@ -3364,6 +3364,358 @@ async fn named_process_attach_has_no_gap_between_backlog_and_future_output() {
 	);
 }
 
+/// Starts a real named process, preserving the existing scoped-relay refusal
+/// contract.
+async fn start_tail_process(
+	harness: &Harness,
+	name: &str,
+	source: &str,
+) -> Option<v1::ProcessStarted> {
+	let started = time::timeout(
+		Duration::from_secs(10),
+		harness.client().start_process(
+			&omp_core::EnvPath::new(cwd_uri(harness.root.path())).expect("typed cwd"),
+			StartProcess {
+				name: name.into(),
+				spec: Some(ProcessSpec {
+					source: Some(Script { text: source.into(), ..Default::default() }),
+					..Default::default()
+				}),
+				..Default::default()
+			},
+		),
+	)
+	.await
+	.expect("start tail process timeout");
+	match started {
+		Ok(started) => {
+			assert!(!scoped_relay_refused(), "a scoped process started on a refusing host");
+			Some(started)
+		},
+		Err(refused) => {
+			assert_scoped_refusal(&refused, "start tail process");
+			None
+		},
+	}
+}
+
+/// Uses attachment events, not a timer or process-list polling, to observe
+/// exit.
+async fn collect_tail_process(
+	client: &EnvClient,
+	started: &v1::ProcessStarted,
+) -> (Vec<u8>, v1::ProcessInfo) {
+	time::timeout(Duration::from_secs(10), async {
+		let mut attachment = client
+			.attach_output(v1::AttachOutput {
+				name: started.name.clone(),
+				generation: started.generation,
+				max_bytes: 64 * 1024,
+				..Default::default()
+			})
+			.await
+			.expect("attach tail process");
+		let Some(ProcessAttachmentEvent::Attached(attached)) =
+			attachment.next_event().await.expect("attachment header")
+		else {
+			panic!("expected OutputAttached");
+		};
+		assert_eq!(attached.name, started.name);
+		assert_eq!(attached.generation, started.generation);
+		let mut next = attached.log_start_offset;
+		let mut bytes = Vec::new();
+		let terminal = loop {
+			match attachment
+				.next_event()
+				.await
+				.expect("process event")
+				.expect("process stays attached")
+			{
+				ProcessAttachmentEvent::Output(output) => {
+					assert!(!output.data.is_empty());
+					assert_eq!(output.log_offset, next, "output must be contiguous");
+					next += output.data.len() as u64;
+					bytes.extend_from_slice(&output.data);
+				},
+				ProcessAttachmentEvent::State(state) => {
+					let process = state.process.expect("process state payload");
+					assert_eq!(process.generation, started.generation);
+					if process.status.is_some() {
+						break process;
+					}
+				},
+				ProcessAttachmentEvent::Attached(_) => panic!("duplicate attachment header"),
+			}
+		};
+		attachment.cancel();
+		assert!(!bytes.is_empty(), "the process must produce real output");
+		assert_eq!(terminal.state, v1::ProcessState::Exited as i32);
+		assert_eq!(terminal.status.as_ref().and_then(|status| status.exit_code), Some(0));
+		assert_eq!(terminal.log_start_offset, attached.log_start_offset);
+		assert_eq!(terminal.log_end_offset, next);
+		(bytes, terminal)
+	})
+	.await
+	.expect("tail process exit timeout")
+}
+
+#[tokio::test]
+async fn tail_output_history_ends_at_the_live_start() {
+	const HISTORY: &[u8] = b"history-one\nhistory-two\n";
+	const LIVE: &[u8] = b"live-after\n";
+	let harness = Harness::start(Registry::new()).await;
+	let client = harness.client();
+	let Some(started) =
+		start_tail_process(&harness, "tail-boundary", "printf 'history-one\\nhistory-two\\n'; cat")
+			.await
+	else {
+		return;
+	};
+	// cat blocks on stdin; observing the marker proves all history was logged.
+	time::timeout(Duration::from_secs(10), async {
+		let mut observer = client
+			.attach_output(v1::AttachOutput {
+				name: started.name.clone(),
+				generation: started.generation,
+				max_bytes: 64 * 1024,
+				..Default::default()
+			})
+			.await
+			.expect("attach history marker observer");
+		let mut observed = Vec::new();
+		while observed.len() < HISTORY.len() {
+			match observer
+				.next_event()
+				.await
+				.expect("marker event")
+				.expect("marker stream")
+			{
+				ProcessAttachmentEvent::Output(output) => {
+					assert!(!output.data.is_empty());
+					assert_eq!(output.log_offset, observed.len() as u64);
+					observed.extend_from_slice(&output.data);
+				},
+				ProcessAttachmentEvent::State(state) => {
+					assert!(
+						state
+							.process
+							.as_ref()
+							.is_some_and(|process| process.status.is_none()),
+						"process must remain blocked on the input handshake"
+					);
+				},
+				ProcessAttachmentEvent::Attached(attached) => {
+					assert_eq!(attached.generation, started.generation);
+					assert_eq!(attached.log_start_offset, 0);
+				},
+			}
+		}
+		assert_eq!(observed, HISTORY);
+		observer.cancel();
+	})
+	.await
+	.expect("history marker timeout");
+
+	let mut tail = time::timeout(
+		Duration::from_secs(10),
+		client.tail_output(omp_env::TailOutput {
+			name:          started.name.clone().into(),
+			generation:    started.generation,
+			history_bytes: 8,
+		}),
+	)
+	.await
+	.expect("tail establishment timeout")
+	.expect("tail established");
+	let history = tail
+		.next_event()
+		.await
+		.expect("history event")
+		.expect("nonempty history");
+	let omp_env::OutputTailEvent::History { offset, data, aligned_at_start } = history else {
+		panic!("expected history first, got {history:?}");
+	};
+	assert!(!data.is_empty());
+	assert!(!aligned_at_start);
+	assert_eq!(data.as_ref(), &HISTORY[HISTORY.len() - 9..], "8 bytes plus boundary context");
+	assert_eq!(offset, (HISTORY.len() - 9) as u64);
+	let boundary = offset + data.len() as u64;
+	assert_eq!(boundary, HISTORY.len() as u64);
+
+	// Only now release live bytes, so they cannot accidentally be read as history.
+	time::timeout(Duration::from_secs(10), async {
+		client
+			.send_process_input(v1::SendInput {
+				name: started.name.clone(),
+				generation: started.generation,
+				input: Some(v1::send_input::Input::Data(Bytes::from_static(LIVE))),
+				..Default::default()
+			})
+			.await
+			.expect("send live marker");
+		client
+			.send_process_input(v1::SendInput {
+				name: started.name.clone(),
+				generation: started.generation,
+				input: Some(v1::send_input::Input::Eof(true)),
+				..Default::default()
+			})
+			.await
+			.expect("close process input");
+		let mut next = boundary;
+		let mut live = Vec::new();
+		loop {
+			match tail
+				.next_event()
+				.await
+				.expect("live tail event")
+				.expect("tail stays open until exit")
+			{
+				omp_env::OutputTailEvent::Output { offset, data } => {
+					assert!(!data.is_empty());
+					assert_eq!(
+						offset, next,
+						"history and live output must abut without a gap or replay"
+					);
+					next += data.len() as u64;
+					live.extend_from_slice(&data);
+				},
+				omp_env::OutputTailEvent::State(state) => {
+					let process = state.process.expect("live process state");
+					assert_eq!(process.generation, started.generation);
+					if let Some(status) = process.status {
+						assert_eq!(process.state, v1::ProcessState::Exited as i32);
+						assert_eq!(status.exit_code, Some(0));
+						assert_eq!(process.log_end_offset, next);
+						break;
+					}
+				},
+				omp_env::OutputTailEvent::History { .. } => panic!("history must be emitted once"),
+			}
+		}
+		assert_eq!(live, LIVE);
+	})
+	.await
+	.expect("live marker and exit timeout");
+}
+
+#[tokio::test]
+async fn tail_output_reads_an_exited_generation() {
+	let harness = Harness::start(Registry::new()).await;
+	let client = harness.client();
+	let Some(started) =
+		start_tail_process(&harness, "tail-exited", "printf 'retained-history\\n'").await
+	else {
+		return;
+	};
+	let (observed, terminal) = collect_tail_process(client, &started).await;
+	assert_eq!(observed, b"retained-history\n");
+	time::timeout(Duration::from_secs(10), async {
+		let mut tail = client
+			.tail_output(omp_env::TailOutput {
+				name:          started.name.clone().into(),
+				generation:    started.generation,
+				history_bytes: 64 * 1024,
+			})
+			.await
+			.expect("tail an already exited generation");
+		let Some(omp_env::OutputTailEvent::History { offset, data, aligned_at_start }) =
+			tail.next_event().await.expect("retained history event")
+		else {
+			panic!("exited generation must retain history");
+		};
+		assert!(!data.is_empty());
+		assert_eq!(data.as_ref(), observed);
+		assert_eq!(offset, terminal.log_start_offset);
+		assert_eq!(offset + data.len() as u64, terminal.log_end_offset);
+		assert!(aligned_at_start);
+		let Some(omp_env::OutputTailEvent::State(state)) =
+			tail.next_event().await.expect("retained terminal event")
+		else {
+			panic!("expected terminal state immediately after history");
+		};
+		assert_eq!(state.process, Some(terminal));
+	})
+	.await
+	.expect("exited generation tail timeout");
+}
+
+#[tokio::test]
+async fn tail_output_rejects_a_stale_generation() {
+	let harness = Harness::start(Registry::new()).await;
+	let client = harness.client();
+	let Some(started) =
+		start_tail_process(&harness, "tail-stale", "printf 'generation-output\\n'").await
+	else {
+		return;
+	};
+	let (old_output, _) = collect_tail_process(client, &started).await;
+	assert_eq!(old_output, b"generation-output\n");
+	let restarted = time::timeout(
+		Duration::from_secs(10),
+		client.restart_process(v1::RestartProcess {
+			name: started.name.clone(),
+			generation: started.generation,
+			wire_revision: SCHEMA_REV,
+			..Default::default()
+		}),
+	)
+	.await
+	.expect("restart timeout")
+	.expect("restart a retained process");
+	assert_eq!(restarted.name, started.name);
+	assert!(restarted.generation > started.generation);
+	let (new_output, terminal) = collect_tail_process(client, &restarted).await;
+	// A restart keeps the process log and appends the new generation's bytes.
+	assert_eq!(new_output, [old_output.as_slice(), b"generation-output\n"].concat());
+
+	time::timeout(Duration::from_secs(10), async {
+		let stale = client
+			.tail_output(omp_env::TailOutput {
+				name:          started.name.clone().into(),
+				generation:    started.generation,
+				history_bytes: 64 * 1024,
+			})
+			.await
+			.expect_err("the replaced generation must not attach");
+		assert!(
+			matches!(stale, omp_env::ClientError::Protocol(ref error)
+			if error.code == v1::ProtocolErrorCode::PreconditionFailed as i32),
+			"{stale:?}"
+		);
+		// The same name still resolves for the replacement, not just an absent job.
+		let mut current = client
+			.tail_output(omp_env::TailOutput {
+				name:          restarted.name.into(),
+				generation:    restarted.generation,
+				history_bytes: 64 * 1024,
+			})
+			.await
+			.expect("replacement generation remains tail-able");
+		let Some(omp_env::OutputTailEvent::History { offset, data, .. }) = current
+			.next_event()
+			.await
+			.expect("replacement history event")
+		else {
+			panic!("replacement generation must retain output");
+		};
+		assert!(!data.is_empty());
+		assert_eq!(data.as_ref(), new_output);
+		assert_eq!(offset, terminal.log_start_offset);
+		assert_eq!(offset + data.len() as u64, terminal.log_end_offset);
+		let Some(omp_env::OutputTailEvent::State(state)) = current
+			.next_event()
+			.await
+			.expect("replacement terminal state")
+		else {
+			panic!("expected replacement terminal state");
+		};
+		assert_eq!(state.process, Some(terminal));
+	})
+	.await
+	.expect("stale and replacement tail timeout");
+}
+
 #[tokio::test]
 async fn timeout_cancel_and_workspace_cancel_have_distinct_truth() {
 	let root = tempfile::tempdir().expect("workspace");

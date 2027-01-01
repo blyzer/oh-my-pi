@@ -910,8 +910,10 @@ pub enum OutputTailEvent {
 /// its live attachment.
 #[derive(Debug)]
 pub struct OutputTail {
-	/// The live attachment; `None` only after drop.
-	live:    Option<ProcessAttachment>,
+	/// Cancels the live request, including when setup is dropped before return.
+	_guard:  RunGuard,
+	/// The live attachment.
+	live:    ProcessAttachment,
 	/// The history event, delivered once before live output.
 	pending: Option<OutputTailEvent>,
 }
@@ -925,10 +927,7 @@ impl OutputTail {
 		if let Some(history) = self.pending.take() {
 			return Ok(Some(history));
 		}
-		let Some(live) = self.live.as_mut() else {
-			return Ok(None);
-		};
-		match live.next_event().await? {
+		match self.live.next_event().await? {
 			Some(ProcessAttachmentEvent::Output(output)) => {
 				Ok(Some(OutputTailEvent::Output { offset: output.log_offset, data: output.data }))
 			},
@@ -937,14 +936,6 @@ impl OutputTail {
 				Err(ClientError::UnexpectedResponse { expected: "process output or state" })
 			},
 			None => Ok(None),
-		}
-	}
-}
-
-impl Drop for OutputTail {
-	fn drop(&mut self) {
-		if let Some(live) = self.live.take() {
-			live.cancel();
 		}
 	}
 }
@@ -2659,25 +2650,22 @@ impl EnvClient {
 	pub async fn tail_output(&self, request: TailOutput) -> Result<OutputTail, ClientError> {
 		let name = request.name.to_string();
 		let history_bytes = request.history_bytes.clamp(1, MAX_TAIL_HISTORY_BYTES);
-		let mut live = self
-			.attach_output(AttachOutput {
-				name: name.clone(),
-				generation: request.generation,
-				after_sequence: u64::MAX,
-				max_bytes: 1,
-				..AttachOutput::default()
-			})
+		let (stream, guard) = self
+			.open_guarded(
+				client_frame::Body::AttachOutput(AttachOutput {
+					name: name.clone(),
+					generation: request.generation,
+					after_sequence: u64::MAX,
+					max_bytes: 1,
+					..AttachOutput::default()
+				}),
+				None,
+			)
 			.await?;
-		let attached = match live.next_event().await {
-			Ok(Some(ProcessAttachmentEvent::Attached(attached))) => attached,
-			Ok(_) => {
-				live.cancel();
-				return Err(ClientError::UnexpectedResponse { expected: "OutputAttached" });
-			},
-			Err(error) => {
-				live.cancel();
-				return Err(error);
-			},
+		let mut live = ProcessAttachment { stream };
+		let attached = match live.next_event().await? {
+			Some(ProcessAttachmentEvent::Attached(attached)) => attached,
+			_ => return Err(ClientError::UnexpectedResponse { expected: "OutputAttached" }),
 		};
 		let start = attached.log_start_offset;
 		let end = attached.log_end_offset;
@@ -2686,22 +2674,12 @@ impl EnvClient {
 		let pending = if end == cursor {
 			None
 		} else {
-			match self
+			let data = self
 				.read_tail_history(&name, request.generation, cursor, end - cursor)
-				.await
-			{
-				Ok(data) => Some(OutputTailEvent::History {
-					offset: cursor,
-					data,
-					aligned_at_start: cursor == 0,
-				}),
-				Err(error) => {
-					live.cancel();
-					return Err(error);
-				},
-			}
+				.await?;
+			Some(OutputTailEvent::History { offset: cursor, data, aligned_at_start: cursor == 0 })
 		};
-		Ok(OutputTail { live: Some(live), pending })
+		Ok(OutputTail { _guard: guard, live, pending })
 	}
 
 	/// Reads the bounded history from `after_sequence` until its state frame,
@@ -2713,15 +2691,19 @@ impl EnvClient {
 		after_sequence: u64,
 		max_bytes: u64,
 	) -> Result<Bytes, ClientError> {
-		let mut history = self
-			.attach_output(AttachOutput {
-				name: name.to_owned(),
-				generation,
-				after_sequence,
-				max_bytes,
-				..AttachOutput::default()
-			})
+		let (stream, _guard) = self
+			.open_guarded(
+				client_frame::Body::AttachOutput(AttachOutput {
+					name: name.to_owned(),
+					generation,
+					after_sequence,
+					max_bytes,
+					..AttachOutput::default()
+				}),
+				None,
+			)
 			.await?;
+		let mut history = ProcessAttachment { stream };
 		let mut data = BytesMut::new();
 		loop {
 			match history.next_event().await {
@@ -2733,7 +2715,6 @@ impl EnvClient {
 				Err(error) => return Err(error),
 			}
 		}
-		history.cancel();
 		Ok(data.freeze())
 	}
 
