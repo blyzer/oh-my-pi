@@ -1,10 +1,14 @@
 //! Process-level secret policy and composition.
 
-use std::{collections::BTreeMap, sync::Arc};
+use std::{collections::BTreeMap, path::Path, sync::Arc};
 
 use omp_ai::auth::AuthControlHandle;
 use omp_core::Str;
 use omp_envd::worker::ExtHostSpec;
+use omp_ext::workspace_trust::{
+	WorkspaceTrust,
+	inventory::{PROJECT_DIR, SECRETS_FILE},
+};
 use omp_secrets::SecretMaskingAuthority;
 
 use crate::auth_backend::{CredentialControlGrant, CredentialSecretControlFactory};
@@ -48,6 +52,27 @@ pub fn credential_control_grants(
 			})
 		})
 		.collect()
+}
+
+/// The mask `compose_kernel` installs when a secret snapshot can be built.
+/// A missing home or an unreadable rules file leaves the kernel unmasked
+/// rather than failing composition.
+#[must_use]
+pub fn provider_mask(
+	project_root: &Path,
+	trust: WorkspaceTrust,
+) -> Option<omp_ai::layer::secrets::ProviderMask> {
+	let agent_dir = omp_core::dirs::user_config_root().ok()?;
+	let snapshot = SecretSessionSnapshot::build(
+		0,
+		&agent_dir.join(SECRETS_FILE),
+		&project_root.join(PROJECT_DIR).join(SECRETS_FILE),
+		project_root,
+		trust,
+		[],
+	)
+	.ok()?;
+	Some(omp_ai::layer::secrets::ProviderMask::from_shared(snapshot.transform_handle()))
 }
 
 /// Builds one Core-owned masking authority over the immutable session rules.

@@ -496,6 +496,10 @@ pub struct Kernel<C> {
 	mailbox_rx:            flume::Receiver<Up>,
 	/// Reply channels of the approval prompts journaled from the mailbox.
 	approvals:             crate::ApprovalDesk,
+	/// Masks configured secrets on the disposable provider projection and
+	/// restores them in model-authored tool arguments. Absent when composition
+	/// could not build a secret snapshot.
+	secret_mask:           Option<omp_ai::layer::secrets::ProviderMask>,
 }
 
 impl<C> Kernel<C> {
@@ -543,6 +547,7 @@ impl<C> Kernel<C> {
 			wire: crate::roster::WireRoster::default(),
 			mailbox_tx,
 			mailbox_rx,
+			secret_mask: None,
 		}
 	}
 
@@ -632,6 +637,14 @@ impl<C> Kernel<C> {
 	#[must_use]
 	pub fn with_route_facts(mut self, route: RouteFacts) -> Self {
 		self.route = route;
+		self
+	}
+
+	/// Installs the session secret mask. Composition sets this when a snapshot
+	/// can be built. A missing mask does not invent one.
+	#[must_use]
+	pub fn with_secret_mask(mut self, mask: omp_ai::layer::secrets::ProviderMask) -> Self {
+		self.secret_mask = Some(mask);
 		self
 	}
 
@@ -2416,6 +2429,9 @@ impl<C: Inference> Kernel<C> {
 				);
 			}
 		}
+		if let Some(mask) = &self.secret_mask {
+			mask.obfuscate_messages(&mut messages);
+		}
 		Ok((
 			ChatRequest {
 				messages: messages.into(),
@@ -3012,8 +3028,11 @@ impl<C: Inference> Kernel<C> {
 							return Ok(Fold::ToolScopedAbort(reason));
 						}
 					},
-					ChatEvent::ToolCallReady { index, call } => {
+					ChatEvent::ToolCallReady { index, mut call } => {
 						had_tool_calls = true;
+						if let Some(mask) = &self.secret_mask {
+							mask.restore_arguments(&mut call.arguments);
+						}
 						let args = serde_json::value::to_raw_value(call.arguments.as_value())?;
 						let (entry, identity, mut prepared, refused, deferred) = if let Some(streaming) =
 							pending.remove(&index)
