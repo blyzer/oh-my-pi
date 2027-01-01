@@ -2752,3 +2752,127 @@ mod daemon_amendment {
 		}
 	}
 }
+
+/// ADR 0066 S1: the `/hub` inspector shows the newest output line of a running
+/// detached shell job, drops its feed when the inspector is hidden, reads the
+/// history again when it returns, and leaves the terminal restored.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn chat_tui_hub_shows_live_job_output_through_resize_and_clean_quit() {
+	use std::os::unix::fs::PermissionsExt;
+	omp_e2e::support::install_omp_binary_env().expect("install Cargo-built omp binary");
+	let scratch = tempfile::tempdir().expect("scratch root");
+	fs::set_permissions(scratch.path(), <fs::Permissions>::from_mode(0o700))
+		.expect("secure scratch root");
+	let project = scratch.path().join("project");
+	fs::create_dir(&project).expect("project directory");
+	let project = fs::canonicalize(&project).expect("canonical project root");
+	let metadata_dir = project.join(".omp");
+	fs::create_dir(&metadata_dir).expect("project metadata directory");
+	fs::set_permissions(&metadata_dir, <fs::Permissions>::from_mode(0o755))
+		.expect("use standard project metadata permissions");
+	let home = project.parent().expect("project parent").join("home");
+	trust_workspace(&project, &home);
+	// Written before spawn: the harness writes its own only when absent.
+	let config = home.join(omp_core::dirs::CONFIG_DIR_NAME);
+	fs::create_dir_all(&config).expect("config directory");
+	fs::write(config.join("config.cfg"), "cl_startup_check_update 0\ncl_hub_job_output 1\n")
+		.expect("user config");
+
+	let gateway_socket = scratch.path().join("gateway.sock");
+	let debug_socket = scratch.path().join("tui-debug.sock");
+	// Neither awaited line appears in the command text, so only output matches.
+	let command = "printf 'live-%s\\n' one; while [ ! -e go ]; do sleep 0.1; done; printf \
+	               'live-%s\\n' two; sleep 60";
+	let gateway = ScriptedGateway::start_with_scripts(scratch.path(), &gateway_socket, vec![
+		tool_script(&[(
+			"detached-shell",
+			"bash",
+			json!({"i": "Starting background job", "command": command, "async": true}),
+		)]),
+		metered_text_script("The job is running in the background."),
+	])
+	.await;
+	let session_path = scratch.path().join("p7-hub-output.oms");
+	seed_session(&session_path);
+	gateway.release(0);
+	gateway.release(1);
+
+	let binary = omp_e2e::support::omp_binary().expect("locate omp binary");
+	let args = vec![
+		"chat".to_owned(),
+		"--model".to_owned(),
+		gateway.model.clone(),
+		"--project".to_owned(),
+		project.display().to_string(),
+		"--gateway".to_owned(),
+		gateway_socket.display().to_string(),
+		"--session".to_owned(),
+		session_path.display().to_string(),
+		"--envd-idle-timeout".to_owned(),
+		"2".to_owned(),
+		"--approval-mode".to_owned(),
+		"yolo".to_owned(),
+	];
+	let mut process = PtyChild::spawn_sized(&binary, &args, &project, &debug_socket, 40, 120);
+	let raw_capture = process.raw.clone();
+	let mut debug =
+		DebugClient::connect(&debug_socket, Instant::now() + READY_TIMEOUT, &mut process);
+	wait_snapshot(&mut debug, &raw_capture, "chat shell ready", |snapshot| {
+		snapshot.combined().contains(COMPOSER_PROMPT)
+	});
+	debug.keys("'start a background job' enter");
+	wait_snapshot(&mut debug, &raw_capture, "detached turn settled", |snapshot| {
+		snapshot
+			.combined()
+			.contains("The job is running in the background.")
+	});
+
+	debug.keys("'/hub' enter");
+	// The row under the inspector's `Output` heading, right of the split divider.
+	let output_row = |snapshot: &Snapshot| -> Option<String> {
+		let pane = |line: &str| line.rsplit('│').nth(1).map(|pane| pane.trim().to_owned());
+		let mut rows = snapshot.text.lines();
+		rows.find(|line| pane(line).is_some_and(|pane| pane.starts_with("Output")))?;
+		rows.next().and_then(pane)
+	};
+	let first = wait_snapshot(&mut debug, &raw_capture, "first output line", |snapshot| {
+		output_row(snapshot).as_deref() == Some("live-one")
+	});
+	assert!(!first.text.contains("live-two"), "{}", first.text);
+	fs::write(project.join("go"), "").expect("release the job");
+	wait_snapshot(&mut debug, &raw_capture, "second output line", |snapshot| {
+		output_row(snapshot).as_deref() == Some("live-two")
+	});
+
+	process.resize(30, 90);
+	debug
+		.op("resize")
+		.unwrap_or_else(|error| panic!("resize injection failed: {error}"));
+	wait_snapshot(&mut debug, &raw_capture, "inspector hidden", |snapshot| {
+		snapshot.text.contains("Agent Hub") && output_row(snapshot).is_none()
+	});
+	process.resize(40, 120);
+	debug
+		.op("resize")
+		.unwrap_or_else(|error| panic!("resize injection failed: {error}"));
+	let reopened = wait_snapshot(&mut debug, &raw_capture, "history read again", |snapshot| {
+		output_row(snapshot).as_deref() == Some("live-two")
+	});
+
+	// A modal overlay ignores `C-c`, so close the hub first.
+	debug.keys("escape");
+	wait_snapshot(&mut debug, &raw_capture, "hub closed", |snapshot| {
+		!snapshot.text.contains("Agent Hub")
+	});
+	debug.keys("ctrl+c ctrl+c");
+	drop(debug);
+	let before = process.before.clone();
+	let (status, raw, stdout, stderr, after) = process.wait(READY_TIMEOUT);
+	let diagnostics = format!(
+		"status={status}\nstdout={stdout}\nstderr={stderr}\nlast frame={}\nraw={}",
+		reopened.text,
+		visible(&raw),
+	);
+	assert!(status.success(), "omp chat did not exit cleanly\n{diagnostics}");
+	assert_restored(&raw, &before, &after, &diagnostics);
+}

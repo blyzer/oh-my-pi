@@ -343,7 +343,13 @@ struct HubOutput {
 	revision: u64,
 }
 
-/// The part of a detached job's `data` that says who owns it.
+/// The part of a detached job's `data` that says who owns it: the verdict
+/// nests the job reference under `job`.
+#[derive(serde::Deserialize)]
+struct DetachedData {
+	job: DetachedOwner,
+}
+
 #[derive(serde::Deserialize)]
 struct DetachedOwner {
 	owner: JobOwner,
@@ -1084,8 +1090,8 @@ impl AgentHub {
 		let job = self
 			.selected_job()
 			.filter(|job| job.status.as_str() == "running" && job.kind.as_str() == "tool")?;
-		let data = serde_json::from_str::<DetachedOwner>(job.data.as_deref()?).ok()?;
-		match data.owner {
+		let data = serde_json::from_str::<DetachedData>(job.data.as_deref()?).ok()?;
+		match data.job.owner {
 			JobOwner::NamedProcess { name, generation } => {
 				Some(OutputKey { job: job.id.clone(), name, generation })
 			},
@@ -2431,7 +2437,7 @@ mod tests {
 		JobRow {
 			kind: Str::new_static("tool"),
 			data: Some(sf!(
-				r#"{{"owner":{{"kind":"named_process","name":"{id}","generation":{generation}}}}}"#
+				r#"{{"job":{{"owner":{{"kind":"named_process","name":"{id}","generation":{generation}}}}}}}"#
 			)),
 			..job(id)
 		}
@@ -2477,7 +2483,7 @@ mod tests {
 	#[test]
 	fn other_jobs_open_no_feed() {
 		let agent_loop = JobRow {
-			data: Some(Str::new_static(r#"{"owner":{"kind":"agent_loop","agent_id":"a"}}"#)),
+			data: Some(Str::new_static(r#"{"job":{"owner":{"kind":"agent_loop","agent_id":"a"}}}"#)),
 			..shell_job("alpha", 1)
 		};
 		let malformed = JobRow { data: Some(Str::new_static("{")), ..shell_job("alpha", 1) };
