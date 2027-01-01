@@ -73,6 +73,15 @@ Unverified:
 - `docs/py/13-inference.md` says the store's master key comes from the OS keychain; the default
   read here is the local key file.
 
+## Verify
+
+```sh
+rg -n "fn obfuscate_provider_messages" crates/ai/src/layer/secrets.rs
+rg -l "obfuscate_provider_messages" crates --glob '*.rs'
+```
+
+**Expected:** the function is defined, and the only hit is `crates/ai/src/layer/secrets.rs`. This proves there is no other Rust caller in `crates/`. It does not capture a live model request, and it does not prove a secret cannot reach a provider by another path.
+
 ## References
 
 - 0006 (policy on the host), 0018 (provider infrastructure), 0075 (credential placement),

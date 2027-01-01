@@ -65,6 +65,20 @@ Unverified:
 - How subagent diffs (0007) are applied back relative to this authority was not traced.
 - No test was run.
 
+## Verify
+
+```sh
+rg -n "pub fn rebase_edits" crates/envd/src/docserver/rebase.rs
+rg -n "StalePolicy::RebaseNonOverlapping" crates/tools/src/edit.rs
+rg -n "fn validate_revisions" crates/tools/src/ast_edit.rs
+```
+
+**Expected:** rebase is implemented in envd, the edit tool submits `RebaseNonOverlapping`, and `ast_edit` has its own revision check. This does not run `p1_doc_race`, and it does not prove `ast_edit` is the only writer outside the authority.
+
+## Re-audit (2027-01-01)
+
+The typed-rebase contract is already this record. The two residual gaps are already named here: `ast_edit` still bypasses the authority (`crates/tools/src/ast_edit.rs`), and the implemented rebase is exact while `AGENTS.md` says fuzzy. Both need an owner decision (amend this record or change the code). Neither is a new decision, so no new ADR number is added.
+
 ## References
 
 - 0006 (policy on the host), 0007 (subagent filesystem isolation), 0028 (in-process shell),

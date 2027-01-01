@@ -46,6 +46,16 @@ Gaps:
 
 Unverified: nothing was run; rules 3 and 8 were read only in `crates/ext` and the install path, not for every caller.
 
+## Verify
+
+```sh
+rg -n "pub const LOCK_VERSION: u32 = 2" crates/ext/src/lock.rs
+rg -n "pub fn validate_shadow_consent" crates/ext/src/index.rs
+rg -l "validate_shadow_consent" crates --glob '*.rs'
+```
+
+**Expected:** the lock version is 2, the consent function exists, and the only hit is `crates/ext/src/index.rs`. This proves it has no other Rust caller in `crates/`. It does not prove signatures are re-checked when a locked extension is loaded.
+
 ## References
 
 - `crates/ext/README.md`, `crates/ext/src/trust.rs`, `crates/ext/src/index.rs`, `crates/ext/src/lock.rs`

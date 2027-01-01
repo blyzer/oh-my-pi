@@ -46,6 +46,19 @@ Gaps:
 
 Unverified: no tests were run; the byte-identity of error messages (rule 7) and the document-authority path (rule 3) were not traced for each dialect.
 
+## Verify
+
+```sh
+rg -n "pub fn resolve_edit_revision" crates/tools/src/edit.rs
+rg -n "pub fn engine_for" crates/edit/src/modes/mod.rs
+```
+
+**Expected:** the revision cascade and the single mode-engine constructor are present. This does not prove the dialect follows the model serving the turn, and it does not prove model-facing errors are byte-identical to v1.
+
+## Re-audit (2027-01-01)
+
+Anchoring, dialect selection and the one-engine rule are already this record, with the authority rule in 0091. `resolve_edit_revision` and `engine_for` are still the construction points. The residual gap is the one already named: the catalog rule is taken from the `default` role's model, not the model serving the turn. That is an amendment or a code fix for this record, not a new ADR number.
+
 ## References
 
 - `PHILOSOPHY.md`, "The two bets"; `AGENTS.md`, "Locked Deviations from pi"

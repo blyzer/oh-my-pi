@@ -82,6 +82,15 @@ Unverified:
   `<system-notice>`.
 - Only the Anthropic codec's marker placement was read.
 
+## Verify
+
+```sh
+rg -n "fn canonical_source_is_deterministic_for_one_dom" crates/agent/src/prompt/mod.rs
+rg -n "fn project_request" crates/agent/src/loop.rs
+```
+
+**Expected:** the determinism test and `project_request` are present. This proves the banded source has a determinism test. It does not prove `SlotAssembler` is unused: `p5_prefix_stability` and `prompt_golden` construct one. It does not prove extension slots never reach a prompt.
+
 ## References
 
 - 0004 (prompts derive from the tree), 0024 (stable roster and prefix), 0036 (Python extensions),

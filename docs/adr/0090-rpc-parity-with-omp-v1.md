@@ -80,6 +80,15 @@ Unverified:
   boundary; whether journal `patch` payloads fall under that rule needs the owner.
 - Tests were read in part and not run.
 
+## Verify
+
+```sh
+rg -n "unknown_command" crates/app/src/rpc_mode.rs
+rg -n "fn rpc_prompt_is_acknowledged_then_emits_one_terminal_agent_end" crates/app/tests/it/rpc_spine.rs
+```
+
+**Expected:** unknown commands are rejected, and the rpc spine test file exists. This does not count the 30 unhandled v1 commands, and it does not prove field shapes match v1.
+
 ## References
 
 - 0001 (modes), 0003 (session tree), 0005 (actors), 0014 (command stream), 0069 (RPC clients),

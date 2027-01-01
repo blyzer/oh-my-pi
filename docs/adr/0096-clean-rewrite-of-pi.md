@@ -44,6 +44,15 @@ Open points:
 
 Unverified: no whole-tree audit for leftover shims or aliases was done, and no `PI_*` use outside `crates/*/src` was searched for.
 
+## Verify
+
+```sh
+rg -n 'CONFIG_DIR_NAME: &str = ".o2"' crates/core/src/dirs.rs
+rg -n 'PROJECT_DIR: &str = ".omp"' crates/core/src/workspace_trust.rs
+```
+
+**Expected:** user config defaults to `.o2`, and the project directory is still `.omp`. This does not prove `PI_*` is unread outside the v1 importer, and it does not audit leftover shims.
+
 ## References
 
 - `AGENTS.md`, `PHILOSOPHY.md` ("Clean cutover, always"), `crates/core/src/dirs.rs`

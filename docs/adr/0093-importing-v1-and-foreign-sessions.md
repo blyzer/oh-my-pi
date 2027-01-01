@@ -51,6 +51,15 @@ Gaps:
 
 Unverified: no build, test or import was run for this record.
 
+## Verify
+
+```sh
+rg -n "pub fn first_run" crates/driver/src/v1_import/mod.rs
+rg -n "pub enum ForeignFormat" crates/app/src/session_import.rs
+```
+
+**Expected:** first-run import and the foreign-format enum are present. This does not prove the Claude/Codex path publishes atomically, and it does not prove a pi-session importer is absent.
+
 ## References
 
 - `crates/driver/src/v1_import/{mod,step,sessions,settings,agents,locate}.rs`, `crates/app/src/session_import.rs`, `crates/driver/README.md`

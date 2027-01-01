@@ -45,6 +45,16 @@ Gaps:
 
 Unverified: nothing was built. `Cargo.lock` was not traced to show which features reach a default build (rule 8).
 
+## Verify
+
+```sh
+rg -n "pub struct Hash32" crates/core/src/hash32.rs
+rg -n "fn fast_hash64_is_deterministic_and_spreads" crates/core/src/fasthash.rs
+rg -n 'getrandom = "0.2"' crates/serve/Cargo.toml
+```
+
+**Expected:** `Hash32` and the foldhash determinism test exist, and `omp-serve` still pins `getrandom`. This does not prove every member uses workspace versions, and it does not run `just lint-locked-maps`.
+
 ## References
 
 - `AGENTS.md`, `Cargo.toml`, `clippy.toml`, `justfile`
