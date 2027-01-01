@@ -640,6 +640,11 @@ impl AstEditAction {
 	/// `Ok(None)` means this writer is not an authority and the caller must
 	/// use its disk path.
 	fn apply_through_authority(&self) -> Result<Option<serde_json::Value>, ProposalActionError> {
+		if let Some(limit) = self.writes.limit() {
+			for item in &self.prepared {
+				limit.admit(&item.absolute)?;
+			}
+		}
 		let files = self
 			.prepared
 			.iter()

@@ -293,6 +293,9 @@ impl DirectWrites for DocumentHost {
 	}
 
 	fn read_base(&self, path: &std::path::Path) -> std::io::Result<Option<(Vec<u8>, Vec<u8>)>> {
+		if self.write_boundary().is_none() {
+			return Ok(None);
+		}
 		self.read_base_blocking(path).map(Some)
 	}
 
@@ -300,6 +303,12 @@ impl DirectWrites for DocumentHost {
 		&self,
 		files: &[(&std::path::Path, &[u8], &[u8], &[u8])],
 	) -> std::io::Result<omp_tools::direct_writes::AuthorityWrite> {
+		// No sandbox boundary: the session writes as the user, including
+		// through its own links, and keeps the recovery snapshot. The
+		// authority path does neither.
+		if self.write_boundary().is_none() {
+			return Ok(omp_tools::direct_writes::AuthorityWrite::Unsupported);
+		}
 		self.commit_files_text_blocking(files)?;
 		Ok(omp_tools::direct_writes::AuthorityWrite::Committed)
 	}
