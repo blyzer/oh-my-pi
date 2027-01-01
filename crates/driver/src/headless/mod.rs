@@ -33,6 +33,10 @@ pub enum HeadlessError {
 	/// The user configuration root could not be resolved.
 	#[error("user configuration root could not be resolved")]
 	ConfigRoot(#[from] omp_core::dirs::DataDirError),
+	/// A secret snapshot could not be built, so composition must not continue
+	/// unmasked.
+	#[error(transparent)]
+	Secrets(#[from] crate::secrets::ProviderMaskError),
 	/// Catalog, inference, or credential composition failed.
 	#[error("production inference composition failed")]
 	Registry(#[from] crate::registry::RegistryError),

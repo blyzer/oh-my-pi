@@ -77,10 +77,15 @@ Unverified:
 
 ```sh
 rg -n "fn obfuscate_provider_messages" crates/ai/src/layer/secrets.rs
-rg -l "obfuscate_provider_messages" crates --glob '*.rs'
+rg -n "fn obfuscate_messages" crates/ai/src/layer/secrets.rs
+rg -n "obfuscate_messages" crates/agent/src/loop.rs
 ```
 
-**Expected:** the function is defined, and the only hit is `crates/ai/src/layer/secrets.rs`. This proves there is no other Rust caller in `crates/`. It does not capture a live model request, and it does not prove a secret cannot reach a provider by another path.
+**Expected:** the function is defined, and `finish_request` calls `obfuscate_messages`. This proves the mask function and the kernel call exist. It does not prove a snapshot was built, it does not capture a live model request, and it does not prove a secret cannot reach a provider by another path.
+
+## Settlement (2027-01-01)
+
+EGM pass on `22a595d0b6`, recorded in `docs/research/egm-0091-0092-0094-2027-01-01.md`. The Decision already requires masking model requests. `compose_kernel` now installs `ProviderMask` when a secret snapshot can be built. `Kernel::finish_request` masks the disposable projection, and `ToolCallReady` restores tool arguments. `SecretStreamRestorer` still has no caller. A malformed or refused secrets file fails composition instead of continuing unmasked.
 
 ## References
 

@@ -12,6 +12,30 @@ use omp_secrets::{
 
 use crate::call::{ContentPart, Message, OpaqueJson, Role, ToolResultContent};
 
+/// Shared session transform used on the outbound model request and on the
+/// tool arguments that come back.
+#[derive(Clone)]
+pub struct ProviderMask(Arc<parking_lot::Mutex<SecretObfuscator>>);
+
+impl ProviderMask {
+	/// Wraps one already-built session transform.
+	#[must_use]
+	pub fn from_shared(inner: Arc<parking_lot::Mutex<SecretObfuscator>>) -> Self {
+		Self(inner)
+	}
+
+	/// Masks one disposable provider projection. The journal copy is not this
+	/// slice.
+	pub fn obfuscate_messages(&self, messages: &mut [Message]) {
+		obfuscate_provider_messages(messages, &mut self.0.lock());
+	}
+
+	/// Restores one model-authored argument object before local execution.
+	pub fn restore_arguments(&self, arguments: &mut OpaqueJson) {
+		restore_model_arguments(arguments, &self.0.lock());
+	}
+}
+
 /// Applies the provider-bound transform after semantic projection and before
 /// codec encoding.
 ///

@@ -56,8 +56,7 @@ Gaps:
   (`validate_revisions`), with `fs::write` restores when a later file fails. It takes a recovery
   snapshot under `.omp/recovery/ast-edit/`, but gets no revision, rebase or typed conflict, and a
   change that lands between its last check and the rename is overwritten.
-- `AGENTS.md` and `PHILOSOPHY.md` say "fuzzy 3-way rebase". The implemented rebase is not fuzzy.
-  The owner has to choose which text is right.
+- `AGENTS.md` and `PHILOSOPHY.md` now say exact, matching `rebase_edits`. The earlier "fuzzy" wording was the drift.
 
 Unverified:
 
@@ -77,7 +76,14 @@ rg -n "fn validate_revisions" crates/tools/src/ast_edit.rs
 
 ## Re-audit (2027-01-01)
 
-The typed-rebase contract is already this record. The two residual gaps are already named here: `ast_edit` still bypasses the authority (`crates/tools/src/ast_edit.rs`), and the implemented rebase is exact while `AGENTS.md` says fuzzy. Both need an owner decision (amend this record or change the code). Neither is a new decision, so no new ADR number is added.
+The typed-rebase contract is already this record. `DocumentHost` now commits `ast_edit` bytes through the authority. A writer that does not implement `commit_file` still uses its own disk path.
+
+## Settlement (2027-01-01)
+
+EGM pass on `22a595d0b6`, recorded in `docs/research/egm-0091-0092-0094-2027-01-01.md`. Five personas, one model family, so not an independent multi-model review. The Elephant checked the cited symbols.
+
+- Exact stands. `AGENTS.md` and `PHILOSOPHY.md` now say exact. The rebase code is not made fuzzy.
+- `ast_edit` is not an accepted exception. When its writer implements `commit_files`, including `DocumentHost`, every prepared rewrite goes in one `commit_transaction`. A partial commit is rolled back to the previous bytes before the error is returned. A non-authority writer still uses the disk path. No live document-server commit was run for this change.
 
 ## References
 

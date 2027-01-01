@@ -1,10 +1,14 @@
 //! Process-level secret policy and composition.
 
-use std::{collections::BTreeMap, sync::Arc};
+use std::{collections::BTreeMap, path::Path, sync::Arc};
 
 use omp_ai::auth::AuthControlHandle;
 use omp_core::Str;
 use omp_envd::worker::ExtHostSpec;
+use omp_ext::workspace_trust::{
+	WorkspaceTrust,
+	inventory::{PROJECT_DIR, SECRETS_FILE},
+};
 use omp_secrets::SecretMaskingAuthority;
 
 use crate::auth_backend::{CredentialControlGrant, CredentialSecretControlFactory};
@@ -18,7 +22,7 @@ pub mod env;
 pub mod key;
 /// Immutable per-session snapshot composition.
 pub mod session;
-use session::SecretSessionSnapshot;
+use session::{SecretSessionError, SecretSessionSnapshot};
 
 /// Lowers the host-held credential grants into the exact Core-side grants
 /// consumed by the credential CONTROL factory.
@@ -50,6 +54,46 @@ pub fn credential_control_grants(
 		.collect()
 }
 
+/// Why [`provider_mask`] did not produce a mask.
+#[derive(Debug, thiserror::Error)]
+pub enum ProviderMaskError {
+	/// The user configuration root could not be resolved.
+	#[error("user configuration root could not be resolved")]
+	ConfigRoot(#[from] omp_core::dirs::DataDirError),
+	/// The secret snapshot could not be built.
+	#[error("secret snapshot could not be built")]
+	Session(#[from] SecretSessionError),
+}
+
+/// The mask `compose_kernel` installs.
+///
+/// A missing secrets file is an empty rule list plus the built-in credential
+/// rules. A malformed file, a refused project file, or an unresolved
+/// configuration root is an error. Composition must not continue unmasked.
+pub fn provider_mask(
+	project_root: &Path,
+	trust: WorkspaceTrust,
+) -> Result<omp_ai::layer::secrets::ProviderMask, ProviderMaskError> {
+	let agent_dir = omp_core::dirs::user_config_root()?;
+	provider_mask_from(&agent_dir, project_root, trust)
+}
+
+fn provider_mask_from(
+	agent_dir: &Path,
+	project_root: &Path,
+	trust: WorkspaceTrust,
+) -> Result<omp_ai::layer::secrets::ProviderMask, ProviderMaskError> {
+	let snapshot = SecretSessionSnapshot::build(
+		0,
+		&agent_dir.join(SECRETS_FILE),
+		&project_root.join(PROJECT_DIR).join(SECRETS_FILE),
+		project_root,
+		trust,
+		[],
+	)?;
+	Ok(omp_ai::layer::secrets::ProviderMask::from_shared(snapshot.transform_handle()))
+}
+
 /// Builds one Core-owned masking authority over the immutable session rules.
 pub fn core_secret_masking_authority(
 	snapshot: &SecretSessionSnapshot,
@@ -78,6 +122,59 @@ pub fn credential_secret_control_factory(
 		Arc::from(snapshot.rules().to_vec()),
 		Arc::<str>::from(key::placeholder_key()),
 	)
+}
+
+#[cfg(test)]
+mod mask_tests {
+	use std::fs;
+
+	use omp_ext::workspace_trust::WorkspaceTrust;
+
+	use super::{
+		PROJECT_DIR, ProviderMaskError, SECRETS_FILE, provider_mask_from, session::SecretSessionError,
+	};
+
+	#[test]
+	fn a_malformed_secret_config_does_not_build_a_mask() {
+		let root = tempfile::tempdir().expect("tempdir");
+		let agent = root.path().join("agent");
+		let project = root.path().join("project");
+		fs::create_dir_all(&agent).expect("agent dir");
+		fs::create_dir_all(&project).expect("project dir");
+		fs::write(agent.join(SECRETS_FILE), "not: [valid\n").expect("malformed secrets");
+		let Err(error) = provider_mask_from(&agent, &project, WorkspaceTrust::Untrusted) else {
+			panic!("a malformed secrets file must fail closed");
+		};
+		assert!(
+			matches!(error, ProviderMaskError::Session(SecretSessionError::Config(_))),
+			"{error:?}"
+		);
+	}
+
+	#[cfg(unix)]
+	#[test]
+	fn a_refused_project_secret_file_does_not_build_a_mask() {
+		use std::os::unix::fs::symlink;
+
+		let scratch = tempfile::tempdir().expect("tempdir");
+		let agent = scratch.path().join("agent");
+		let project = scratch.path().join("project");
+		fs::create_dir_all(&agent).expect("agent dir");
+		fs::create_dir_all(project.join(PROJECT_DIR)).expect("project config dir");
+		fs::write(agent.join(SECRETS_FILE), "").expect("empty global secrets");
+		fs::write(scratch.path().join("elsewhere.yml"), "- type: plain\n  content: from-outside\n")
+			.expect("outside file");
+		symlink(scratch.path().join("elsewhere.yml"), project.join(PROJECT_DIR).join(SECRETS_FILE))
+			.expect("outside link");
+		let Err(error) = provider_mask_from(&agent, &project, WorkspaceTrust::Trusted) else {
+			panic!("a project secrets file outside the root must fail closed");
+		};
+		assert!(
+			matches!(error, ProviderMaskError::Session(SecretSessionError::Config(_))),
+			"{error:?}"
+		);
+		assert!(!error.to_string().contains("from-outside"), "the diagnostic never echoes content");
+	}
 }
 
 #[cfg(test)]

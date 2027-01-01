@@ -205,6 +205,7 @@ pub fn tool(
 	AstEdit { root, proposals, writes, spec: spec() }
 }
 
+#[derive(Clone)]
 struct Prepared {
 	absolute:     PathBuf,
 	relative:     Str,
@@ -213,6 +214,9 @@ struct Prepared {
 	replacements: u32,
 	before:       [u8; 32],
 	after:        [u8; 32],
+	/// Opaque authority revision captured with `original`. Empty for a disk
+	/// read.
+	revision:     Vec<u8>,
 }
 
 impl Tool for AstEdit {
@@ -390,28 +394,42 @@ impl Tool for AstEdit {
 					)));
 					return;
 				}
-				let mut original = Vec::with_capacity(byte_len as usize);
-				let read_result = omp_walker::open_file(&absolute).and_then(|file| {
-					file
-						.take(MAX_FILE_BYTES + 1)
-						.read_to_end(&mut original)
-						.map(|_| ())
-				});
-				if let Err(error) = read_result {
-					let message = Str::new(error.to_string());
-					// Walks leave process files out, so the caller named this one.
-					if omp_walker::process_refusal(&error).is_some() {
-						yield done(Err(Fault { message }));
-						return;
-					}
-					push_advisory(
-						&mut advisories,
-						&mut advisories_total,
-						file.relative_path,
-						message,
-					);
-					continue;
-				}
+				let (original, revision) = match self.writes.read_base(&absolute) {
+					Ok(Some(pinned)) => pinned,
+					Ok(None) => {
+						let mut original = Vec::with_capacity(byte_len as usize);
+						let read_result = omp_walker::open_file(&absolute).and_then(|file| {
+							file
+								.take(MAX_FILE_BYTES + 1)
+								.read_to_end(&mut original)
+								.map(|_| ())
+						});
+						if let Err(error) = read_result {
+							let message = Str::new(error.to_string());
+							if omp_walker::process_refusal(&error).is_some() {
+								yield done(Err(Fault { message }));
+								return;
+							}
+							push_advisory(
+								&mut advisories,
+								&mut advisories_total,
+								file.relative_path,
+								message,
+							);
+							continue;
+						}
+						(original, Vec::new())
+					},
+					Err(error) => {
+						push_advisory(
+							&mut advisories,
+							&mut advisories_total,
+							file.relative_path,
+							Str::new(error.to_string()),
+						);
+						continue;
+					},
+				};
 				if original.len() as u64 > MAX_FILE_BYTES {
 					push_advisory(
 						&mut advisories,
@@ -463,6 +481,7 @@ impl Tool for AstEdit {
 						original,
 						updated,
 						replacements,
+						revision,
 					});
 				}
 			}
@@ -601,6 +620,12 @@ impl StagedProposalAction for AstEditAction {
 		) {
 			return Ok(serde_json::json!({ "rejected": true }));
 		}
+		if let Some(payload) = self
+			.apply_through_authority()
+			.map_err(ProposalError::from)?
+		{
+			return Ok(payload);
+		}
 		let applied = match self.writes.limit() {
 			Some(limit) => self.apply_within(limit),
 			None => self.apply(),
@@ -610,6 +635,37 @@ impl StagedProposalAction for AstEditAction {
 }
 
 impl AstEditAction {
+	/// Writes every prepared file through one document transaction.
+	///
+	/// `Ok(None)` means this writer is not an authority and the caller must
+	/// use its disk path.
+	fn apply_through_authority(&self) -> Result<Option<serde_json::Value>, ProposalActionError> {
+		let files = self
+			.prepared
+			.iter()
+			.map(|item| {
+				(
+					item.absolute.as_path(),
+					item.original.as_slice(),
+					item.updated.as_bytes(),
+					item.revision.as_slice(),
+				)
+			})
+			.collect::<Vec<_>>();
+		match self.writes.commit_files(&files) {
+			Ok(crate::direct_writes::AuthorityWrite::Unsupported) => Ok(None),
+			Ok(crate::direct_writes::AuthorityWrite::Committed) => self.applied(None).map(Some),
+			Err(source) => Err(ProposalActionError::Io {
+				path: self
+					.prepared
+					.first()
+					.map(|item| item.absolute.clone())
+					.unwrap_or_default(),
+				source,
+			}),
+		}
+	}
+
 	fn apply(&self) -> Result<serde_json::Value, ProposalActionError> {
 		validate_revisions(&self.prepared)?;
 		let generation = SystemTime::now()
@@ -1039,6 +1095,7 @@ mod tests {
 				replacements: 1,
 				before:       *Hash32::sum(original).as_bytes(),
 				after:        *Hash32::sum(updated.as_bytes()).as_bytes(),
+				revision:     Vec::new(),
 			}],
 			files:              vec![ChangedFile {
 				path:         Str::new("sample.rs"),
@@ -1053,6 +1110,56 @@ mod tests {
 			parse_errors_total: 0,
 			files_searched:     1,
 		}
+	}
+
+	#[test]
+	fn an_authority_writer_commits_without_a_disk_rename() {
+		use crate::direct_writes::{AuthorityWrite, DirectWrites};
+
+		#[derive(Debug)]
+		struct Authority {
+			committed: parking_lot::Mutex<Vec<(PathBuf, Vec<u8>)>>,
+		}
+
+		impl DirectWrites for Authority {
+			fn limit(&self) -> Option<&dyn crate::direct_writes::LimitedWrites> {
+				None
+			}
+
+			fn commit_files(
+				&self,
+				files: &[(&Path, &[u8], &[u8], &[u8])],
+			) -> std::io::Result<AuthorityWrite> {
+				let mut committed = self.committed.lock();
+				assert!(committed.is_empty(), "one transaction, not one call per file");
+				for (path, _previous, next, _revision) in files {
+					committed.push(((*path).to_path_buf(), next.to_vec()));
+				}
+				Ok(AuthorityWrite::Committed)
+			}
+		}
+
+		let root = tempfile::tempdir().expect("tempdir");
+		let path = root.path().join("sample.rs");
+		let other = root.path().join("other.rs");
+		fs::write(&path, b"fn old() {}\n").expect("fixture");
+		fs::write(&other, b"fn other() {}\n").expect("other fixture");
+		let authority = Arc::new(Authority { committed: parking_lot::Mutex::new(Vec::new()) });
+		let mut staged = action(root.path(), &path, b"fn old() {}\n", "fn new() {}\n");
+		let mut second = staged.prepared[0].clone();
+		second.absolute = other.clone();
+		second.updated = "fn changed() {}\n".to_owned();
+		staged.prepared.push(second);
+		staged.writes = authority.clone();
+		staged
+			.finalize(&ProposalDecision::Resolve { reason: sf!("Apply the reviewed rewrite.") })
+			.expect("authority commit");
+		assert_eq!(fs::read(&path).expect("unchanged disk"), b"fn old() {}\n");
+		let committed = authority.committed.lock();
+		assert_eq!(committed.len(), 2, "both files go in one commit_files call");
+		assert_eq!(committed[0].1, b"fn new() {}\n");
+		assert_eq!(committed[1].1, b"fn changed() {}\n");
+		assert_eq!(fs::read(&other).expect("other unchanged"), b"fn other() {}\n");
 	}
 
 	#[test]

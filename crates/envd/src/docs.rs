@@ -21,13 +21,14 @@ use omp_ext::workspace_trust::WorkspaceTrust;
 use omp_proto::{
 	document::v1::{
 		self as pb, LspWriteScope, client_frame, commit_transaction_response, document_target,
-		server_frame,
+		read_document_response, read_selection, server_frame,
 	},
 	lsp::{Diagnostic, Severity},
 };
 #[cfg(feature = "cap-ssh")]
 use omp_ssh::SshService;
 use parking_lot::{Mutex, RwLock};
+use prost::Message;
 use thiserror::Error;
 #[cfg(unix)]
 use tokio::net::UnixStream;
@@ -1338,6 +1339,182 @@ impl DocumentHost {
 		};
 		ensure_requested_head(response.head.as_ref(), requested_revision.as_ref())?;
 		Ok(response)
+	}
+
+	/// Commits every rewrite as one document transaction.
+	///
+	/// Each item is `(path, previous, next)`. A rejected transaction changes
+	/// nothing. A partial commit is rolled back to `previous` before this
+	/// returns an error.
+	pub(crate) fn read_base_blocking(&self, path: &Path) -> io::Result<(Vec<u8>, Vec<u8>)> {
+		let host = self.clone();
+		let path = path.to_path_buf();
+		let work = async move { host.read_base(&path).await };
+		let handle = tokio::runtime::Handle::try_current().map_err(|_| {
+			io::Error::new(io::ErrorKind::Unsupported, "document authority has no runtime")
+		})?;
+		std::thread::spawn(move || handle.block_on(work))
+			.join()
+			.map_err(|_| io::Error::other("document authority read thread panicked"))?
+	}
+
+	async fn read_base(&self, path: &Path) -> io::Result<(Vec<u8>, Vec<u8>)> {
+		let uri = url::Url::from_file_path(path)
+			.map_err(|()| io::Error::new(io::ErrorKind::InvalidInput, "path has no file URI"))?;
+		let cancel = CancellationToken::new();
+		let lease = self
+			.open(Str::new(uri.as_str()), None, &cancel)
+			.await
+			.map_err(|error| io::Error::other(error))?;
+		let revision = lease.revision().map_err(|error| io::Error::other(error))?;
+		let response = self
+			.read(
+				&lease,
+				pb::ReadSelection {
+					selection: Some(read_selection::Selection::Whole(pb::WholeDocument {})),
+				},
+				&cancel,
+			)
+			.await;
+		let closed = self.close(lease, &cancel).await;
+		let response = response.map_err(|error| io::Error::other(error))?;
+		closed.map_err(|error| io::Error::other(error))?;
+		let bytes = match response.body {
+			Some(read_document_response::Body::Content(content)) => content.to_vec(),
+			_ => return Err(io::Error::other("document authority omitted the file bytes")),
+		};
+		let mut encoded = Vec::new();
+		revision
+			.encode(&mut encoded)
+			.map_err(|error| io::Error::other(error))?;
+		Ok((bytes, encoded))
+	}
+
+	pub(crate) fn commit_files_text_blocking(
+		&self,
+		files: &[(&Path, &[u8], &[u8], &[u8])],
+	) -> io::Result<()> {
+		let host = self.clone();
+		let owned = files
+			.iter()
+			.map(|(path, previous, next, revision)| {
+				(
+					(*path).to_path_buf(),
+					Bytes::copy_from_slice(previous),
+					Bytes::copy_from_slice(next),
+					Bytes::copy_from_slice(revision),
+				)
+			})
+			.collect::<Vec<_>>();
+		let work = async move { host.commit_files_text(owned).await };
+		let handle = tokio::runtime::Handle::try_current().map_err(|_| {
+			io::Error::new(io::ErrorKind::Unsupported, "document authority has no runtime")
+		})?;
+		std::thread::spawn(move || handle.block_on(work))
+			.join()
+			.map_err(|_| io::Error::other("document authority commit thread panicked"))?
+	}
+
+	async fn commit_files_text(&self, files: Vec<(PathBuf, Bytes, Bytes, Bytes)>) -> io::Result<()> {
+		if files.is_empty() {
+			return Ok(());
+		}
+		let cancel = CancellationToken::new();
+		let mut operations = Vec::with_capacity(files.len());
+		for (path, _previous, next, pinned) in &files {
+			if pinned.is_empty() {
+				return Err(io::Error::other("ast_edit preview did not pin an authority revision"));
+			}
+			let revision =
+				pb::Revision::decode(pinned.as_ref()).map_err(|error| io::Error::other(error))?;
+			let uri = url::Url::from_file_path(path)
+				.map_err(|()| io::Error::new(io::ErrorKind::InvalidInput, "path has no file URI"))?;
+			operations.push(pb::DocumentMutation {
+				document:  Some(pb::DocumentTarget {
+					target: Some(document_target::Target::Uri(uri.to_string())),
+				}),
+				operation: Some(pb::document_mutation::Operation::Text(pb::TextMutation {
+					base_revision: Some(revision),
+					change:        Some(pb::text_mutation::Change::ProposedContent(next.clone())),
+					stale_policy:  pb::StalePolicy::RebaseNonOverlapping as i32,
+					format_policy: pb::FormatPolicy::Disabled as i32,
+				})),
+			});
+		}
+		let transaction_id = file_commit_id();
+		let response = self
+			.commit_transaction(transaction_id, operations, &cancel)
+			.await
+			.map_err(|error| io::Error::other(error));
+		let response = response?;
+		let settled = match response.outcome {
+			Some(commit_transaction_response::Outcome::Committed(_)) => Ok(()),
+			Some(commit_transaction_response::Outcome::Rejected(_)) => {
+				Err(io::Error::other("document authority rejected the rewrite"))
+			},
+			Some(commit_transaction_response::Outcome::PartiallyCommitted(partial)) => {
+				match self.rollback_landed_files(&files, &partial, &cancel).await {
+					Ok(()) => Err(io::Error::other(
+						"document authority rejected the rewrite and rolled back the files that landed",
+					)),
+					Err(error) => Err(error),
+				}
+			},
+			None => Err(io::Error::other("document authority omitted the commit outcome")),
+		};
+		settled
+	}
+
+	async fn rollback_landed_files(
+		&self,
+		files: &[(PathBuf, Bytes, Bytes, Bytes)],
+		partial: &pb::TransactionPartiallyCommitted,
+		cancel: &CancellationToken,
+	) -> io::Result<()> {
+		let mut operations = Vec::new();
+		for operation in partial.committed_operations.iter().rev() {
+			let Some((_, previous, ..)) = files.get(operation.operation_index as usize) else {
+				return Err(io::Error::other(
+					"partial transaction named an unknown file; rollback could not be planned",
+				));
+			};
+			let head = operation
+				.head
+				.as_ref()
+				.ok_or_else(|| io::Error::other("landed write omitted its head"))?;
+			let revision = head
+				.revision
+				.clone()
+				.ok_or_else(|| io::Error::other("landed write omitted its revision"))?;
+			let uri = head
+				.document
+				.as_ref()
+				.ok_or_else(|| io::Error::other("landed write omitted its URI"))?
+				.uri
+				.clone();
+			operations.push(pb::DocumentMutation {
+				document:  Some(pb::DocumentTarget { target: Some(document_target::Target::Uri(uri)) }),
+				operation: Some(pb::document_mutation::Operation::Text(pb::TextMutation {
+					base_revision: Some(revision),
+					change:        Some(pb::text_mutation::Change::ProposedContent(previous.clone())),
+					stale_policy:  pb::StalePolicy::Fail as i32,
+					format_policy: pb::FormatPolicy::Disabled as i32,
+				})),
+			});
+		}
+		if operations.is_empty() {
+			return Ok(());
+		}
+		let response = self
+			.commit_transaction(file_commit_id(), operations, cancel)
+			.await
+			.map_err(|error| io::Error::other(error))?;
+		match response.outcome {
+			Some(commit_transaction_response::Outcome::Committed(_)) => Ok(()),
+			_ => Err(io::Error::other(
+				"document authority partially committed a rewrite and the rollback failed",
+			)),
+		}
 	}
 
 	/// Commits one text mutation against the lease's pinned base revision.
@@ -2854,6 +3031,232 @@ mod tests {
 	}
 
 	#[tokio::test]
+	async fn an_editor_change_after_preview_is_not_overwritten() {
+		let project = tempfile::tempdir().expect("workspace");
+		let project_root = std::fs::canonicalize(project.path()).expect("canonical workspace");
+		let socket_dir = tempfile::tempdir().expect("socket directory");
+		let socket = socket_dir.path().join("document.sock");
+		let path = project_root.join("edited.txt");
+		std::fs::write(&path, "fn old() {}\n").expect("seed");
+		let (server, host) = TestDocServer::start(&project_root, &socket).await;
+		let result = time::timeout(TEST_TIMEOUT, async {
+			let config = crate::docserver::ServerConfig::new(&project_root).expect("config");
+			let uri = Str::from(config.file_uri(&path).expect("uri").to_string());
+			let (preview, revision) = host.read_base(&path).await.expect("preview pin");
+			assert_eq!(preview, b"fn old() {}\n");
+			let cancel = CancellationToken::new();
+			let mut lease = host.open(uri, None, &cancel).await.expect("open");
+			let edited = host
+				.commit(
+					&mut lease,
+					file_commit_id(),
+					pb::TextMutation {
+						base_revision: None,
+						change:        Some(pb::text_mutation::Change::ProposedContent(
+							Bytes::from_static(b"fn edited() {}\n"),
+						)),
+						stale_policy:  pb::StalePolicy::Fail as i32,
+						format_policy: pb::FormatPolicy::Disabled as i32,
+					},
+					&cancel,
+				)
+				.await
+				.expect("editor change");
+			assert!(matches!(
+				edited.outcome,
+				Some(commit_transaction_response::Outcome::Committed(_))
+			));
+			host.close(lease, &cancel).await.expect("close");
+			let rejected = host
+				.commit_files_text(vec![(
+					path.clone(),
+					Bytes::from_static(b"fn old() {}\n"),
+					Bytes::from_static(b"fn new() {}\n"),
+					Bytes::from(revision),
+				)])
+				.await;
+			assert!(rejected.is_err(), "a preview pin must not replace the editor head");
+			let (after, _) = host.read_base(&path).await.expect("authority bytes");
+			assert_eq!(after, b"fn edited() {}\n");
+		})
+		.await;
+		server.stop().await;
+		result.expect("editor conflict test timed out");
+	}
+
+	#[tokio::test]
+	async fn a_stale_second_file_does_not_leave_the_first_rewrite() {
+		let project = tempfile::tempdir().expect("workspace");
+		let project_root = std::fs::canonicalize(project.path()).expect("canonical workspace");
+		let socket_dir = tempfile::tempdir().expect("socket directory");
+		let socket = socket_dir.path().join("document.sock");
+		let first_path = project_root.join("first.txt");
+		let second_path = project_root.join("second.txt");
+		std::fs::write(&first_path, "one\n").expect("first");
+		std::fs::write(&second_path, "two\n").expect("second");
+		let (server, host) = TestDocServer::start(&project_root, &socket).await;
+		let result = time::timeout(TEST_TIMEOUT, async {
+			let config = crate::docserver::ServerConfig::new(&project_root).expect("config");
+			let first_uri = Str::from(config.file_uri(&first_path).expect("first uri").to_string());
+			let second_uri = Str::from(
+				config
+					.file_uri(&second_path)
+					.expect("second uri")
+					.to_string(),
+			);
+			let cancel = CancellationToken::new();
+			let mut second = host
+				.open(second_uri.clone(), None, &cancel)
+				.await
+				.expect("open second");
+			let stale = second.revision().expect("stale revision");
+			let advanced = host
+				.commit(
+					&mut second,
+					file_commit_id(),
+					pb::TextMutation {
+						base_revision: None,
+						change:        Some(pb::text_mutation::Change::ProposedContent(
+							Bytes::from_static(b"TWO\n"),
+						)),
+						stale_policy:  pb::StalePolicy::Fail as i32,
+						format_policy: pb::FormatPolicy::Disabled as i32,
+					},
+					&cancel,
+				)
+				.await
+				.expect("advance second");
+			assert!(matches!(
+				advanced.outcome,
+				Some(commit_transaction_response::Outcome::Committed(_))
+			));
+			host.close(second, &cancel).await.expect("close second");
+			let mut first = host
+				.open(first_uri, None, &cancel)
+				.await
+				.expect("open first");
+			let first_revision = first.revision().expect("first revision");
+			let response = host
+				.commit_transaction(
+					file_commit_id(),
+					vec![
+						pb::DocumentMutation {
+							document:  Some(lease_target(&first)),
+							operation: Some(pb::document_mutation::Operation::Text(pb::TextMutation {
+								base_revision: Some(first_revision),
+								change:        Some(pb::text_mutation::Change::ProposedContent(
+									Bytes::from_static(b"ONE\n"),
+								)),
+								stale_policy:  pb::StalePolicy::RebaseNonOverlapping as i32,
+								format_policy: pb::FormatPolicy::Disabled as i32,
+							})),
+						},
+						pb::DocumentMutation {
+							document:  Some(pb::DocumentTarget {
+								target: Some(document_target::Target::Uri(second_uri.to_string())),
+							}),
+							operation: Some(pb::document_mutation::Operation::Text(pb::TextMutation {
+								base_revision: Some(stale),
+								change:        Some(pb::text_mutation::Change::ProposedContent(
+									Bytes::from_static(b"other\n"),
+								)),
+								stale_policy:  pb::StalePolicy::RebaseNonOverlapping as i32,
+								format_policy: pb::FormatPolicy::Disabled as i32,
+							})),
+						},
+					],
+					&cancel,
+				)
+				.await
+				.expect("two-file transaction");
+			assert!(
+				matches!(response.outcome, Some(commit_transaction_response::Outcome::Rejected(_))),
+				"a stale second file must reject the whole transaction: {:?}",
+				response.outcome
+			);
+			host.close(first, &cancel).await.expect("close first");
+			assert_eq!(std::fs::read(&first_path).expect("first bytes"), b"one\n");
+			assert_eq!(std::fs::read(&second_path).expect("second bytes"), b"TWO\n");
+		})
+		.await;
+		server.stop().await;
+		result.expect("conflict test timed out");
+	}
+
+	#[tokio::test]
+	async fn a_partial_commit_is_rolled_back_on_the_live_server() {
+		let project = tempfile::tempdir().expect("workspace");
+		let project_root = std::fs::canonicalize(project.path()).expect("canonical workspace");
+		let socket_dir = tempfile::tempdir().expect("socket directory");
+		let socket = socket_dir.path().join("document.sock");
+		let first_path = project_root.join("landed.txt");
+		std::fs::write(&first_path, "one\n").expect("first");
+		let (server, host) = TestDocServer::start(&project_root, &socket).await;
+		let result = time::timeout(TEST_TIMEOUT, async {
+			let config = crate::docserver::ServerConfig::new(&project_root).expect("config");
+			let uri = Str::from(config.file_uri(&first_path).expect("uri").to_string());
+			let cancel = CancellationToken::new();
+			let mut lease = host.open(uri.clone(), None, &cancel).await.expect("open");
+			let landed = host
+				.commit(
+					&mut lease,
+					file_commit_id(),
+					pb::TextMutation {
+						base_revision: None,
+						change:        Some(pb::text_mutation::Change::ProposedContent(
+							Bytes::from_static(b"LANDED\n"),
+						)),
+						stale_policy:  pb::StalePolicy::Fail as i32,
+						format_policy: pb::FormatPolicy::Disabled as i32,
+					},
+					&cancel,
+				)
+				.await
+				.expect("land first file");
+			let head = match landed.outcome {
+				Some(commit_transaction_response::Outcome::Committed(committed)) => {
+					committed.operations[0].head.clone().expect("landed head")
+				},
+				other => panic!("expected a committed head, got {other:?}"),
+			};
+			host.close(lease, &cancel).await.expect("close");
+			let partial = pb::TransactionPartiallyCommitted {
+				transaction_id:         file_commit_id(),
+				committed_operations:   vec![pb::OperationResult {
+					operation_index: 0,
+					head:            Some(head),
+					rebased:         false,
+					formatted:       false,
+					changed_ranges:  Vec::new(),
+					previous_uri:    String::new(),
+					diagnostics:     None,
+					format_drift:    None,
+				}],
+				failed_operation_index: 1,
+				reason:                 pb::TransactionRejectReason::OverlappingChange as i32,
+				message:                String::new(),
+			};
+			host
+				.rollback_landed_files(
+					&[(
+						first_path.clone(),
+						Bytes::from_static(b"one\n"),
+						Bytes::from_static(b"LANDED\n"),
+						Bytes::new(),
+					)],
+					&partial,
+					&cancel,
+				)
+				.await
+				.expect("rollback");
+			assert_eq!(std::fs::read(&first_path).expect("restored"), b"one\n");
+		})
+		.await;
+		server.stop().await;
+		result.expect("rollback test timed out");
+	}
+
+	#[tokio::test]
 	async fn document_host_recovers_across_real_docserver_kill_gap_and_restart() {
 		let project = tempfile::tempdir().expect("document workspace");
 		let project_root =
@@ -2927,4 +3330,13 @@ mod tests {
 		let recovered = recovered.expect("read after document-server restart");
 		assert_eq!(recovered.as_ref(), expected.as_bytes());
 	}
+}
+
+fn file_commit_id() -> Bytes {
+	static NEXT: AtomicU64 = AtomicU64::new(1);
+	let n = NEXT.fetch_add(1, Ordering::Relaxed);
+	let mut bytes = [0_u8; 16];
+	bytes[..8].copy_from_slice(&n.to_le_bytes());
+	bytes[8..12].copy_from_slice(&std::process::id().to_le_bytes());
+	Bytes::copy_from_slice(&bytes)
 }

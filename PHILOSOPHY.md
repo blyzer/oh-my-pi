@@ -55,7 +55,7 @@ One year, one lesson per subsystem (the omp² essay series expands each):
 4. **The Architecture** — agents don't read files, they check out documents. Everything
    two agents could fight over (documents, LSP servers, OAuth tokens, messages)
    converges on one daemon; a read pins a revision, an edit is a compare-and-swap,
-   conflicts get a fuzzy 3-way rebase where both histories are visible. The same RPC
+   conflicts get an exact 3-way rebase where both histories are visible. The same RPC
    boundary makes local, VM, remote, and headless-fleet deployments one topology.
 5. **The Inference** — a provider flag is never just a flag. Forced calls and grammar
    constraints are *intents* the harness satisfies by the cheapest reliable path (soft
@@ -80,7 +80,7 @@ One year, one lesson per subsystem (the omp² essay series expands each):
 **Structured truth, projected views.** The disease behind most harness bugs is treating
 model-facing text as the source of truth. Fix that once — typed verdicts, revision-stamped
 journal, deterministic rendering — and compaction, re-rendering, per-rev metrics, and
-"how often does the fuzzy rebase fire?" all become queries instead of regex archaeology.
+"how often does the exact rebase fire?" all become queries instead of regex archaeology.
 
 **Own the whole mechanism or don't ship it.** No wrapping what should be native: the
 JSON repairer is a parser (`slopjson`), not a regex pass in front of serde; the shell is
