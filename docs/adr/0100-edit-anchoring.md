@@ -20,4 +20,4 @@ rg -A5 "anchor|hashline|Session::stage" crates/edit
 
 **Expected:** Non-zero matches with no direct `std::fs::write` outside authority.
 
-**Status:** Proposed (test not yet written).
+**Status:** Proposed (test written and passing).
