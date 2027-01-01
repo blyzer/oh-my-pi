@@ -13,12 +13,17 @@
 //! the ordered DOM patch stream that follows it. It never opens or polls the
 //! child's journal (ADR 0005).
 
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::{
+	fmt::Write as _,
+	sync::Arc,
+	time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
 
 use flume::Receiver;
 use jiff::{Timestamp, fmt::strtime, tz::TimeZone};
 use omp_core::{Str, StrMut, sf};
 use omp_dom::{Dom, KnownTag, Node, PropId, PropKey, Tag, Value};
+use omp_tool::JobOwner;
 use omp_tui::{
 	Frame, IntoComponent, Key, MouseReport, Prop, Size, Ui, UiContext, UiEvent,
 	components::hr::truncate_to_width, dom,
@@ -26,7 +31,10 @@ use omp_tui::{
 
 use super::{
 	Outcome, Panel, PanelAction, PanelAnchor, PanelCx, PanelEvent, PanelNote,
-	services::{AgentView, Pending, ServiceResult, SessionRow},
+	job_output::JobOutputState,
+	services::{
+		AgentView, JobOutputFeed, JobOutputTarget, Pending, ServiceResult, Services, SessionRow,
+	},
 };
 use crate::{
 	cards::{CardRegistry, CardStatus, CardView, result_image},
@@ -56,6 +64,12 @@ const NO_ACTIVITY: &str = "No agent activity recorded yet";
 const NO_MATCHING_ACTIVITY: &str = "No matching activity";
 const RESOLVED_MODEL_BADGE_VAR: &str = "cl_task_show_resolved_model_badge";
 const RESOLVED_MODEL_BADGE_WIDTH: u16 = 30;
+/// Gate of the inspector's newest-output-line rows (ADR 0066 D2).
+const JOB_OUTPUT_VAR: &str = "cl_hub_job_output";
+/// A selection must stand this long before its output feed opens.
+const OUTPUT_SETTLE: Duration = Duration::from_millis(300);
+/// Repaint cadence of an open output feed.
+const OUTPUT_POLL: Duration = Duration::from_secs(1);
 /// Agent transcript viewer footer hint.
 const VIEWER_HINT: &str =
 	"Enter:send  Esc:close  ctrl+o:expand  empty input → j/k:scroll  g/G:top/bottom";
@@ -310,8 +324,37 @@ struct Line {
 	last:  bool,
 }
 
+/// The process whose output the inspector wants.
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct OutputKey {
+	job:        Str,
+	name:       Str,
+	generation: u64,
+}
+
+/// The single output feed of an open hub.
+struct HubOutput {
+	key:      OutputKey,
+	/// `None` until the selection has settled.
+	feed:     Option<ServiceResult<JobOutputFeed>>,
+	/// Host-clock time of the first tick that saw this key.
+	since:    Option<Duration>,
+	/// Window revision last painted.
+	revision: u64,
+}
+
+/// The part of a detached job's `data` that says who owns it.
+#[derive(serde::Deserialize)]
+struct DetachedOwner {
+	owner: JobOwner,
+}
+
 /// Retained `/hub` supervisor.
 pub struct AgentHub {
+	/// Present only while the job output gate is on.
+	services:        Option<Arc<dyn Services>>,
+	output:          Option<HubOutput>,
+	output_due:      Option<Duration>,
 	ui:              Ui,
 	ctx:             UiContext,
 	zone:            TimeZone,
@@ -364,7 +407,10 @@ impl AgentHub {
 			.con
 			.get_typed::<bool>(RESOLVED_MODEL_BADGE_VAR)
 			.unwrap_or(false);
-		if hub.show_model {
+		if cx.con.get_typed::<bool>(JOB_OUTPUT_VAR).unwrap_or(false) {
+			hub.services = Some(Arc::clone(cx.services));
+		}
+		if hub.show_model || hub.services.is_some() {
 			hub.rebuild();
 		}
 		hub
@@ -379,6 +425,9 @@ impl AgentHub {
 		ctx: &UiContext,
 	) -> Self {
 		let mut hub = Self {
+			services: None,
+			output: None,
+			output_due: None,
 			ui: Ui::from_root(dom! { <col/> }.into_component(), viewport.width, ctx.clone()),
 			ctx: ctx.clone(),
 			zone: TimeZone::system(),
@@ -884,6 +933,7 @@ impl AgentHub {
 				);
 			}
 		}
+		self.output_rows(&mut lines);
 		if let Some(data) = &job.data {
 			lines.push(dom! { <text>{" "}</text> }.into_component());
 			lines.push(dom! { <text bold fg=accent>{"Data"}</text> }.into_component());
@@ -1023,7 +1073,123 @@ impl AgentHub {
 		lines
 	}
 
+	/// The process whose output the visible inspector should show.
+	fn wanted_output(&self) -> Option<OutputKey> {
+		self.services.as_ref()?;
+		if self.section != Section::Agents
+			|| (self.split_roster_width().is_none() && !self.narrow_details)
+		{
+			return None;
+		}
+		let job = self
+			.selected_job()
+			.filter(|job| job.status.as_str() == "running" && job.kind.as_str() == "tool")?;
+		let data = serde_json::from_str::<DetachedOwner>(job.data.as_deref()?).ok()?;
+		match data.owner {
+			JobOwner::NamedProcess { name, generation } => {
+				Some(OutputKey { job: job.id.clone(), name, generation })
+			},
+			JobOwner::AgentLoop { .. } => None,
+		}
+	}
+
+	/// Drops a feed nothing wants any more, which cancels it, and notes the
+	/// wanted one; [`Self::poll_output`] opens it once it has settled.
+	fn sync_output(&mut self) {
+		let wanted = self.wanted_output();
+		if self.output.as_ref().map(|output| &output.key) == wanted.as_ref() {
+			return;
+		}
+		self.output_due = wanted.is_some().then_some(Duration::ZERO);
+		self.output = wanted.map(|key| HubOutput { key, feed: None, since: None, revision: 0 });
+	}
+
+	/// Opens or samples the output feed when due; `true` asks for a rebuild.
+	fn poll_output(&mut self, now: Duration) -> bool {
+		if self.output_due.is_none_or(|due| now < due) {
+			return false;
+		}
+		let (Some(services), Some(output)) = (&self.services, &mut self.output) else {
+			self.output_due = None;
+			return false;
+		};
+		match &output.feed {
+			None => {
+				let settled = *output.since.get_or_insert(now) + OUTPUT_SETTLE;
+				if now < settled {
+					self.output_due = Some(settled);
+					return false;
+				}
+				output.feed = Some(services.job_output(JobOutputTarget {
+					name:       output.key.name.clone(),
+					generation: output.key.generation,
+				}));
+				self.output_due = Some(now + OUTPUT_POLL);
+				true
+			},
+			Some(Ok(feed)) => {
+				let revision = feed.window.lock().revision();
+				self.output_due = Some(now + OUTPUT_POLL);
+				std::mem::replace(&mut output.revision, revision) != revision
+			},
+			Some(Err(_)) => {
+				self.output_due = None;
+				false
+			},
+		}
+	}
+
+	/// The inspector's three output rows, when a feed is wanted.
+	fn output_rows(&self, lines: &mut Vec<Box<dyn omp_tui::Component>>) {
+		let Some(output) = &self.output else {
+			return;
+		};
+		let mut notes = StrMut::new("");
+		let mut line = None;
+		let mut placeholder = "no output yet";
+		match &output.feed {
+			None => {},
+			Some(Err(error)) => {
+				let _ = write!(notes, " unavailable: {error}");
+			},
+			Some(Ok(feed)) => {
+				let window = feed.window.lock();
+				line = window.line().map(Str::new);
+				if window.inside_dropped_line() {
+					placeholder = "no complete line yet";
+				}
+				if window.skipped() {
+					notes.push_str(" skipped");
+				}
+				match window.state() {
+					JobOutputState::Starting | JobOutputState::Running => {},
+					JobOutputState::Exited { code: Some(code) } => {
+						let _ = write!(notes, " exited {code}");
+					},
+					JobOutputState::Exited { code: None } => notes.push_str(" exited"),
+					JobOutputState::Stopped => notes.push_str(" stopped"),
+					JobOutputState::Failed => notes.push_str(" failed"),
+					JobOutputState::Gone => notes.push_str(" gone"),
+				}
+				if let Some(error) = window.error() {
+					let _ = write!(notes, " unavailable: {error}");
+				}
+			},
+		}
+		let notes = notes.freeze();
+		lines.push(dom! { <text>{" "}</text> }.into_component());
+		lines.push(
+			dom! { <row><pre bold fg=accent>{"Output"}</pre><text fg=muted truncate grow>{notes}</text></row> }
+				.into_component(),
+		);
+		lines.push(match line {
+			Some(line) => dom! { <text truncate>{line}</text> }.into_component(),
+			None => dom! { <text fg=muted truncate>{placeholder}</text> }.into_component(),
+		});
+	}
+
 	fn rebuild(&mut self) {
+		self.sync_output();
 		let content_rows = self.height.saturating_sub(HUB_CHROME_ROWS).max(1);
 		let inner = self.width.saturating_sub(4).max(1);
 		let tabs = self.section_tabs();
@@ -1377,11 +1543,19 @@ impl Panel for AgentHub {
 	}
 
 	fn tick(&mut self, now: Duration) -> bool {
-		self.ui.tick(now)
+		let repaint = self.ui.tick(now);
+		if self.poll_output(now) {
+			self.rebuild();
+			return true;
+		}
+		repaint
 	}
 
 	fn next_wake(&self) -> Option<Duration> {
-		self.ui.next_wake()
+		[self.output_due, self.ui.next_wake()]
+			.into_iter()
+			.flatten()
+			.min()
 	}
 }
 
@@ -1924,6 +2098,7 @@ mod tests {
 	use tempfile::tempdir;
 
 	use super::*;
+	use crate::overlays::job_output::OutputWindow;
 
 	fn viewport() -> Size {
 		Size { width: 120, height: 32 }
@@ -2231,6 +2406,128 @@ mod tests {
 			estimate:   None,
 			data:       None,
 		}
+	}
+
+	/// Records every feed the hub opens.
+	#[derive(Default)]
+	struct Feeds(parking_lot::Mutex<Vec<(JobOutputTarget, flume::Receiver<()>, Window)>>);
+
+	type Window = Arc<parking_lot::Mutex<OutputWindow>>;
+
+	impl Services for Feeds {
+		fn job_output(&self, target: JobOutputTarget) -> ServiceResult<JobOutputFeed> {
+			let (cancel, cancelled) = flume::bounded(1);
+			let window = Window::default();
+			self.0.lock().push((target, cancelled, Arc::clone(&window)));
+			Ok(JobOutputFeed { window, cancel })
+		}
+	}
+
+	fn cancelled(receiver: &flume::Receiver<()>) -> bool {
+		receiver.try_recv() == Err(flume::TryRecvError::Disconnected)
+	}
+
+	fn shell_job(id: &str, generation: u64) -> JobRow {
+		JobRow {
+			kind: Str::new_static("tool"),
+			data: Some(sf!(
+				r#"{{"owner":{{"kind":"named_process","name":"{id}","generation":{generation}}}}}"#
+			)),
+			..job(id)
+		}
+	}
+
+	fn output_hub(jobs: Vec<JobRow>, gate: bool) -> (AgentHub, Arc<Feeds>) {
+		let feeds = Arc::new(Feeds::default());
+		let mut hub = AgentHub::with_rows(jobs, Vec::new(), viewport(), &UiContext::default());
+		if gate {
+			hub.services = Some(Arc::clone(&feeds) as Arc<dyn Services>);
+			hub.rebuild();
+		}
+		(hub, feeds)
+	}
+
+	fn settle(hub: &mut AgentHub, from: u64) {
+		hub.tick(Duration::from_millis(from));
+		hub.tick(Duration::from_millis(from) + OUTPUT_SETTLE);
+	}
+
+	#[test]
+	fn gate_off_opens_no_feed_and_renders_unchanged() {
+		let (mut hub, feeds) = output_hub(vec![shell_job("alpha", 1)], false);
+		settle(&mut hub, 0);
+		assert!(feeds.0.lock().is_empty());
+		assert!(!text(&mut hub).contains("no output yet"));
+	}
+
+	#[test]
+	fn running_named_process_job_opens_one_feed_after_the_settle_time() {
+		let (mut hub, feeds) = output_hub(vec![shell_job("alpha", 7)], true);
+		assert_eq!(hub.next_wake(), Some(Duration::ZERO), "asks for an immediate tick");
+		hub.tick(Duration::ZERO);
+		hub.tick(OUTPUT_SETTLE - Duration::from_millis(1));
+		assert!(feeds.0.lock().is_empty());
+		hub.tick(OUTPUT_SETTLE);
+		hub.tick(OUTPUT_SETTLE + OUTPUT_POLL);
+		let opened = feeds.0.lock();
+		assert_eq!(opened.len(), 1);
+		assert_eq!(opened[0].0.generation, 7);
+	}
+
+	#[test]
+	fn other_jobs_open_no_feed() {
+		let agent_loop = JobRow {
+			data: Some(Str::new_static(r#"{"owner":{"kind":"agent_loop","agent_id":"a"}}"#)),
+			..shell_job("alpha", 1)
+		};
+		let malformed = JobRow { data: Some(Str::new_static("{")), ..shell_job("alpha", 1) };
+		let done = JobRow { status: Str::new_static("completed"), ..shell_job("alpha", 1) };
+		let process = JobRow { kind: Str::new_static("process"), ..shell_job("alpha", 1) };
+		for row in [agent_loop, malformed, done, process, job("alpha")] {
+			let (mut hub, feeds) = output_hub(vec![row], true);
+			settle(&mut hub, 0);
+			assert!(feeds.0.lock().is_empty());
+		}
+	}
+
+	#[test]
+	fn selection_change_cancels_then_reopens_and_close_cancels() {
+		let (mut hub, feeds) = output_hub(vec![shell_job("alpha", 1), shell_job("beta", 1)], true);
+		settle(&mut hub, 0);
+		hub.key(Key::Char('j'));
+		assert!(cancelled(&feeds.0.lock()[0].1));
+		settle(&mut hub, 2000);
+		assert_eq!(feeds.0.lock().len(), 2);
+		assert!(!cancelled(&feeds.0.lock()[1].1));
+		drop(hub);
+		assert!(cancelled(&feeds.0.lock()[1].1));
+	}
+
+	#[test]
+	fn resize_below_the_split_width_cancels_the_feed() {
+		let (mut hub, feeds) = output_hub(vec![shell_job("alpha", 1)], true);
+		settle(&mut hub, 0);
+		hub.frame(Size { width: 90, height: 30 });
+		assert!(cancelled(&feeds.0.lock()[0].1));
+		assert_eq!(hub.next_wake(), hub.ui.next_wake());
+	}
+
+	#[test]
+	fn tick_repaints_the_newest_line_only_on_change() {
+		let (mut hub, feeds) = output_hub(vec![shell_job("alpha", 1)], true);
+		settle(&mut hub, 0);
+		assert!(text(&mut hub).contains("no output yet"));
+		assert!(!hub.poll_output(Duration::from_secs(2)), "an unchanged window asks for no rebuild");
+		let window = Arc::clone(&feeds.0.lock()[0].2);
+		window.lock().push(0, b"live-one\n");
+		assert!(hub.tick(Duration::from_secs(4)));
+		assert!(text(&mut hub).contains("live-one"));
+		window
+			.lock()
+			.set_state(JobOutputState::Exited { code: Some(0) });
+		assert!(hub.tick(Duration::from_secs(6)));
+		let painted = text(&mut hub);
+		assert!(painted.contains("exited 0"), "{painted}");
 	}
 
 	#[test]
