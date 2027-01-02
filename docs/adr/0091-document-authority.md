@@ -78,6 +78,10 @@ rg -n "fn validate_revisions" crates/tools/src/ast_edit.rs
 
 The typed-rebase contract is already this record. `DocumentHost` now commits `ast_edit` bytes through the authority. A writer that does not implement `commit_file` still uses its own disk path.
 
+## Merged from hybrid ADRs (2027-01-02)
+
+- 0101 (Edit Conflict) restated the typed rebase policy (`Fail` / `RebaseNonOverlapping` / `ForceReplace`) already present in this record's Decision. No new Decision text added.
+
 ## Settlement (2027-01-01)
 
 EGM pass on `22a595d0b6`, recorded in `docs/research/egm-0091-0092-0094-2027-01-01.md`. Five personas, one model family, so not an independent multi-model review. The Elephant checked the cited symbols.
