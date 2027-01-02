@@ -43,7 +43,7 @@ Status: Partially implemented
 
 Gaps:
 
-- The model rule comes from the `default` role's model when the environment is composed (`configured_model_edit_revision`), looked up in the embedded catalog. It is not derived from the model actually serving a turn, so roles and subagents on other models may get another model's dialect.
+- The model rule is the `default` role's catalog `edit_revision`, read by `configured_model_edit_revision` (`crates/envd/src/tools/registry.rs:1066`) when the environment is composed. The Re-audit (2027-01-01) accepts that lookup. It is not an open implementation gap. A change to the model serving the turn requires the proposed amendment below to be accepted first.
 - Both production callers leave the cascade's `strict` flag false, so an unknown or historical value in `OMP_EDIT_DIALECT` or the convar falls through silently.
 - The only history lift found in `crates/tools/src/edit.rs` is `rep.1`/`rep.2` to `hl.1` (`lift_replace_to_hashline`).
 - `crates/edit/README.md` describes a `Session` and `EditWriter` that drive preview and apply; no use of them outside `omp-edit` was found by search.
@@ -91,6 +91,12 @@ Tree-sitter through `omp_ast::block_range_at` is the primary resolver for hashli
 When `native_block_resolver` returns no span, `InsertAfter` or `PasteAfter` MAY lower to an `Insert` or gap `Paste` at `Cursor::AfterAnchor`. A diagnostic warning MUST accompany that lowering.
 
 This exception runs before `Unresolved` is consulted, in both preview and apply. Other unresolved block operations MUST be dropped under `Unresolved::Drop` or return an error under `Unresolved::Throw`.
+
+## Proposed amendment — not accepted: serving-model edit revision
+
+The 2027-01-01 settlement stands. This text is not a Decision.
+
+If the owner later accepts this amendment, replace rule 4's "the catalog model rule" step with: the catalog `edit-revision` of the model serving the current turn, looked up when the edit tool is invoked, not the `default` role's model frozen at composition. Until that acceptance, `configured_model_edit_revision` stays the composition-time default-role lookup.
 
 ## References
 

@@ -24,7 +24,9 @@ client APIs live in `omp-env`.
 - `chat_cmd` owns the controller task and feeds detached session snapshots and
   patches to `omp-chat` for terminal or native-GUI presentation. `print_mode`,
   `rpc_mode`, and `acp_mode` expose pure text and protocol actors over the same
-  journal-first composition.
+  journal-first composition. RPC `logout` takes flattened `accountId` and shares
+  `chat_services::accounts::delete_stored_account` with terminal logout. Without
+  the production auth stack, it returns `unsupported`.
 - `session_runner` shares the application service composition with chat. The
   owner-local session listener can open another project session without a terminal.
   The host retains its controller and command sender, and removes the live

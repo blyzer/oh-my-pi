@@ -50,19 +50,13 @@ Status: Partially implemented.
 
 Gaps:
 
-- `ast_edit` bypasses the authority. It is registered with the workspace root
-  (`crates/envd/src/tools/roster_host.rs`) and applies through `crates/tools/src/ast_edit.rs`:
-  temporary files renamed over each target, guarded by its own content-hash check
-  (`validate_revisions`), with `fs::write` restores when a later file fails. It takes a recovery
-  snapshot under `.omp/recovery/ast-edit/`, but gets no revision, rebase or typed conflict, and a
-  change that lands between its last check and the rename is overwritten.
+- `DocumentHost::commit_files` (`crates/envd/src/write_boundary.rs:302`) commits `ast_edit` through `commit_transaction` when a write boundary exists, and returns `AuthorityWrite::Unsupported` when it does not. That no-boundary disk path remains the settled non-authority writer. It is not reopened here.
 - `AGENTS.md` and `PHILOSOPHY.md` now say exact, matching `rebase_edits`. The earlier "fuzzy" wording was the drift.
 
-Unverified:
+Traced writers:
 
-- Other writers were not audited; only `ast_edit` and the callers named above were read.
-- How subagent diffs (0007) are applied back relative to this authority was not traced.
-- No test was run.
+- Traced 2027-01-02: in-workspace `write_plain` already calls `commit_transaction`. Outside-workspace plain writes stay on disk (ADR 0072; test `plain_write_resolution_accepts_absolute_and_parent_relative_targets`). Worktree file apply goes through `apply_restore_plan`. Subagent writes use the same tools, gated by `subagent_writable`; no separate apply-back writer was found. Extracted docx/pptx media now commits through `commit_transaction` as creates.
+- Verified 2027-01-02: `document_media_commit_publishes_files_and_rewrites_placeholders` and `extracted_media_commits_through_the_document_server` passed on [BuildBuddy](https://app.buildbuddy.io/invocation/04257491-9b69-4d53-9256-c1bd91b11dee): 2 tests run, 2 passed. Other authority paths were not exercised by this focused run.
 
 ## Verify
 

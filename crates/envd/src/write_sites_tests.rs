@@ -45,7 +45,7 @@ const ASKS_THE_BOUNDARY: &[(&str, usize)] = &[
 	("envd/src/docserver/fs.rs", 2),
 	("envd/src/media_devices.rs", 3),
 	("envd/src/tool_document.rs", 6),
-	("envd/src/tool_read_sources.rs", 6),
+	("envd/src/tool_read_sources.rs", 7),
 	("envd/src/workspace/operations.rs", 27),
 	("tools/src/ast_edit.rs", 12),
 	("tools/src/edit/observer.rs", 2),

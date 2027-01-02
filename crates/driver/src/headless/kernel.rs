@@ -2274,6 +2274,16 @@ pub enum ComposedInference {
 }
 
 impl ComposedInference {
+	/// The production auth control shared by terminal and headless account
+	/// operations.
+	#[must_use]
+	pub fn auth_control(&self) -> Option<omp_ai::auth::AuthControlHandle> {
+		match self {
+			Self::Production(inference) => Some(inference.stack.auth_control.clone()),
+			Self::Gateway { .. } => None,
+		}
+	}
+
 	fn retain_ephemeral_journal(&mut self, journal: EphemeralJournal) {
 		match self {
 			Self::Production(inference) => inference._ephemeral_journal = Some(journal),

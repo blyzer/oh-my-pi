@@ -188,13 +188,25 @@ pub fn login(state: &ServiceState, provider: &str) -> ServiceResult<LoginFlow> {
 	})
 }
 
+/// Deletes one stored account through the shared production auth control.
+pub async fn delete_stored_account(
+	control: &AuthControlHandle,
+	account_id: &str,
+) -> Result<(), omp_ai::Error> {
+	control.delete(AccountId::new(account_id)).await
+}
+
 /// Deletes one stored account; settles once the encrypted store commits.
 pub fn logout(state: &ServiceState, account: &AccountRow) -> ServiceResult<Pending<()>> {
 	let control: AuthControlHandle = stack(state)?.auth_control.clone();
-	let id = AccountId::new(account.id.clone());
+	let account_id = account.id.clone();
 	let (tx, rx) = flume::bounded(1);
 	state.runtime.spawn(async move {
-		let _ = tx.send(control.delete(id).await.map_err(ServiceError::failed));
+		let _ = tx.send(
+			delete_stored_account(&control, account_id.as_str())
+				.await
+				.map_err(ServiceError::failed),
+		);
 	});
 	Ok(rx)
 }
