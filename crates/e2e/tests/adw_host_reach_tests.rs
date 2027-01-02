@@ -44,7 +44,10 @@ use omp_ext::{
 		inventory::{InventoryBudget, inventory},
 	},
 };
-use omp_journal::runlog::{CapabilityRefusal, RunLog, RunRecord, SettleStatus};
+use omp_journal::{
+	failure::Guidance,
+	runlog::{CapabilityRefusal, RunLog, RunRecord, SettleStatus},
+};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::{
@@ -545,7 +548,7 @@ async fn a_phase_without_a_sandbox_is_refused_unless_the_user_turned_it_off() ->
 			let refusal = journaled_refusal(&home)?.expect("checked above");
 			assert_eq!(refusal.capability, "sandbox", "{case}\n{log}");
 			assert_eq!(refusal.enforced_by, "host", "{case}\n{log}");
-			assert!(log.contains("Install Bubblewrap"), "{case}\n{log}");
+			assert!(log.contains(Guidance::InstallSandbox.sentence()), "{case}\n{log}");
 		}
 	}
 	Ok(())
@@ -760,11 +763,13 @@ async fn a_host_without_a_usable_sandbox_stops_before_any_agent_and_its_advice_w
 	const MISSING: &str = "/nonexistent/bwrap";
 	let binary = omp_binary()?;
 	for (settings, first, advice, no_advice, followed, second) in [
-		("", Some(MISSING), "Install Bubblewrap", "Correct the", "", None),
+		("", Some(MISSING), Guidance::InstallSandbox.sentence(), "Correct the", "", None),
+		// The product does not advise turning the sandbox off. This case sets that
+		// itself and resumes with no sandbox program.
 		(
 			"",
 			Some(MISSING),
-			"sv_sandbox_mode off",
+			Guidance::InstallSandbox.sentence(),
 			"Correct the",
 			"sv_sandbox_mode off",
 			Some(MISSING),
@@ -773,7 +778,7 @@ async fn a_host_without_a_usable_sandbox_stops_before_any_agent_and_its_advice_w
 			// No backend here enforces it, so no sandbox can be built.
 			"sv_sandbox_read_deny_globs [\"*.pem\"]",
 			None,
-			"Correct the sv_sandbox_* settings",
+			Guidance::CorrectSandboxSettings.sentence(),
 			"Install Bubblewrap",
 			"",
 			None,
@@ -1025,7 +1030,7 @@ fn assert_external_refusal(
 			.is_some_and(|target| target.contains("agy") && target.contains(&*program)),
 		"{case}\n{log}"
 	);
-	assert!(log.contains("omp trust --external probe"), "{case}\n{log}");
+	assert!(log.contains(Guidance::ReviewExternalAgent.sentence()), "{case}\n{log}");
 	Ok(())
 }
 
@@ -1308,7 +1313,7 @@ async fn an_agent_phase_is_confined_only_when_nothing_runs_beside_its_sandbox() 
 		fs::write(only.join(".envrc"), "")?;
 		fs::write(only.join("made.helper"), "")?;
 		let requires = if isolated {
-			"requires = { write = \"workspace-write\" }\n"
+			"requires = { write = \"workspace-write\", network = \"disabled\" }\n"
 		} else {
 			""
 		};
@@ -1416,7 +1421,7 @@ async fn a_confined_phase_cannot_write_outside_the_workspace_with_a_file_tool() 
 			kept = kept.display()
 		);
 		let requires = if isolated {
-			"requires = { write = \"workspace-write\" }\n"
+			"requires = { write = \"workspace-write\", network = \"disabled\" }\n"
 		} else {
 			""
 		};
