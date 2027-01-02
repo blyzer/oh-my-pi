@@ -25,6 +25,8 @@ Provenance: reconstructed from code and history (`5c35e7bc9c`, `a3fccb6150`); `P
 - Concurrency and conflict rules do not vary by dialect.
 - Argument repair and grammar ownership stay where 0020 and 0021 put them.
 - Cost: five parsers, their prompts (`crates/edit/prompts`) and parity fixtures (`crates/edit/tests`) to maintain.
+- Approved rule 8 preserves the existing warned, line-anchored fallback for unresolved hashline insert-after and paste-after operations. It does not resolve a block span.
+- The lowered edit targets the supplied anchor, not a syntax boundary. Expanding this exception requires review of approved rule 8.
 
 ## Status in omp
 
@@ -35,6 +37,9 @@ Status: Partially implemented
 - `crates/envd/src/tools/registry.rs` and `tools/roster_host.rs` read the two environment variables, the model rule and the setting.
 - `crates/catalog/compat/providers/aiand.kdl` and `aimlapi.kdl` select `sloppy.1`.
 - `sv_tools_edit_dialect` is declared in `crates/tool-settings/src/lib.rs`.
+- Approved rule 8 describes existing hashline behavior in `resolve_block_edits` (`crates/edit/src/modes/hashline/block.rs:130-174`). Its `native_block_resolver` calls `omp_ast::block_range_at`.
+- `unresolved_insert_after_block_lowers_and_warns` in `crates/edit/tests/hashline_apply.rs:308` checks insertion lowering with a warning. This test was read, not run for this amendment.
+- Within the lowering branch in `block.rs`, `STRUCTURAL_CLOSER_RE` selects warning text, not the target. It also has five uses in `hashline/apply.rs:528-905`; this amendment makes no claim about those uses.
 
 Gaps:
 
@@ -46,14 +51,20 @@ Gaps:
 
 Unverified: no tests were run; the byte-identity of error messages (rule 7) and the document-authority path (rule 3) were not traced for each dialect.
 
+For approved rule 8, real-world fallback frequency was not measured. Block-resolution and lowering behavior in replace, patch, apply_patch and sloppy were not audited.
+
 ## Verify
 
 ```sh
 rg -n "pub fn resolve_edit_revision" crates/tools/src/edit.rs
 rg -n "pub fn engine_for" crates/edit/src/modes/mod.rs
+rg -n "native_block_resolver|STRUCTURAL_CLOSER_RE|Cursor::AfterAnchor" crates/edit/src/modes/hashline/block.rs
+rg -n "fn unresolved_insert_after_block_lowers_and_warns" crates/edit/tests/hashline_apply.rs
 ```
 
 **Expected:** the revision cascade and the single mode-engine constructor are present. This does not prove the dialect follows the model serving the turn, and it does not prove model-facing errors are byte-identical to v1.
+
+The added searches locate the hashline resolver, closer check, line-anchor cursors and existing insertion-lowering test. They do not run that test or prove branch ordering, warning delivery, resolver exclusivity or behavior in other dialects. They close no residual gaps.
 
 ## Re-audit (2027-01-01)
 
@@ -62,6 +73,22 @@ Anchoring, dialect selection and the one-engine rule are already this record, wi
 ## Settlement (2027-01-01)
 
 EGM pass on `22a595d0b6`, recorded in `docs/research/egm-0091-0092-0094-2027-01-01.md`. Rule 4 stands as written. The `default` role catalog lookup is accepted. Rule 3's "fuzzy" wording was a quote of the old `AGENTS.md` line and now says exact, matching 0091.
+
+## Amendment (2027-01-02): approved rule 8 — hashline block resolution
+
+Rules 1–7 and the 2027-01-01 settlement remain unchanged. This amendment was approved on 2027-01-02.
+
+### Merged from hybrid ADRs (0100, 0103)
+
+0100 (Edit Anchoring) and 0103 (Edit Composition) restated constraints already recorded in rules 2 and 3. No new Decision text added.
+
+### Approved rule 8
+
+Tree-sitter through `omp_ast::block_range_at` is the primary resolver for hashline block spans. Language selection follows the file path, not only Rust.
+
+When `native_block_resolver` returns no span, `InsertAfter` or `PasteAfter` MAY lower to an `Insert` or gap `Paste` at `Cursor::AfterAnchor`. A diagnostic warning MUST accompany that lowering.
+
+This exception runs before `Unresolved` is consulted, in both preview and apply. Other unresolved block operations MUST be dropped under `Unresolved::Drop` or return an error under `Unresolved::Throw`.
 
 ## References
 
