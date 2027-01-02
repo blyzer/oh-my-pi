@@ -78,9 +78,11 @@ EGM pass on `22a595d0b6`, recorded in `docs/research/egm-0091-0092-0094-2027-01-
 
 Rules 1–7 and the 2027-01-01 settlement remain unchanged. This amendment was approved on 2027-01-02.
 
-### Merged from hybrid ADRs (0100, 0103)
+### Notes from hybrid ADR review (2027-01-02)
 
-0100 (Edit Anchoring) and 0103 (Edit Composition) restated constraints already recorded in rules 2 and 3. No new Decision text added.
+- 0100 (Edit Anchoring) and 0103 (Edit Composition) restated constraints already recorded in rules 2 and 3. Source: closed PR #1019 / `origin/docs/omp2-adr-gaps-clean`. No new Decision text added.
+- 0102 (Edit Errors): weaker requirement than rule 7; left as note (unverified in 0094).
+- 0104 (Tree-sitter): new content (intentional lowering fallback); recorded here as approved rule 8.
 
 ### Approved rule 8
 

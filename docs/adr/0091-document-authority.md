@@ -78,9 +78,9 @@ rg -n "fn validate_revisions" crates/tools/src/ast_edit.rs
 
 The typed-rebase contract is already this record. `DocumentHost` now commits `ast_edit` bytes through the authority. A writer that does not implement `commit_file` still uses its own disk path.
 
-## Merged from hybrid ADRs (2027-01-02)
+## Notes from hybrid ADR review (2027-01-02)
 
-- 0101 (Edit Conflict) restated the typed rebase policy (`Fail` / `RebaseNonOverlapping` / `ForceReplace`) already present in this record's Decision. No new Decision text added.
+- 0101 (Edit Conflict) restated the typed rebase policy already present in this record. Source: closed PR #1019 / `origin/docs/omp2-adr-gaps-clean`. No new Decision text added.
 
 ## Settlement (2027-01-01)
 
