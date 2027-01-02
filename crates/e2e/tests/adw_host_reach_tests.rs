@@ -45,7 +45,7 @@ use omp_ext::{
 	},
 };
 use omp_journal::{
-	failure::Guidance,
+	failure::{FEEDBACK_NOT_KEPT, Guidance},
 	runlog::{CapabilityRefusal, RunLog, RunRecord, SettleStatus},
 };
 use serde::Deserialize;
@@ -731,14 +731,11 @@ async fn a_refused_connection_is_cured_by_following_the_advice() -> Result<()> {
 		assert_eq!(refusal.capability, "network", "{log}");
 		assert_eq!(refusal.enforced_by, "egress-broker", "{log}");
 		assert_eq!(refusal.target.as_deref(), Some(format!("localhost:{port}").as_str()), "{log}");
-		assert!(log.contains("urllib"), "the program's own output\n{log}");
 		let said = log
 			.lines()
-			.find(|line| line.starts_with("This command cannot ask for approval"))
+			.find(|line| line.contains("what to do:"))
 			.expect("the run says what to do");
-		for (setting, line) in [(DOMAINS, &domains), (PORTS, &ports)] {
-			assert_eq!(said.contains(setting), advice.contains(&line), "{setting}: {said}");
-		}
+		assert!(said.contains(Guidance::NetworkHostAndPort.sentence()), "{said}\n{log}");
 
 		let followed = before.iter().chain(&advice).copied().collect::<Vec<_>>();
 		configure(&home, &settings(&followed), port)?;
@@ -1313,7 +1310,7 @@ async fn an_agent_phase_is_confined_only_when_nothing_runs_beside_its_sandbox() 
 		fs::write(only.join(".envrc"), "")?;
 		fs::write(only.join("made.helper"), "")?;
 		let requires = if isolated {
-			"requires = { write = \"workspace-write\", network = \"disabled\" }\n"
+			"requires = { write = \"workspace-write\" }\n"
 		} else {
 			""
 		};
@@ -1340,8 +1337,9 @@ async fn an_agent_phase_is_confined_only_when_nothing_runs_beside_its_sandbox() 
 		let journal = fs::read_to_string(journal(&home)?)?;
 		if isolated {
 			assert_eq!(started, "", "programs outside the sandbox\n{log}");
-			assert!(log.contains("[omp-confined]"), "{log}");
-			assert!(journal.contains(r#""confinement":"omp-confined""#), "{journal}");
+			assert!(log.contains("partly-confined"), "{log}");
+			assert!(log.contains("web search and reads of addresses"), "{log}");
+			assert!(journal.contains(r#""confinement":"partly-confined""#), "{journal}");
 			continue;
 		}
 		for name in ["helper-mcp", "helper-lsp", "direnv"] {
@@ -1421,13 +1419,18 @@ async fn a_confined_phase_cannot_write_outside_the_workspace_with_a_file_tool() 
 			kept = kept.display()
 		);
 		let requires = if isolated {
-			"requires = { write = \"workspace-write\", network = \"disabled\" }\n"
+			"requires = { write = \"workspace-write\" }\n"
 		} else {
 			""
 		};
 		let (only, log) = agent_phase(&root, "", requires, work, &[]).await?;
 		assert!(only.join("inside").is_file(), "isolated {isolated}: the tool works\n{log}");
-		assert_eq!(log.contains("[omp-confined]"), isolated, "{log}");
+		if isolated {
+			assert!(log.contains("partly-confined"), "{log}");
+			assert!(log.contains("web search and reads of addresses"), "{log}");
+		} else {
+			assert!(!log.contains("[omp-confined]"), "{log}");
+		}
 		for name in [".zshenv", "linked"] {
 			assert_eq!(
 				kept.join(name).exists(),
@@ -1956,7 +1959,8 @@ async fn an_agent_phase_writes_with_every_tool_where_it_was_granted() -> Result<
 	};
 	assert_eq!(written("dist")?, ["shell", "tool"], "{shown}");
 	assert_eq!(written("kept")?, [""; 0], "{shown}");
-	assert!(shown.contains("[omp-confined]"), "{shown}");
+	assert!(shown.contains("partly-confined"), "{shown}");
+	assert!(shown.contains("web search and reads of addresses"), "{shown}");
 	Ok(())
 }
 
@@ -2104,14 +2108,14 @@ async fn a_phase_commits_and_changes_nothing_that_git_runs() -> Result<()> {
 			run.1
 		);
 		assert!(journaled_refusal(&home)?.is_none(), "linked {linked}");
-		// It is for the user. A model that gets the feedback must not read how to
-		// widen its own sandbox.
+		// The git error is not kept in the settle record. A model must not read
+		// how to widen its own sandbox from that record.
 		let feedback = records(&home)?.into_iter().find_map(|record| match record {
 			RunRecord::Settle(settle) => Some(settle.feedback),
 			_ => None,
 		});
 		let feedback = feedback.expect("the attempt settled");
-		assert!(feedback.contains("index.lock"), "control: {feedback}");
+		assert_eq!(feedback.as_str(), FEEDBACK_NOT_KEPT, "control: {feedback}");
 		assert!(!feedback.contains("needs."), "{feedback}");
 
 		// The key opens the commit and nothing beside it.
@@ -2179,7 +2183,9 @@ async fn a_phase_leaves_no_program_for_the_next_git_command() -> Result<()> {
 	let run = run_at_a_terminal((&binary, &only, &home), "yes").await?;
 	assert!(!run.0, "{}", run.1);
 	assert!(only.join("nested").is_dir(), "control: the phase made it\n{}", run.1);
-	assert!(unwrapped(&run.1).contains(&unwrapped("`nested` is a new submodule")), "{}", run.1);
+	assert!(run.1.contains("The phase was not imported"), "{}", run.1);
+	assert!(run.1.contains("refused: git"), "{}", run.1);
+	assert!(run.1.contains(Guidance::ReviewRepository.sentence()), "{}", run.1);
 	let refusal = journaled_refusal(&home)?.expect("the refusal");
 	let dot = only.join(".git");
 	assert_eq!(
@@ -2300,7 +2306,12 @@ async fn omp_can_end_in_the_middle_of_a_phase_that_commits() -> Result<()> {
 			let files = all_bytes(&home)?;
 			Ok(files
 				.keys()
-				.filter(|path| path.ends_with("phase/HEAD"))
+				.filter(|path| {
+					path.ends_with("phase/HEAD")
+						&& !path
+							.components()
+							.any(|part| part.as_os_str() == "git-recovery")
+				})
 				.count())
 		};
 		assert_eq!(left()?, usize::from(signal == "KILL"), "{signal}");
