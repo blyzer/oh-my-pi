@@ -20,7 +20,7 @@ use omp_core::{Str, sf};
 use omp_driver::registry::ProductionInference as ProductionStack;
 use omp_ext::workspace_trust::WorkspaceTrust;
 
-mod accounts;
+pub(crate) mod accounts;
 pub(crate) mod agents;
 pub(crate) mod control;
 mod debug;

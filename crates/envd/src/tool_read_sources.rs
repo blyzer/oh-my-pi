@@ -26,6 +26,9 @@ use omp_core::{
 	process_files::{self, ProcessFileRefused, names_process},
 	sf, shorten_home_path,
 };
+use omp_proto::document::v1::{
+	self as pb, commit_transaction_response, document_mutation, document_target,
+};
 use omp_tool::Diag;
 use omp_tools::read::{
 	DirectoryEntry, DirectorySource, Fault, ReadLease, ReadSources, SNAPSHOT_MAX_BYTES,
@@ -44,7 +47,9 @@ use url::Url;
 use super::{
 	docs::{DocumentHost, DocumentLease},
 	read_guard::ReadGuard,
-	tool_document::{read_document_metadata, read_whole, resolve_read_document, snapshot_text},
+	tool_document::{
+		read_document_metadata, read_whole, resolve_read_document, snapshot_text, transaction_id,
+	},
 	workspace::WorkspaceHost,
 };
 
@@ -1014,23 +1019,62 @@ impl ReadSources for ReadSourceAdapter {
 			.ok_or_else(|| Fault::source("document media source filename is not UTF-8"))?;
 		let sequence = MEDIA_COMMIT_SEQUENCE.fetch_add(1, Ordering::Relaxed);
 		let destination = parent.join(format!(".{name}.media-{sequence:016x}"));
-		let Some(boundary) = self.documents.write_boundary() else {
-			return commit_document_media(&destination, conversion).map_err(source_fault);
+		match self.documents.write_boundary() {
+			// Refused extras keep their placeholders and name no file.
+			Some(boundary) if boundary.admit_path(&destination).is_err() => return Ok(()),
+			Some(boundary) => boundary
+				.create_parents(&destination.join(conversion.attachments[0].name.as_str()))
+				.map_err(source_fault)?,
+			None => fs::create_dir_all(&destination).map_err(source_fault)?,
+		}
+		let operations = conversion
+			.attachments
+			.iter()
+			.map(|attachment| {
+				let uri = Url::from_file_path(destination.join(attachment.name.as_str()))
+					.map_err(|()| Fault::source("document media path has no file URI"))?;
+				Ok(pb::DocumentMutation {
+					document:  Some(pb::DocumentTarget {
+						target: Some(document_target::Target::Uri(uri.to_string())),
+					}),
+					operation: Some(document_mutation::Operation::Create(pb::CreateMutation {
+						content:           attachment.bytes.clone(),
+						existing_document: pb::ExistingDocumentPolicy::ReplaceExisting as i32,
+						format_policy:     pb::FormatPolicy::Disabled as i32,
+					})),
+				})
+			})
+			.collect::<Result<Vec<_>, Fault>>()?;
+		let host = self.documents.clone();
+		let transaction_id = transaction_id(host.hello().server_epoch.as_ref());
+		let expected_id = transaction_id.clone();
+		let work = async move {
+			host
+				.commit_transaction(transaction_id, operations, &CancellationToken::new())
+				.await
 		};
-		// The images are an extra of the read. Where the session may not write,
-		// the text keeps its placeholders and names no file.
-		if boundary.admit_path(&destination).is_err() {
-			return Ok(());
+		let handle = tokio::runtime::Handle::try_current()
+			.map_err(|_| Fault::source("document authority has no runtime"))?;
+		let response = std::thread::spawn(move || handle.block_on(work))
+			.join()
+			.map_err(|_| Fault::source("document authority commit thread panicked"))?
+			.map_err(source_fault)?;
+		match response.outcome {
+			Some(commit_transaction_response::Outcome::Committed(committed))
+				if committed.transaction_id == expected_id =>
+			{
+				rewrite_document_media_links(&destination, conversion);
+				Ok(())
+			},
+			Some(commit_transaction_response::Outcome::Rejected(rejected)) => {
+				Err(Fault::source(rejected.message))
+			},
+			Some(commit_transaction_response::Outcome::PartiallyCommitted(partial)) => {
+				Err(Fault::source(partial.message))
+			},
+			Some(_) => Err(Fault::source("document transaction identity did not match")),
+			None => Err(Fault::source("document transaction omitted its outcome")),
 		}
-		for attachment in &conversion.attachments {
-			boundary.replace(
-				&destination.join(attachment.name.as_str()),
-				source_fault,
-				|mut file| io::Write::write_all(&mut file, &attachment.bytes).map_err(source_fault),
-			)?;
-		}
-		rewrite_document_media_links(&destination, conversion);
-		Ok(())
 	}
 
 	fn record_snapshot(&self, record: SnapshotRecord) -> Result<Option<Str>, Fault> {

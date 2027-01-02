@@ -61,6 +61,57 @@ fn document_media_commit_publishes_files_and_rewrites_placeholders() {
 	);
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn extracted_media_commits_through_the_document_server() {
+	let directory = tempfile::tempdir().expect("workspace");
+	let root = fs::canonicalize(directory.path()).expect("canonical workspace");
+	let source_path = root.join("report.docx");
+	fs::write(&source_path, b"source").expect("source document");
+	let environment = Environment::new(ServerConfig::new(root.as_path()).expect("docserver config"))
+		.expect("document authority");
+	let (client_stream, server_stream) = duplex(256 * 1024);
+	tokio::spawn(serve_connection(environment, server_stream, ConnectionConfig::default()));
+	let documents = DocumentHost::connect(client_stream)
+		.await
+		.expect("document hello");
+	let workspace = WorkspaceHost::open(&root).expect("workspace host");
+	let adapter =
+		ReadSourceAdapter::new(documents, workspace, project_document_cache(root.as_path()));
+	let source = adapter.stat_path("report.docx").await.expect("source stat");
+	let mut conversion = Conversion {
+		text:        Str::new("before\n<!-- image -->\nafter"),
+		note:        None,
+		title:       None,
+		attachments: vec![omp_tools::read::markit::Attachment {
+			name:       Str::new("image.png"),
+			media_type: Str::new("image/png"),
+			bytes:      Bytes::from_static(b"png"),
+		}],
+	};
+	adapter
+		.commit_document_media(&source, &mut conversion)
+		.expect("commit document media");
+	let destination = fs::read_dir(&root)
+		.expect("workspace entries")
+		.map(|entry| entry.expect("workspace entry").path())
+		.find(|path| {
+			path
+				.file_name()
+				.expect("entry name")
+				.to_string_lossy()
+				.starts_with(".report.docx.media-")
+		})
+		.expect("media destination");
+	assert_eq!(fs::read(destination.join("image.png")).expect("committed image"), b"png");
+	assert_eq!(
+		conversion.text,
+		Str::from(format!(
+			"before\n![image.png]({})\nafter",
+			destination.join("image.png").display()
+		))
+	);
+}
+
 struct TestServer {
 	base: String,
 	task: JoinHandle<()>,

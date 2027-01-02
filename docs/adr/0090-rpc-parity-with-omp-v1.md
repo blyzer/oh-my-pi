@@ -10,7 +10,7 @@ Provenance: reconstructed from code and history; no owner record. v1 table:
 ## Context
 
 Hosts drive omp through newline-delimited JSON on stdio. On `main` the v1 table names 78 commands.
-omp2's dispatcher has a match arm for 48 of those names; the other 30 answer `unknown_command`.
+omp2's dispatcher has a match arm for 49 of those names; the other 29 answer `unknown_command`.
 0069 compared a different upstream snapshot (74 commands) and left field shapes unverified.
 
 A matching name is not matching behaviour:
@@ -32,7 +32,7 @@ A matching name is not matching behaviour:
 3. A reused v1 name keeps v1's meaning or is not used. A different shape is documented.
 4. One black-box suite speaks only NDJSON to a spawned process and runs against v1 and omp2, with
    success, busy refusal and invalid input cases per command. Divergences are listed, not skipped.
-5. The five commands already shipped are accepted as ported, with these shapes:
+5. The six commands below are accepted as ported, with these shapes:
 
 | command | omp2 behaviour | difference from v1 |
 | --- | --- | --- |
@@ -41,6 +41,7 @@ A matching name is not matching behaviour:
 | `open_session` | resumes the newest journal in `sessionDir` or starts one; optional `provider` and `modelId` pair | `sessionDir` is required; `sessionId` is not read; a model that fails to apply after the switch is only logged |
 | `set_event_filter` | filters session event frames by `type`; `delta` narrows `message` to `role` and drops `partial` | v1 also adds block shells that let a client rebuild the message |
 | `get_available_thinking_levels` | `off` plus the live model's catalog efforts | none found by reading |
+| `logout` | deletes the stored account whose id is `accountId`, via `AuthControlHandle::delete` | v1 fields were not in this repo. omp2 takes flattened `accountId` (the same id as `AccountRow.id`). Success is `{ "deleted": true }`, not the TUI sentence. No auth stack answers `unsupported`. |
 
 ## Commands with no handler
 
@@ -52,24 +53,24 @@ A matching name is not matching behaviour:
 | side questions | `btw`, `btw_cancel`, `get_btw_history` |
 | voice | `live_start`, `live_connect`, `live_stop`, `live_mute`, `dictation_start`, `dictation_stop` |
 | modes and models | `goal`, `get_model_picker`, `set_slow_mode`, `set_cache_warming` |
-| client integration | `set_ask_dialog`, `predict_word`, `predict_word_feedback`, `get_logout_accounts`, `logout` |
+| client integration | `set_ask_dialog`, `predict_word`, `predict_word_feedback`, `get_logout_accounts` |
 
-That is 30. This record sets the policy; it does not decide which of them are ported.
+That is 29. This record sets the policy; it does not decide which of them are ported.
 
 ## Consequences
 
 - Hosts written for v1 do not run unchanged, and the suite says where they break.
-- Moving operations out of the interactive controller comes before most of the 30 can land.
+- Moving operations out of the interactive controller comes before most of the 29 can land.
 - The suite needs a deterministic provider that both binaries can reach.
 
 ## Status in omp
 
 Status: Partially implemented.
 
-- The five commands above are served (`rpc_mode.rs`, `rpc_mode/history.rs`), with tests in
+- The six commands above are served (`rpc_mode.rs`, `rpc_mode/history.rs`), with tests in
   `history.rs` and `crates/app/tests/it/rpc_spine.rs`. omp2 also serves its own verbs `approve`,
   `cancel`, `interrupt`, `pause`, `quit` and `shutdown`.
-- No parity suite against v1 was found, and 30 commands have no handler.
+- No parity suite against v1 was found, and 29 commands have no handler.
 - The behaviours listed under Context still differ from v1.
 
 Unverified:
@@ -78,16 +79,19 @@ Unverified:
 - Whether a host can rebuild a message from omp2's `delta` frames.
 - `get_entries` returns `patch` entries. 0005 says private patches never cross the public RPC
   boundary; whether journal `patch` payloads fall under that rule needs the owner.
-- Tests were read in part and not run.
+- Earlier ported-command tests were read in part. The focused logout run below does not verify those commands or deletion against a live production store.
 
 ## Verify
 
+Verified 2027-01-02: the unsupported-stack and invalid-parameter logout spine tests passed on [BuildBuddy](https://app.buildbuddy.io/invocation/011361c8-867d-4f4e-afe5-0f2841ae424d), 2/2. The consolidated integration target is `it`, with module prefix `rpc_spine::`.
+
 ```sh
+cargo nextest run -p omp-app --locked --test it rpc_spine::rpc_logout
 rg -n "unknown_command" crates/app/src/rpc_mode.rs
 rg -n "fn rpc_prompt_is_acknowledged_then_emits_one_terminal_agent_end" crates/app/tests/it/rpc_spine.rs
 ```
 
-**Expected:** unknown commands are rejected, and the rpc spine test file exists. This does not count the 30 unhandled v1 commands, and it does not prove field shapes match v1.
+**Expected:** unknown commands are rejected, and the rpc spine test file exists. This does not count the 29 unhandled v1 commands, and it does not prove field shapes match v1.
 
 ## References
 

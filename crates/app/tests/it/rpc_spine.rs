@@ -190,6 +190,84 @@ async fn rpc_prompt_is_acknowledged_then_emits_one_terminal_agent_end() {
 }
 
 #[tokio::test]
+async fn rpc_logout_without_a_production_stack_is_unsupported() {
+	let temp = tempfile::tempdir().expect("tempdir");
+	let kernel = scripted_kernel(&temp, VecDeque::new());
+	let home = session_home(&temp, &kernel);
+	let session =
+		Session::create(temp.path().join("rpc.oms"), ComponentRegistry::standard()).expect("session");
+	let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+	let (server_read, server_write) = tokio::io::split(server_io);
+	let server =
+		omp_app::rpc_mode::serve_rpc(kernel, session, home, None, server_read, server_write);
+	let client = async move {
+		let (client_read, mut client_write) = tokio::io::split(client_io);
+		client_write
+			.write_all(b"{\"id\":\"logout-1\",\"type\":\"logout\",\"accountId\":\"missing\"}\n")
+			.await
+			.expect("logout");
+		let mut lines = BufReader::new(client_read).lines();
+		let mut frames = Vec::<Value>::new();
+		while let Some(line) = lines.next_line().await.expect("response") {
+			let frame: Value = serde_json::from_str(&line).expect("json response");
+			let logout = frame["type"] == "response" && frame["id"] == "logout-1";
+			frames.push(frame);
+			if logout {
+				client_write
+					.write_all(b"{\"id\":\"quit\",\"type\":\"quit\"}\n")
+					.await
+					.expect("quit");
+				client_write.shutdown().await.expect("shutdown");
+			}
+		}
+		frames
+	};
+	let (server, frames) = tokio::join!(server, client);
+	server.expect("server");
+	let responses = frames
+		.iter()
+		.filter(|frame| frame["type"] == "response" && frame["id"] == "logout-1")
+		.collect::<Vec<_>>();
+	assert_eq!(responses.len(), 1, "one logout response: {frames:?}");
+	assert_eq!(responses[0]["command"], "logout");
+	assert_eq!(responses[0]["success"], false);
+	assert_eq!(responses[0]["code"], "unsupported");
+	assert!(
+		!frames
+			.iter()
+			.any(|frame| frame["id"] == "logout-1" && frame["code"] == "unknown_command")
+	);
+}
+
+#[tokio::test]
+async fn rpc_logout_requires_a_nonempty_account_id() {
+	let temp = tempfile::tempdir().expect("tempdir");
+	let frames = converse(
+		&temp,
+		VecDeque::new(),
+		concat!(
+			r#"{"id":"missing","type":"logout"}"#,
+			"\n",
+			r#"{"id":"empty","type":"logout","accountId":""}"#,
+			"\n",
+			r#"{"id":"wrong-type","type":"logout","accountId":7}"#,
+			"\n",
+			r#"{"id":"quit","type":"quit"}"#,
+			"\n",
+		),
+		&[],
+	)
+	.await;
+	for id in ["missing", "empty", "wrong-type"] {
+		let refused = response(&frames, id);
+		assert_eq!(refused["command"], "logout");
+		assert_eq!(refused["success"], false);
+		assert_eq!(refused["code"], "invalid_params");
+		assert_eq!(refused["error"], "logout requires accountId");
+	}
+}
+
+#[tokio::test]
 async fn rpc_reader_dispatches_cancel_while_turn_is_pending() {
 	let temp = tempfile::tempdir().expect("tempdir");
 	let kernel = scripted_kernel(&temp, VecDeque::from([Script::Pending]));

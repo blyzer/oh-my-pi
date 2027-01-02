@@ -106,6 +106,7 @@ async fn run_inner(args: ChatArgs, ui_enabled: bool) -> miette::Result<()> {
 			.bind_ask_presenter(Arc::new(ui.clone()));
 	}
 	let runtime = RpcRuntime {
+		auth:                 kernel.inference().auth_control(),
 		con:                  Some(Arc::clone(&launch.ctx)),
 		catalog:              Some(
 			kernel
@@ -382,6 +383,7 @@ enum Outgoing {
 
 #[derive(Clone)]
 struct RpcRuntime {
+	auth:                 Option<omp_ai::auth::AuthControlHandle>,
 	con:                  Option<Arc<omp_con::Ctx>>,
 	catalog:              Option<Arc<omp_catalog::Catalog>>,
 	model:                Str,
@@ -400,6 +402,7 @@ struct RpcRuntime {
 impl RpcRuntime {
 	fn detached<C: Inference>(_kernel: &Kernel<C>, session: &Session) -> Self {
 		Self {
+			auth:                 None,
 			con:                  None,
 			catalog:              None,
 			model:                Str::new_static(""),
@@ -2909,6 +2912,18 @@ where
 									break;
 								}
 							},
+							"logout" => {
+								let account_id = request.params.get("accountId").and_then(Value::as_str).filter(|id| !id.is_empty());
+								let response = match (account_id, runtime.auth.as_ref()) {
+									(None, _) => RpcResponse::error(id, "logout", "logout requires accountId", Some(RpcErrorCode::new("invalid_params"))),
+									(Some(_), None) => RpcResponse::error(id, "logout", "logout needs the production auth stack", Some(RpcErrorCode::new("unsupported"))),
+									(Some(account_id), Some(control)) => match crate::chat_services::accounts::delete_stored_account(control, account_id).await {
+										Ok(()) => RpcResponse::success(id, "logout", json!({ "deleted": true })).into_diagnostic()?,
+										Err(error) => RpcResponse::error(id, "logout", error.to_string(), Some(RpcErrorCode::new("logout_failed"))),
+									},
+								};
+								outgoing_tx.send(Outgoing::Frame(serde_json::to_value(response).into_diagnostic()?)).into_diagnostic()?;
+							},
 							_ => {
 								let response = RpcResponse::error(
 									id,
@@ -3864,6 +3879,7 @@ mod tests {
 	#[test]
 	fn set_con_does_not_run_a_second_statement_from_the_value() {
 		let runtime = super::RpcRuntime {
+			auth:                 None,
 			con:                  Some(std::sync::Arc::new(omp_con::Ctx::new())),
 			catalog:              None,
 			model:                Str::new_static("test/model"),

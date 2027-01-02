@@ -31,7 +31,9 @@ presentation adapter.
   phase writes to the store yet, and nothing here enables an override.
 - `headless::kernel` constructs the production kernel, `.oms` session,
   inference route, environment authority, and session-owned `task`/`hub`
-  tools reused by chat, print, RPC, and ACP.
+  tools reused by chat, print, RPC, and ACP. `ComposedInference::auth_control`
+  exposes the existing production auth control for account operations. Gateway
+  compositions return no local auth control.
 - `plugin_hooks` runs installed plugins' Claude-format hooks as one
   in-process host on the kernel's generic hook gate, each command in the
   environment's in-process shell. Which Claude Code event runs at which

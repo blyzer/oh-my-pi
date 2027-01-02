@@ -25,6 +25,13 @@ Status meanings:
   complete.
 - **HISTORICAL**: retained for traceability; not an active queue.
 
+## Residual ADR slices (2027-01-02)
+
+- **DONE** 0090 logout only: terminal and RPC adapters share `delete_stored_account`, which calls the existing `AuthControlHandle::delete`. Flattened `accountId` is required. Detached and gateway compositions answer `unsupported`. The unsupported-stack and invalid-parameter RPC proofs passed on [BuildBuddy](https://app.buildbuddy.io/invocation/011361c8-867d-4f4e-afe5-0f2841ae424d), 2/2. The other 29 unhandled names and the v1 parity suite remain open.
+- **DONE** 0094 owner record only: the default-role catalog lookup remains accepted; the proposed serving-model amendment is recorded and not accepted. Rules 1–8 and production code are unchanged.
+- **DONE** 0091 extracted document media: `ReadSourceAdapter` submits attachment creates in one `commit_transaction`; confined refusal leaves placeholders, and authority failure has no disk fallback. The existing free-function proof and `extracted_media_commits_through_the_document_server` passed on [BuildBuddy](https://app.buildbuddy.io/invocation/04257491-9b69-4d53-9256-c1bd91b11dee), 2/2. Other writers and the settled no-boundary `ast_edit` path remain unchanged. The new no-boundary directory create is registered in the writer census.
+- **VERIFIED** 2027-01-02 after that census update: `omp-app`, `omp-envd` and `omp-driver` passed together on [BuildBuddy](https://app.buildbuddy.io/invocation/27481dd1-2198-46f7-b002-a77575888c28): 3782 tests, 3782 passed, 7 skipped; package doctests and clippy exited 0.
+
 ## ADR 0006 — bridged-call relay (R6) and deferred admission (G1)
 
 - **OPEN** 0006 `__dispatch__` amendment (applied 2026-12-27 on the owner's instruction; name sealed, nothing built; O-11 reopened for `__dispatch__` only, so the 0006-G1 closure below stands for ordinary nested calls). Before ADR 0087 S2: close F1 (the direct route to the session executor can skip `Dispatcher::check_roster*`) in ADR 0087's redraft. F7 is CLOSED by the owner-confirmed supplement of 2026-12-27; it is not a remaining build gate.
